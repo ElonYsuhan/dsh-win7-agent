@@ -199,6 +199,7 @@ async function prepare(target) {
   const report = { formatVersion: 1, target, version: VERSION, sourceCommit, buildMetadata, licensing, sourceProtection: { policy: protection.policy, tools: protection.tools, encrypted: protection.records.filter(r => r.mode === 'aes-256-gcm').length, obfuscated: protection.records.filter(r => r.mode === 'obfuscated').length },
     runtime: { electron: '22.3.27', node: '16.17.1', chromium: '108' },
     tools: { electronBuilder: '24.13.3', appBuilder: '4.0.0', nsis: '3.0.4.1', appimage: '12.0.1', appimageRuntime: APPIMAGE_RUNTIME.version, full7zip: process.platform === 'win32' ? { name: '7-Zip', ...WINDOWS_7ZIP } : process.platform === 'linux' && process.env.AGENT_FULL_7ZIP && hashFile(process.env.AGENT_FULL_7ZIP) === '9a556170350dafb60a97348b86a94b087d97fd36007760691576cac0d88b132b' ? { name: '7-Zip (z)', version: '24.09', sha256: hashFile(process.env.AGENT_FULL_7ZIP), source: '7zip-bin-full@5.2.0/linux/x64/7zz' } : 'p7zip 17.06 (17.05 banner)' },
+    installerAdapter: target === 'win-x64' ? { sha256: hashFile(path.join(ROOT, 'scripts', 'desktop', 'installer.nsh')) } : undefined,
     payload, delivery, verification: 'payload byte comparison and platform headers passed',
     targetMachineTest: target === 'mac-' + process.arch && process.platform === 'darwin' ? 'embedded runtime checked separately' : 'not performed' }
   return { target, staged, report }
@@ -295,6 +296,12 @@ function replaceEntries(prepared, destination, backup) {
 }
 
 function publish(prepared, output) {
+  // Rename preserves integrity labels. Check before touching the valid old
+  // package; both directory and per-entry publication preserve this label.
+  if (prepared.target === 'win-x64' && process.platform === 'win32') {
+    const integrity = require('./desktop/windows-integrity').verify(path.join(prepared.staged, 'Agent.exe'))
+    if (prepared.report) prepared.report.windowsInstallerIntegrity = integrity
+  }
   const directory = output || OUTPUT
   fs.mkdirSync(directory, { recursive: true })
   const destination = path.join(directory, 'Agent-' + prepared.target)
@@ -356,4 +363,4 @@ async function main() {
   require('./release-retention').pruneLegacy(OUTPUT, targets)
 }
 
-module.exports = { entryName, inventory, builderConfig, publish, writeReport, checksums, assertHeader, squashfsRange, main }
+module.exports = { verify, entryName, inventory, builderConfig, publish, writeReport, checksums, assertHeader, squashfsRange, main }

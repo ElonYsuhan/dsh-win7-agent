@@ -6,8 +6,8 @@ const { VERSION } = require('../../contracts/host-integration')
 module.exports = {
   name: 'service/host-connector',
   inject: ['agentConfig', 'tools'],
-  apply(ctx) {
-    const repo = ctx.agentConfig.serviceRepository
+  apply(ctx, config) {
+    const repo = (config && config.repository) || ctx.agentConfig.serviceRepository
     const connections = new Map()
     const pending = new Map()
     const registrations = new Map()

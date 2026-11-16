@@ -33,9 +33,9 @@ MCP、Skill 和插件是否可用取决于启用状态、权限、运行环境�
 
 目标 Windows 机器无需安装 Node.js、npm 或 Python。静态兼容检查、内嵌 Node 测试和 Win7 真机验收必须分别报告，通过构建不代表通过真机验收。
 
-## 独立 Agent Service（建设中）
+## Agent Service 与宿主面板（建设中）
 
-独立服务及 Host Integration Protocol 的首期实现和验收状态见 [Agent Service 文档](docs/AGENT-SERVICE.md)。远程会话历史使用浏览器 IndexedDB；浏览器存储被清除、Origin 变化或服务重启前事件未保存时，历史可能不可恢复。当前不提供生产部署保证：真实授权模型、真实 HESYN 和 Win7 真机联调尚未完成；测试 Host 不代表 HESYN 验收。
+桌面启用的 Agent Service 是进程内传输入口，与桌面共用 PluginHost、Cordis 和 AgentPool；远程会话、审批、工具授权与会话存储按宿主绑定隔离，停止入口不会关闭桌面运行时。独立服务仍可单独运行。Host Integration Protocol 的首期实现和验收状态见 [Agent Service 文档](docs/AGENT-SERVICE.md)。远程会话历史使用浏览器 IndexedDB；浏览器存储被清除、Origin 变化或服务重启前事件未保存时，历史可能不可恢复。当前不提供生产部署保证：真实授权模型、真实 HESYN 和 Win7 真机联调尚未完成；测试 Host 不代表 HESYN 验收。
 
 可嵌入的 `AgentPanel` 本机开发入口为 `http://127.0.0.1:18090/panel/1.0.8/`（组件文件为 `agent-panel.js`；回环 HTTP 仅用于显式启用的本机测试，远程须使用 HTTPS）。当前传输调用 ID 不是稳定业务 operationId，业务状态查询及 Host SSE 断线无损恢复尚未实现；不得自动重放结果不确定的副作用。宿主只需注入 Service 地址、短期票据、自身 IndexedDB 存储适配器和可选 Host 连接器；组件不使用 iframe，也不自行创建第二套 IndexedDB。聊天输入区与桌面端一致，并在 Service 开启 `allowPanelSettings` 时提供模型切换与模型设置（密钥只保存在 Service、不回显）。接口、生命周期、CORS/CSP 与版本摘要见 [AgentPanel 文档](docs/AGENT-PANEL.md)。
 
@@ -117,7 +117,11 @@ npm run build:desktop
 
 Windows 的 `Agent.exe` 是完整离线安装入口；当前构建配置使用安装向导，允许选择程序安装目录，用户数据仍使用独立目录。安装向导与目录迁移须通过实际安装验证；已有发布包可能仍使用旧的一键安装方式。macOS 的 `.app` 为标准应用包。Linux 需要相应系统依赖与执行权限验证。
 
+Windows 手工安装在点击“安装”后、卸载或覆盖旧版前，按目标及登记旧安装目录的完整路径强制关闭 Agent 界面和本地服务；不同安装路径不受影响，关闭失败则停止。自动更新和修复不强制关闭活动进程。安装器会在暂存、停服和卸载旧版前检查实际进程权限；Low 权限时直接以中文说明原因并停止，不会继续显示“无法关闭”。Windows 构建机发布前还会只读检查安装包的完整性标签，非 Medium 或无法检查时不替换旧包；权限修复需由获授权的 Windows 会话完成，不自动提权。
+
 每个平台目录仅保留一个交付入口；统一校验文件为 `release/desktop/SHA256SUMS.txt`，中间产物位于 `release/.desktop-build/`。旧 ZIP 仅用于显式指定的内部排查。日常任务不自动递增版本，最终回复提供安装包所在文件夹的可点击绝对路径链接。
+
+构建产物按用途收敛：正式包放 `release/desktop/`，中间构建放 `release/.desktop-build/`，报告和必要截图放 `release/validation/`，日志放其 `logs/` 下。任务结束后清理无用测试数据、重复解包和旧中间产物；保留当前有效包、待发布候选、必要回滚和验收证据。固定版本离线工具及源码保护缓存默认复用，不作为垃圾清空；授权材料和真实用户数据不参与清理。
 
 默认流水线包含源码压缩、混淆、逐模块保护和清单验证；ASAR 不是加密，内置密钥不保证绝对保密。发布包执行离线授权策略，授权公钥缺失应构建失败。可信在线更新、签名与回滚须独立验收，不能将本地新包接管视为在线更新完成。
 

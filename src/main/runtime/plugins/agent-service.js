@@ -23,7 +23,7 @@ module.exports = {
       pending = next.catch(() => {})
       return next
     }
-    ctx.provide('agentService', { request: run })
+    ctx.provide('agentService', { request: run, attach: (host, pool) => service.attach(host, pool) })
     ctx.effect(() => async () => { closed = true; await pending; await service.stop() })
   }
 }

@@ -58,8 +58,9 @@ class ToolRegistry {
   permitted(tool, context) {
     const agent = context && context.agent
     const policy = agent && agent.serviceToolPolicy
-    const serviceMode = agent && agent.plugins && agent.plugins.options && agent.plugins.options.serviceRepository
-    return serviceMode ? Boolean(agent.serviceBinding && policy && policy(tool)) : (!policy || policy(tool))
+    const serviceMode = agent && agent.plugins && agent.plugins.options && agent.plugins.options.serviceOnly
+    if (agent && agent.serviceBinding) return Boolean(policy && policy(tool))
+    return serviceMode ? false : (!policy || policy(tool))
   }
 
   definitions(context) {

@@ -12,7 +12,8 @@ const HESYN_WORKFLOW_INSTRUCTIONS = `HESYN 场景编辑工作流程：
 - 最终按“实体部署与参数 / 动画编辑与参数 / 未完成项”汇总真实结果，不把计划、工具请求发出或模型生成完毕说成业务完成。`
 
 function hesynWorkflowPrompt(repository, context) {
-  const session = Object.values(repository.data.sessions).find(binding => binding.workspace === context.workspaceRoot)
+  const binding = context && context.serviceBinding
+  const session = binding && repository.data.sessions[binding.id] === binding ? binding : null
   return session && Object.keys(session.tools || {}).some(name => name.endsWith('__hesyn_call'))
     ? HESYN_WORKFLOW_INSTRUCTIONS : ''
 }

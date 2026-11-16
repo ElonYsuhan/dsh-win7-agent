@@ -49,6 +49,23 @@ function fakePackage(dir, version) {
 }
 
 async function main() {
+  /* ---- Windows 安装进程保护契约（仅静态检查，不启动或关闭进程） ---- */
+  const nsis = read(path.join(__dirname, 'desktop', 'installer.nsh'))
+  const preInit = nsis.split('!macro preInit')[1].split('!macroend')[0]
+  const integrity = nsis.split('!macro agentRequireInstallIntegrity')[1].split('!macroend')[0]
+  check('NSIS: 运行权限检查在暂存和任何安装操作前', preInit.indexOf('!insertmacro agentRequireInstallIntegrity') >= 0 && preInit.indexOf('!insertmacro agentRequireInstallIntegrity') < preInit.indexOf('CopyFiles'))
+  check('NSIS: 实际令牌低于 Medium 时停止', integrity.includes('GetTokenInformation(p r1, i 25') && integrity.includes('IntCmpU $8 8192') && integrity.includes('SetErrorLevel 5'))
+  check('NSIS: 卸载器同样检查运行权限', nsis.split('!macro customUnInit')[1].split('!macroend')[0].includes('!insertmacro agentRequireInstallIntegrity'))
+  check('NSIS: 中文包含文件有 BOM，日志真正追加', nsis.charCodeAt(0) === 0xfeff && nsis.includes('FileSeek $R8 0 END'))
+  const init = nsis.split('!macro customInit')[1].split('!macroend')[0]
+  const running = nsis.split('!macro customCheckAppRunning')[1].split('!macroend')[0]
+  const section = read(path.join(__dirname, '..', 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'installSection.nsh'))
+  check('NSIS: 初始化不终止进程', !/TerminateProcess|taskkill/i.test(init))
+  check('NSIS: 检查位于卸载和覆盖前', section.indexOf('!insertmacro CHECK_APP_RUNNING') >= 0 && section.indexOf('!insertmacro CHECK_APP_RUNNING') < section.indexOf('!insertmacro uninstallOldVersion'))
+  check('NSIS: 匹配目标和登记完整路径', /GetFullPathName \$R1/.test(running) && /GetFullPathName \$R2/.test(running) && /StrCmp \$5 \$R1/.test(running) && /StrCmp \$5 \$R2/.test(running))
+  check('NSIS: 排除安装器且重新验证终止句柄', /GetCurrentProcessId/.test(running) && /StrCmp \$3 \$9 agent_process_continue/.test(running) && (running.match(/QueryFullProcessImageNameW/g) || []).length === 2 && /TerminateProcess\(p r4/.test(running))
+  check('NSIS: 更新及修复不强制终止', /!ifdef AGENT_REPAIR_INSTALL[\s\S]*?Goto agent_process_list_error[\s\S]*?\$\{isUpdated\}[\s\S]*?Goto agent_process_list_error/.test(running))
+  check('NSIS: 有界复检与失败停止', /IntCmp \$R0 20/.test(running) && /Sleep 250/.test(running) && /SetErrorLevel 2\s+Quit/.test(running) && !/nsExec::Exec[^\n]*taskkill/i.test(running))
   /* ---- 路径推导 ---- */
   check(
     'packageDirOf: macOS 上溯到 .app',

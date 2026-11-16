@@ -175,6 +175,7 @@ async function createAgent() {
     pluginHost,
     assetStore
   })
+  agentService.attach(pluginHost, pool)
   pluginHost.get('workflowAgent').attach(pool)
   pluginHost.get('tasks').attach({ pool, home: userData, emit: sendEvent })
 

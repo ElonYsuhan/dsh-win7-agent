@@ -119,9 +119,11 @@ async function createService(options) {
   const home = path.resolve(options.home)
   const repo = new ServiceRepository(home, { eventBufferMaxBytes: messageBodyMaxBytes * 2 + 4 * 1024 * 1024 })
   // 桌面交付与主应用共享模型设置，数据目录仍保持独立。
-  const settings = new SettingsStore(config.settingsHome ? path.resolve(config.settingsHome) : home)
-  const assets = new AssetStore(path.join(home, 'assets'))
-  const plugins = new PluginHost({ settings, workspaceRoot: settings.data.workspacePath, serviceRepository: repo, ...(config.licensingHome ? { licensing: { home: config.licensingHome } } : {}), corePlugins: {
+  const shared = Boolean(options.plugins && options.pool)
+  if (Boolean(options.plugins) !== Boolean(options.pool)) throw Error('SERVICE_RUNTIME_INCOMPLETE')
+  const settings = shared ? options.plugins.settings : new SettingsStore(config.settingsHome ? path.resolve(config.settingsHome) : home)
+  const assets = shared ? null : new AssetStore(path.join(home, 'assets'))
+  const plugins = shared ? options.plugins : new PluginHost({ settings, workspaceRoot: settings.data.workspacePath, serviceRepository: repo, serviceOnly: true, ...(config.licensingHome ? { licensing: { home: config.licensingHome } } : {}), corePlugins: {
     'core/sessions': require('../src/main/service/memory-sessions'),
     'core/memory-store': { name: 'core/memory-store', apply() {} }
   } })
@@ -130,7 +132,7 @@ async function createService(options) {
   const runs = new Map()
   const pendingRuns = new Set()
   const panelTokens = new Map()
-  const pool = new AgentPool({ settings, pluginHost: plugins, assetStore: assets, sessionRoot: path.join(home, 'sessions'),
+  const poolOptions = { settings, pluginHost: plugins, assetStore: assets, sessionRoot: path.join(home, 'sessions'),
     emit(event) {
       if (!event || !repo.data.sessions[event.sessionId]) return
       const safe = { ...event }
@@ -177,16 +179,22 @@ async function createService(options) {
         repo.audit('approval.requested', { sessionId, approvalId: id })
       })
     }
-  })
-  let server
+  }
+  const pool = shared ? options.pool.createIngress(poolOptions) : new AgentPool(poolOptions)
+  let server, removePrompt, mounted = false
   try {
+    if (shared) {
+      if (plugins.get('hostConnector') || plugins.plugins.has('service/host-connector')) throw Error('SERVICE_ALREADY_MOUNTED')
+      plugins.mount(require('../src/main/runtime/plugins/host-connector'), { repository: repo }, true)
+      mounted = true
+    }
     await plugins.ready()
-    await plugins.configure()
+    if (!shared) await plugins.configure()
     // Validate the workflow store before reporting the service ready, not on the
     // first chat prompt (which also enumerates available workflow capabilities).
     plugins.requireService('workflows').list()
     const { hesynWorkflowPrompt } = require('../src/main/service/hesyn-workflow')
-    plugins.requireService('prompts').add(context => hesynWorkflowPrompt(repo, context))
+    removePrompt = plugins.requireService('prompts').add(context => hesynWorkflowPrompt(repo, context))
     const connector = plugins.requireService('hostConnector')
     const direct = directKey ? { key: directKey, owner: '', context: null, projectId: null } : null
     function directAuthorized(req, url) {
@@ -382,7 +390,7 @@ async function createService(options) {
     }
 
     function prepare(binding) {
-      const worker = pool.acquire(binding.id)
+      const worker = shared ? pool.acquire(binding.id, binding) : pool.acquire(binding.id)
       worker.serviceBinding = binding
       worker.workspaceRoot = binding.workspace
       worker.serviceToolPolicy = tool => {
@@ -710,14 +718,31 @@ async function createService(options) {
     if (publicUrl.protocol === 'https:' && !tls) throw Error('SERVICE_TLS_REQUIRED')
     server = tls ? https.createServer(tls, handler) : http.createServer(handler)
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.port === undefined ? 8080 : config.port, listenHost, resolve) })
-    return { server, pool, plugins, repo, sessionGrants, async close() {
-      const closing = new Promise(resolve => server.close(resolve))
-      for (const controller of runs.values()) controller.abort()
-      for (const item of approvals.values()) { clearTimeout(item.timer); item.resolve(false) }
-      approvals.clear(); sessionGrants.clear(); panelTokens.clear(); await Promise.allSettled(Array.from(pendingRuns)); await pool.dispose(); await plugins.dispose()
-      await closing; repo.close()
+    let closePromise
+    return { server, pool, plugins, repo, sessionGrants, close() {
+      if (closePromise) return closePromise
+      closePromise = (async () => {
+        const closing = new Promise(resolve => server.close(resolve))
+        for (const controller of runs.values()) controller.abort()
+        for (const item of approvals.values()) { clearTimeout(item.timer); item.resolve(false) }
+        approvals.clear(); sessionGrants.clear(); panelTokens.clear(); await Promise.allSettled(Array.from(pendingRuns))
+        if (removePrompt) removePrompt()
+        if (shared) {
+          await pool.close()
+          if (mounted) await plugins.unload('service/host-connector')
+        } else { await pool.dispose(); await plugins.dispose() }
+        await closing; repo.close()
+      })()
+      return closePromise
     } }
-  } catch (error) { await pool.dispose(); await plugins.dispose(); repo.close(); throw error }
+  } catch (error) {
+    if (removePrompt) removePrompt()
+    if (shared) {
+      await pool.close()
+      if (mounted) await plugins.unload('service/host-connector')
+    } else { await pool.dispose(); await plugins.dispose() }
+    repo.close(); throw error
+  }
 }
 if (require.main === module) {
   const config = JSON.parse(fs.readFileSync(process.env.AGENT_SERVICE_CONFIG, 'utf8'))

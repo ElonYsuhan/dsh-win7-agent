@@ -85,6 +85,17 @@ async function main() {
   console.log('readonly list_dir     : allow (len=' + String(roRead).length + ')')
   if (String(roRead).indexOf('DENIED') !== -1) throw new Error('readonly must allow read tools')
 
+  // A host-bound worker must fail closed even on the ordinary desktop profile.
+  const remoteAgent = { plugins: host, serviceBinding: { id: 'remote', hostId: 'host', userId: 'user' } }
+  const remoteContext = { ...baseCtx('workspace'), agent: remoteAgent }
+  const denied = await host.executeTool('list_dir', { path: '.' }, remoteContext)
+  if (!String(denied).includes('DENIED')) throw new Error('host session without a policy must deny tools')
+  remoteAgent.serviceToolPolicy = tool => tool.name === 'list_dir'
+  const allowed = await host.executeTool('list_dir', { path: '.' }, remoteContext)
+  if (String(allowed).includes('DENIED')) throw new Error('host session policy should allow its selected tool')
+  const blocked = await host.executeTool('fake_command', { command: 'echo hi' }, remoteContext)
+  if (!String(blocked).includes('DENIED')) throw new Error('host session policy must reject other tools')
+
   approveCalls = []
   const roCmd = await host.executeTool('fake_command', { command: 'echo hi' }, baseCtx('readonly'))
   console.log('readonly command      :', roCmd, '| approveCalls=' + approveCalls.length)

@@ -18,6 +18,19 @@ are implemented by upper-layer plugins. Cordis itself does not define them.
 
 ## Agent Service conversation boundary (development)
 
+The desktop-hosted Service is an in-process transport over the existing PluginHost,
+Cordis runtime and AgentPool, not a second Agent or child process. Its ingress
+assigns private pool keys and routes events and approvals per remote session.
+The shared sessions service keeps host-bound state transient and desktop state
+on disk; the standalone Service uses its in-memory sessions adapter. Connector
+repository configuration and HESYN prompts are scoped to service bindings.
+Stopping or failing the transport releases its workers, connector and prompt
+without reconfiguring or disposing the desktop host. Simulated Host and model
+tests cover shared runtime, isolation, cleanup and restart on embedded Node 16;
+actual HESYN, browser IndexedDB recovery and Win7 hardware remain unverified.
+Future transport and platform adapters can be replaced without changing the
+Agent execution contracts.
+
 The local HESYN development bridge reuses the existing HostConnector and Cordis
 service; it owns only short-lived, read-only snapshots and an in-memory session-to-window
 binding. The Node 16 adapter is limited to loopback and uses an explicitly isolated
@@ -25,9 +38,8 @@ data directory. It is not a production authentication boundary. Snapshot delay,
 real-model and target-machine validation limits are recorded in `AGENT-SERVICE.md`.
 
 Remote conversation history belongs to the browser's IndexedDB at a stable origin,
-not to the Service's disk. The Service injects an in-memory implementation of the
-existing Cordis `sessions` service and still uses the Agent reducer and execution
-loop; desktop persistence remains unchanged. The Service keeps bounded per-session
+not to the Service's disk. Both session adapters use the Agent reducer and execution loop; desktop
+persistence remains unchanged. The Service keeps bounded per-session
 transient events and durable identity, authorization, receipt and audit metadata.
 Existing Service history files are neither automatically deleted nor exposed by the
 new API. Service shared long-term memory is disabled; client-supplied compressed

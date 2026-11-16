@@ -5,16 +5,20 @@ const os = require('os')
 const path = require('path')
 const http = require('http')
 const { createService } = require('../service')
+const { PluginHost } = require('../src/main/plugins/plugin-host')
+const { AgentPool } = require('../src/main/agent/agent-pool')
+const { SettingsStore } = require('../server/settings-store')
+const { AgentService } = require('../src/main/agent-service')
 const { HostConnector } = require('../src/main/host-connector/client')
 const { hash } = require('../src/main/service/repository')
 
 function request(port, method, route, token, body, origin) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? '' : JSON.stringify(body)
-    const req = http.request({ hostname: '127.0.0.1', port, path: route, method, headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(origin ? { origin } : {}), ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}) } }, res => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: route, method, agent: false, headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(origin ? { origin } : {}), ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}) } }, res => {
       let text = ''; res.on('data', chunk => { text += chunk }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: text ? JSON.parse(text) : null }))
     })
-    req.on('error', reject); req.end(payload)
+    req.on('error', error => { error.message += ' [' + method + ' ' + route + ']'; reject(error) }); req.end(payload)
   })
 }
 async function main() {
@@ -208,6 +212,71 @@ async function main() {
     assert(largeFinished && !largeFinished.failed, 'large-history turn must finish')
     const otherOversized = await request(port, 'POST', '/api/v1/sessions', userToken, { padding: 'x'.repeat(140000) }, 'http://127.0.0.1:5181')
     assert.equal(otherOversized.status, 413, 'non-message endpoints retain their small body bound')
+    await connector.close(); connector = null
+    await service.close(); service = null
+    const desktopHome = path.join(home, 'desktop')
+    const settings = new SettingsStore(desktopHome)
+    settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'test', model: 'test-model', workspacePath: desktopHome })
+    const host = new PluginHost({ settings, workspaceRoot: desktopHome })
+    const desktopEvents = []
+    const sharedPool = new AgentPool({ settings, pluginHost: host, sessionRoot: path.join(desktopHome, 'sessions'), emit: event => desktopEvents.push(event) })
+    try {
+      await host.ready()
+      const configure = host.configure.bind(host)
+      let configureCalls = 0
+      host.configure = () => { configureCalls++; return configure() }
+      service = await createService({ home: path.join(home, 'shared-service'), config: { ...config, port: 0 }, plugins: host, pool: sharedPool })
+      assert.strictEqual(service.plugins, host)
+      assert.equal(configureCalls, 0, 'shared ingress must not reconfigure desktop plugins')
+      assert(!host.options.serviceRepository, 'shared host configuration must not be modified')
+      await assert.rejects(createService({ home: path.join(home, 'duplicate-service'), config: { ...config, port: 0 }, plugins: host, pool: sharedPool }), /SERVICE_ALREADY_MOUNTED/)
+      assert(host.get('hostConnector'), 'failed second mount must not unload the active connector')
+      const workflowBinding = { id: 'policy-probe', workspace: desktopHome, tools: { host__hesyn__hesyn_call: 'fingerprint' } }
+      service.repo.data.sessions[workflowBinding.id] = workflowBinding
+      const desktopPrompt = await host.buildSystemPrompt('', null, null, { workspaceRoot: desktopHome })
+      const servicePrompt = await host.buildSystemPrompt('', null, null, { workspaceRoot: desktopHome, serviceBinding: workflowBinding })
+      assert(!desktopPrompt.includes('HESYN 场景编辑工作流程'), 'desktop prompt must not inherit service policy')
+      assert(servicePrompt.includes('HESYN 场景编辑工作流程'), 'bound service prompt must retain its policy')
+      delete service.repo.data.sessions[workflowBinding.id]
+      const sharedPort = service.server.address().port
+      connector = new HostConnector({ url: 'http://127.0.0.1:' + sharedPort, token: hostToken, home: hostHome, allowLoopbackHttp: true,
+        getContext: async () => ({ page: 'shared' }), tools: [{ name: 'lookup', permission: 'write', parameters: { type: 'object', properties: {} }, execute: async () => 'shared result' }] })
+      await connector.start()
+      const createdShared = await request(sharedPort, 'POST', '/api/v1/sessions', userToken, { hostId: 'host', requestId: 'shared_create_1' })
+      assert.equal(createdShared.status, 201)
+      const sharedRoute = '/api/v1/sessions/' + createdShared.body.sessionId
+      assert.equal((await request(sharedPort, 'POST', sharedRoute + '/messages', userToken, { text: 'shared runtime probe', requestId: 'shared_message_1' })).status, 202)
+      let sharedFinished
+      for (let attempt = 0; attempt < 100 && !sharedFinished; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+        const events = await request(sharedPort, 'GET', sharedRoute + '/events?after=0', userToken)
+        sharedFinished = events.body.events.map(row => row.event).find(event => event.type === 'finished' && event.requestId === 'shared_message_1')
+      }
+      assert(sharedFinished && !sharedFinished.failed, 'shared pool must complete Host conversation')
+      assert(Array.from(sharedPool.workers.values()).some(worker => worker.serviceBinding && worker.serviceBinding.id === createdShared.body.sessionId))
+      assert.equal(desktopEvents.length, 0, 'remote events must not enter desktop event stream')
+      await connector.close(); connector = null
+      await Promise.all([service.close(), service.close()]); service = null
+      assert(!host.closed, 'closing entry must not dispose desktop host')
+      assert(!host.get('hostConnector'), 'closing entry must release host connector')
+      assert(sharedPool.acquire('desktop-after-service'), 'desktop pool remains usable')
+      await assert.rejects(createService({ home: path.join(home, 'failed-service'), config: { ...config, port: model.address().port }, plugins: host, pool: sharedPool }), /EADDRINUSE/)
+      assert(!host.get('hostConnector'), 'failed listen must unload its connector')
+      assert(!host.options.serviceRepository, 'failed listen must not change host configuration')
+      const launcher = new AgentService({ root: path.resolve(__dirname, '..'), home: path.join(home, 'launcher'), settingsHome: desktopHome, plugins: host, pool: sharedPool })
+      for (let i = 0; i < 2; i++) {
+        const status = await launcher.start()
+        assert(status.running && status.connectUrl)
+        assert.equal((await request(status.port, 'GET', '/api/v1/direct/info', status.key)).status, 200)
+        assert.strictEqual(launcher.service.plugins, host)
+        await launcher.stop()
+        assert(!host.closed && !host.get('hostConnector'))
+      }
+    } finally {
+      if (connector) { await connector.close(); connector = null }
+      if (service) { await service.close(); service = null }
+      await sharedPool.dispose(); await host.dispose()
+    }
     console.log('Agent Service HTTP/Host context, failure-event and request-size checks passed (test Host only)')
   } finally {
     if (connector) await connector.close()

@@ -1,6 +1,7 @@
 'use strict'
 
 const path = require('path')
+const crypto = require('crypto')
 const { Agent } = require('./agent')
 
 const not = (value) => value ? false : true
@@ -84,6 +85,61 @@ class AgentPool {
     this.lastUsed = new Map()
     this.disposals = new Set()
     this.clock = 0
+  }
+
+  /* A trusted transport owns only its own workers; external IDs never become pool keys. */
+  createIngress(options) {
+    const pool = this, opts = options || {}, ids = new Map(), bindings = new Map()
+    const prefix = 'ingress-' + crypto.randomBytes(12).toString('hex') + '-'
+    let next = 0, closed = false, closing = null
+    function lookup(id, create) {
+      if (closed) throw new Error('INGRESS_CLOSED')
+      if (typeof id !== 'string' || !id || id.length > 256) throw new Error('INGRESS_SESSION_INVALID')
+      if (!ids.has(id) && create) {
+        let key
+        do { key = prefix + (++next).toString(36) } while (pool.workers.has(key) || pool.running.has(key))
+        ids.set(id, key)
+      }
+      return ids.get(id)
+    }
+    function acquire(id, binding) {
+      const key = lookup(id, true)
+      if (binding !== undefined) {
+        if (!binding || typeof binding !== 'object') throw new Error('INGRESS_BINDING_INVALID')
+        if (pool.isRunning(key)) throw new Error('SESSION_BUSY: this session is already running')
+        bindings.set(id, binding)
+      }
+      if (!bindings.has(id)) throw new Error('INGRESS_BINDING_REQUIRED')
+      const worker = pool.acquire(key)
+      worker.serviceBinding = bindings.get(id)
+      worker.emit = event => {
+        if (typeof opts.emit === 'function') opts.emit(Object.assign({}, event, { sessionId: id }))
+      }
+      worker.approve = request => typeof opts.approve === 'function' ? opts.approve(request, id) : Promise.resolve(false)
+      return worker
+    }
+    return {
+      acquire,
+      run(id, ...args) {
+        acquire(id)
+        return pool.run(ids.get(id), ...args)
+      },
+      isRunning(id) { const key = lookup(id, false); return key ? pool.isRunning(key) : false },
+      abort(id) { const key = lookup(id, false); return key ? pool.abort(key) : false },
+      async close() {
+        if (closing) return closing
+        closed = true
+        closing = (async () => {
+          const keys = Array.from(ids.values())
+          for (const key of keys) pool.abort(key)
+          const tickets = keys.map(key => pool.running.get(key)).filter(Boolean)
+          await Promise.all(tickets.map(ticket => ticket.done))
+          await Promise.all(keys.map(key => pool.releaseWorker(key)))
+          ids.clear()
+        })()
+        return closing
+      }
+    }
   }
 
   get maxConcurrentRuns() {

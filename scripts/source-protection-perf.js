@@ -1,10 +1,14 @@
 'use strict'
-// macOS acceptance probe: independent app processes/data, alternating baseline
+// macOS/Windows acceptance probe: independent app processes/data, alternating baseline
 // and protected payloads. OS filesystem caches are NOT flushed; these are not
 // hardware-cold/Gatekeeper-first-launch or Windows 7 measurements.
 const fs = require('fs'), path = require('path'), os = require('os'), net = require('net'), cp = require('child_process'), assert = require('assert')
 const { MiniWebSocket, CdpSession, httpGetJson } = require('../src/main/agent/cdp-client')
-const root = path.resolve(__dirname, '..'), protectedBundle = path.resolve(process.argv[2] || 'release/.desktop-build/mac-arm64/delivery/Agent.app')
+const root = path.resolve(__dirname, '..')
+const isWindows = process.platform === 'win32'
+const protectedBundle = path.resolve(process.argv[2] || 'release/.desktop-build/mac-arm64/delivery/Agent.app')
+const executable = bundle => isWindows ? path.join(bundle, 'Agent.exe') : path.join(bundle, 'Contents/MacOS/Electron')
+const appDirectory = bundle => isWindows ? path.join(bundle, 'resources/app') : path.join(bundle, 'Contents/Resources/app')
 const count = Number(process.env.AGENT_PERF_SAMPLES || 30)
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function port() { const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const value = s.address().port; await new Promise(r => s.close(r)); return value }
@@ -15,7 +19,7 @@ async function sample(bundle, cycles) {
   fs.writeFileSync(path.join(userData,'agent-home/licensing/state.json'),JSON.stringify({version:1,lastSeenAt:Date.now(),trial:null,license:license.text,sequences:{[license.claims.licenseId]:license.claims.sequence}}))
   fs.writeFileSync(path.join(userData, 'config.json'), JSON.stringify({ mode: 'local', theme: 'light' }))
   const environment = { ...process.env }; delete environment.ELECTRON_RUN_AS_NODE
-  const begin = Date.now(), child = cp.spawn(path.join(bundle, 'Contents/MacOS/Electron'), ['--user-data-dir='+userData, '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port='+debug], { env: environment, stdio: ['ignore','pipe','pipe'] })
+  const begin = Date.now(), child = cp.spawn(executable(bundle), ['--user-data-dir='+userData, '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port='+debug], { env: environment, stdio: ['ignore','pipe','pipe'] })
   let log = '', socket, firstPage = null
   for (const stream of [child.stdout,child.stderr]) stream.on('data', d => { log = (log + d).slice(-4000) })
   try {
@@ -45,11 +49,16 @@ async function sample(bundle, cycles) {
     const before=await resources()
     for(let i=0;i<cycles;i++)rows.push(...(await loop()).map(r=>({...r,phase:'repeat'})))
     const after=await resources()
-    const rssKb=Number(cp.execFileSync('ps',['-o','rss=','-p',String(child.pid)],{encoding:'utf8'}).trim())
+    const rssKb=isWindows
+      ? Number(cp.execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command','(Get-Process -Id '+child.pid+' -ErrorAction Stop).WorkingSet64'],{encoding:'utf8'}).trim())/1024
+      : Number(cp.execFileSync('ps',['-o','rss=','-p',String(child.pid)],{encoding:'utf8'}).trim())
     return { readyMs,windowObservedMs:firstPage,fcpMs:fcp,rows,before,after,mainRssKb:rssKb }
   } finally {
     if(socket&&socket.socket)socket.socket.destroy()
-    child.kill('SIGTERM')
+    if (isWindows && child.exitCode===null && child.signalCode===null) {
+      // Terminate only this isolated launch and its descendants, including its service.
+      try { cp.execFileSync('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{stdio:'ignore'}) } catch (_) {}
+    } else child.kill('SIGTERM')
     for(let i=0;i<100&&child.exitCode===null&&child.signalCode===null;i++)await sleep(20)
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL')
     await sleep(100);fs.rmSync(userData,{recursive:true,force:true,maxRetries:20,retryDelay:100})
@@ -58,18 +67,21 @@ async function sample(bundle, cycles) {
 function p95(values){const rows=values.slice().sort((a,b)=>a-b);return rows[Math.ceil(rows.length*.95)-1]}
 function summary(samples){return {readyP95Ms:p95(samples.map(s=>s.readyMs)),windowObservedP95Ms:p95(samples.map(s=>s.windowObservedMs)),firstModuleP95Ms:p95(samples.flatMap(s=>s.rows.filter(r=>r.phase==='first').map(r=>r.ms))),repeatModuleP95Ms:p95(samples.flatMap(s=>s.rows.filter(r=>r.phase==='repeat').map(r=>r.ms))),maxListenerGrowth:Math.max(...samples.map(s=>s.after.JSEventListeners-s.before.JSEventListeners)),maxNodeGrowth:Math.max(...samples.map(s=>s.after.Nodes-s.before.Nodes))}}
 async function main(){
-  assert.strictEqual(process.platform,'darwin');assert(Number.isInteger(count)&&count>=1&&count<=60)
-  const baselineRoot=await require('./build-desktop').buildTarget('mac-'+process.arch,{noZip:true,outRoot:path.join(root,'release/.desktop-build/performance-baseline')})
-  const baselineBundle=path.join(baselineRoot,'Agent.app'),app=path.join(baselineBundle,'Contents/Resources/app')
+  assert(process.platform==='darwin'||isWindows,'supported hosts: macOS and Windows');assert(Number.isInteger(count)&&count>=1&&count<=60)
+  if (isWindows) { assert.strictEqual(process.arch,'x64'); assert(process.argv[2], 'provide the unpacked protected Windows directory') }
+  assert(fs.existsSync(executable(protectedBundle)) && fs.existsSync(appDirectory(protectedBundle)), 'protected app directory must contain executable and resources/app')
+  const target=isWindows?'win-x64':'mac-'+process.arch
+  const baselineRoot=await require('./build-desktop').buildTarget(target,{noZip:true,outRoot:path.join(root,'release/.desktop-build/performance-baseline')})
+  const baselineBundle=isWindows?baselineRoot:path.join(baselineRoot,'Agent.app'),app=appDirectory(baselineBundle)
   require('./desktop/license-policy').stamp(app)
-  fs.writeFileSync(path.join(app,'distribution.json'),JSON.stringify({formatVersion:1,target:'mac-'+process.arch,version:require('../package.json').version,kind:'app-bundle',directoryTakeover:true}))
-  const baselineMeta={formatVersion:1,target:'mac-'+process.arch,version:require('../package.json').version,electron:'22.3.27',node:'16.17.1',chromium:'108',uiBuild:require('../src/main/agent/ui-build').computeUiBuild(path.join(app,'src/renderer')),packageBuildId:require('../shell/installer').computePackageBuildId(app)}
+  fs.writeFileSync(path.join(app,'distribution.json'),JSON.stringify({formatVersion:1,target,version:require('../package.json').version,kind:isWindows?'nsis':'app-bundle',directoryTakeover:!isWindows}))
+  const baselineMeta={formatVersion:1,target,version:require('../package.json').version,electron:'22.3.27',node:'16.17.1',chromium:'108',uiBuild:require('../src/main/agent/ui-build').computeUiBuild(path.join(app,'src/renderer')),packageBuildId:require('../shell/installer').computePackageBuildId(app)}
   fs.writeFileSync(path.join(app,'desktop-build.json'),JSON.stringify(baselineMeta))
-  cp.execFileSync('codesign',['--force','--deep','--sign','-',baselineBundle],{stdio:'ignore'})
+  if(!isWindows)cp.execFileSync('codesign',['--force','--deep','--sign','-',baselineBundle],{stdio:'ignore'})
   const samples={baseline:[],protected:[]}
   for(let i=0;i<count;i++)for(const kind of i%2?['protected','baseline']:['baseline','protected']){const value=await sample(kind==='baseline'?baselineBundle:protectedBundle,i===0?20:1);samples[kind].push(value);console.log(kind+' '+(i+1)+'/'+count+' ready='+value.readyMs+'ms')}
   const baseline=summary(samples.baseline),protectedStats=summary(samples.protected)
-  const report={platform:os.platform(),release:os.release(),arch:os.arch(),cpu:os.cpus()[0].model,cpuCount:os.cpus().length,memoryBytes:os.totalmem(),storage:cp.execFileSync('diskutil',['info','/'],{encoding:'utf8'}),power:cp.execFileSync('pmset',['-g','batt'],{encoding:'utf8'}),samplesPerBuild:count,dataset:'isolated empty user data with device-bound signed test license in both builds',notes:'Ready includes initialized numeric knowledge/capability/workflow counts. Alternating independent process launches. OS caches not flushed; module actions aligned at requestAnimationFrame to reduce frame-phase jitter and followed by two paint frames; windowObserved is CDP page detection, not native compositor first paint; no Win7/physical Linux claim; real-history workload and service/renderer child RSS need separate profiling.',baseline,protected:protectedStats,relativeStartup:protectedStats.readyP95Ms/baseline.readyP95Ms,relativeFirstModule:protectedStats.firstModuleP95Ms/baseline.firstModuleP95Ms,relativeRepeatModule:protectedStats.repeatModuleP95Ms/baseline.repeatModuleP95Ms,samples}
+  const report={platform:os.platform(),release:os.release(),arch:os.arch(),cpu:os.cpus()[0].model,cpuCount:os.cpus().length,memoryBytes:os.totalmem(),storage:isWindows?null:cp.execFileSync('diskutil',['info','/'],{encoding:'utf8'}),power:isWindows?null:cp.execFileSync('pmset',['-g','batt'],{encoding:'utf8'}),samplesPerBuild:count,dataset:'isolated empty user data with device-bound signed test license in both builds',notes:'Ready includes initialized numeric knowledge/capability/workflow counts. Alternating independent process launches. OS caches not flushed; module actions aligned at requestAnimationFrame to reduce frame-phase jitter and followed by two paint frames; windowObserved is CDP page detection, not native compositor first paint; no Win7/physical Linux claim; real-history workload and service/renderer child RSS need separate profiling.',baseline,protected:protectedStats,relativeStartup:protectedStats.readyP95Ms/baseline.readyP95Ms,relativeFirstModule:protectedStats.firstModuleP95Ms/baseline.firstModuleP95Ms,relativeRepeatModule:protectedStats.repeatModuleP95Ms/baseline.repeatModuleP95Ms,samples}
   report.accepted=count>=30&&report.relativeStartup<=1.1&&report.relativeFirstModule<=1.1&&report.relativeRepeatModule<=1.1&&protectedStats.readyP95Ms<=3000&&protectedStats.firstModuleP95Ms<=500&&protectedStats.repeatModuleP95Ms<=150
   fs.mkdirSync(path.join(root,'release/validation'),{recursive:true});fs.writeFileSync(path.join(root,'release/validation/source-protection-perf.json'),JSON.stringify(report,null,2)+'\n')
   console.log(JSON.stringify({baseline,protected:protectedStats,relativeStartup:report.relativeStartup,relativeFirstModule:report.relativeFirstModule,relativeRepeatModule:report.relativeRepeatModule,accepted:report.accepted}))

@@ -9,6 +9,27 @@ const { allowsDirectoryTakeover } = require('../shell/installer')
 const { prune } = require('./release-retention')
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-distribution-'))
 try {
+  const guard = require('./desktop/windows-integrity')
+  const medium = { level: 'medium', sddl: 'S:(ML;;NW;;;ME)' }
+  assert.deepStrictEqual(guard.verify('Agent.exe', () => JSON.stringify(medium)), medium)
+  for (const value of [{ level: 'low', sddl: 'S:(ML;;NW;;;LW)' }, { level: 'unsupported', sddl: '?' }]) {
+    assert.throws(() => guard.verify('Agent.exe', () => JSON.stringify(value)), /INSTALLER_INTEGRITY_NOT_MEDIUM/)
+  }
+  assert.throws(() => guard.verify('Agent.exe', () => '{}'), /INSTALLER_INTEGRITY_NOT_MEDIUM/)
+  assert.throws(() => guard.verify('Agent.exe', () => { throw Error('INSPECTION_DENIED') }), /INSPECTION_DENIED/)
+  if (process.platform === 'win32') {
+    const output = path.join(temporary, 'integrity-output'), staged = path.join(temporary, 'integrity-staged')
+    const previous = path.join(output, 'Agent-win-x64', 'Agent.exe')
+    fs.mkdirSync(path.dirname(previous), { recursive: true }); fs.writeFileSync(previous, 'old-valid')
+    fs.mkdirSync(staged); fs.writeFileSync(path.join(staged, 'Agent.exe'), 'unverified-new')
+    const inspect = guard.verify
+    try {
+      guard.verify = () => { throw Error('INSTALLER_INTEGRITY_NOT_MEDIUM') }
+      assert.throws(() => publish({ target: 'win-x64', staged }, output), /INSTALLER_INTEGRITY_NOT_MEDIUM/)
+      assert.strictEqual(fs.readFileSync(previous, 'utf8'), 'old-valid', 'label failure leaves the old delivery intact')
+      assert.strictEqual(fs.readFileSync(path.join(staged, 'Agent.exe'), 'utf8'), 'unverified-new', 'candidate is not moved on label failure')
+    } finally { guard.verify = inspect }
+  }
   assert.strictEqual(entryName('win-x64'), 'Agent.exe')
   const windows = builderConfig('win-x64', temporary)
   assert.strictEqual(windows.nsis.oneClick, false, 'Windows uses the assisted installer')
