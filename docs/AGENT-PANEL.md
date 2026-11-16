@@ -1,15 +1,15 @@
 # AgentPanel：可远程嵌入的 Agent 聊天组件
 
-状态：`1.0.15`，2026-11-10。启动时存在未确认操作的面板保留在页面，供人工核对并使用恢复按钮；不会自动重新提交。此前的基础浏览器测试使用测试 Host 与模型替身，真实授权模型和 Win7 真机验收仍未完成。
+状态：`1.0.24`，2026-11-16。同代次事件缓冲裁剪可从有界完整结果恢复；执行中继续轮询及审批，不重发请求。启动时存在未确认操作的面板保留在页面，供人工核对并使用恢复按钮；不会自动重新提交。此前的基础浏览器测试使用测试 Host 与模型替身，真实授权模型和 Win7 真机验收仍未完成。
 
 ## 1. 入口与版本
 
-Service 以固定版本路径提供组件，本机开发入口为 `http://127.0.0.1:18090/panel/1.0.15/`：
+Service 以固定版本路径提供组件，本机开发入口为 `http://127.0.0.1:18090/panel/1.0.24/`：
 
 ```text
-http://127.0.0.1:18090/panel/1.0.15/agent-panel.js
-http://127.0.0.1:18090/panel/1.0.15/host-storage.js
-http://127.0.0.1:18090/panel/1.0.15/manifest.json
+http://127.0.0.1:18090/panel/1.0.24/agent-panel.js
+http://127.0.0.1:18090/panel/1.0.24/host-storage.js
+http://127.0.0.1:18090/panel/1.0.24/manifest.json
 ```
 
 - `agent-panel.js`：ESM 自定义元素，导出 `AgentPanel`、`AgentPanelElement`、`defineAgentPanel`、`version`。
@@ -31,8 +31,15 @@ http://127.0.0.1:18090/panel/1.0.15/manifest.json
                img-src 'self' data:">
 <div id="agent"></div>
 <script type="module">
-  import AgentPanel from 'http://127.0.0.1:18090/panel/1.0.15/agent-panel.js'
-  import { createHostStorage } from 'http://127.0.0.1:18090/panel/1.0.15/host-storage.js'
+  // 后端使用已配置的连接凭证查询 /api/v1/direct/info，返回 panelVersion。
+  const info = await fetch('/agent-service-info', { cache: 'no-store' })
+  if (!info.ok) throw new Error('无法查询 Agent 组件版本')
+  const { panelVersion } = await info.json()
+  if (typeof panelVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(panelVersion)) throw new Error('组件版本无效')
+  const base = 'http://127.0.0.1:18090/panel/' + panelVersion
+  const [{ default: AgentPanel }, { createHostStorage }] = await Promise.all([
+    import(base + '/agent-panel.js'), import(base + '/host-storage.js')
+  ])
 
   const panel = await AgentPanel.mount(document.getElementById('agent'), {
     endpoint: 'http://127.0.0.1:18090',
@@ -42,7 +49,7 @@ http://127.0.0.1:18090/panel/1.0.15/manifest.json
 </script>
 ```
 
-参考宿主代码见 `examples/agent-panel/`；它依赖宿主自行实现 `/agent-session-ticket` 后端，不是独立可运行的 HESYN 集成。宿主后端负责创建会话、换取短期票据；浏览器不保存用户长期 Bearer。
+参考宿主代码见 `examples/agent-panel/`；它依赖宿主自行实现 `/agent-service-info` 版本发现代理与 `/agent-session-ticket` 票据后端，不是独立可运行的 HESYN 集成。宿主后端负责创建会话、换取短期票据；浏览器不保存用户长期 Bearer。
 
 ## 3. 生命周期
 
@@ -172,6 +179,7 @@ panel.setTheme('auto')
 | `saveApprovals(approvals)` | 保存当前待审批列表。 |
 | `approvalDecision(id, approved, status)` | 记录审批决定（`pending`/`confirmed`/`failed`）。 |
 | `markGap()` | 标记不可恢复的事件缺口。 |
+| `recover(expectedCursor, epoch, checkpoint)` | 新增可选能力；同一事务核对代次、期望游标、完整 `finished` 及待确认 requestId，替换完整历史与记忆，将游标推进到检查点高水位，并记录跳过进度的恢复事实。不得执行工具或发送消息。未实现的旧适配器仍可正常连续同步，发生缺口时提示更新，不静默丢数据。 |
 | `rebase(epoch, force?)` | 无 `gap` 时切换服务代次并清零游标。存在 `pending` 且未传 `force` 时拒绝；`force: true` 仅在用户人工核对后通过“我已核对，重新同步”调用，清除本地待确认标记；`gap` 仍阻断。 |
 | `listSessions()` | 可选；返回同一 `userId` + `hostId` 下的 `[{ sessionId, name, preview, updatedAt }]`，供内置历史列表使用。不实现时组件不显示历史条目。 |
 | `renameSession(sessionId, name)` | 可选；保存会话名称（最多 40 字符），供内置历史重命名使用。 |
@@ -190,7 +198,9 @@ panel.setTheme('auto')
 ## 6. 恢复与安全边界
 
 - Service 仅保留运行期事件与运行元数据，不持久化聊天历史、Prompt 或完整工具上下文。
-- 事件每会话最多 500 条，字节缓冲上限为 `2 * messageBodyMaxBytes + 4 MiB`；它仍是有限的运行期缓冲，不保证断线恢复。浏览器未在 Service 崩溃/重启前保存的事件无法重建；组件报告 `gap` 并停止发送，不猜测历史。
+- 事件每会话最多 500 条，字节缓冲上限为 `2 * messageBodyMaxBytes + 4 MiB`。同代次另保留至多一个最新完整 `finished` 检查点，单个检查点不超过同一字节上限；仍在事件行内时共享引用，裁剪后继续在内存保留，不写入磁盘。超限的新结果会清除旧检查点，防止误用旧结果。
+- `/events` 遇到同代次缺口时额外返回 `checkpoint: { sequence, event, cursor }`，其中 `sequence` 是原完成事件序号，`cursor` 是响应时的事件高水位；两者可能不同，其间只丢弃实时展示进度，完整消息与工具事实来自完成结果。宿主 `recover` 提交历史、游标与恢复记录后才恢复发送。若待确认请求与检查点不匹配，执行中保持轮询、审批和停止能力，等待当前请求的完整结果，绝不清除或重发 pending。
+- 组件及参考存储固定版本路径都须升级到 `1.0.24`；既有版本目录不原地改写。无需删除浏览器历史或重建 IndexedDB。自定义适配器须补充 `recover`。服务重启或检查点不存在、超限、非法时仍不能猜测或重建丢失历史，保留人工核对边界。
 - Service 重启后须由宿主重新注入票据；若无未确认请求、无已知缺口且无运行中执行，组件切换新代次并保留已存历史。这不保证恢复未保存事件。存在 `pending` 或缺口时阻断，等待人工核对，**不自动重放结果不确定的外部操作**。
 - 消息回执不能证明业务副作用的最终状态；不得根据回执自动重发未确认操作。
 - Host 传输 ID 不是稳定业务 operationId，业务操作状态查询和 Host SSE 断线期间命令、通知的无损恢复尚未实现。测试 Connector 的重新注册与结果或摘要补交不等于业务对账或无损恢复。
@@ -209,11 +219,18 @@ panel.setTheme('auto')
 - `node scripts/agent-panel-smoke.js`：跨源入口、CORS 预检（含 PUT）、票据单次使用、面板令牌、重启失效与续签、模型设置读写与密钥不回显、组件包不含 `indexedDB`/`iframe` 引用。
 - `node scripts/agent-panel-browser-smoke.js`：真实 Chromium 108 中跨源加载、挂载、发送、流式回复、工具与审批、模型下拉与设置弹窗、空闲轮询不重绘消息区（上翻阅读位置保持）、卸载/重挂载、页面刷新、Service 重启后重新注入票据、销毁；宿主不接管时内置历史列表可搜索、重命名、删除并自动新建会话；历史来自宿主 IndexedDB；HTTPS 固定版本入口以自签名证书在本机验证。
 - `npm run check:node16 -- agent-panel-smoke agent-service-smoke host-connector-smoke host-integration-smoke`：在 Electron 22.3.27 内嵌 Node 16.17.1 下通过，4 项共约 5.2 秒。
-- 当前 `1.0.15` 的摘要以其 manifest 为准；版本化路径发布后不得原地改动。
+- 当前 `1.0.24` 的摘要以其 manifest 为准；版本化路径发布后不得原地改动。
 - `1.0.12` 的“我已核对，重新同步”与 `rebase(epoch, force)` 由 `node scripts/agent-panel-smoke.js`（产物与清单）及 HESYN `tests/unit/scene-data.test.ts`（强制 rebase 清 `pending`、`gap` 仍阻断、按项目隔离会话标识）覆盖。
 - `1.0.14` 的阻断状态挂载与人工恢复沿用；不使用 `1.0.13` 的自动重发方案。
 - `1.0.15` 新增的浏览器回归覆盖生成状态、单按钮停止、401 续签、轮询失败恢复、UTF-8 大小预检和不确定写入禁止自动重发；本次执行因测试浏览器 `CDP_DISCONNECTED` 中断，尚未通过。以上 2026-11-09 浏览器结果为此前版本证据，不能作为本版通过证明。
 - 使用测试 Host 与确定性模型替身，不是 HESYN 或授权模型验收；未在 Win7 真机验证，自签名证书不代表生产证书。
+
+### 2026-11-16：同代次缓冲裁剪恢复定向验证
+
+- 内嵌 Node 16.17.1：`npm run check:node16 -- agent-panel-smoke agent-service-smoke`，两组通过；覆盖检查点跨 601 条裁剪保留、授权/代次隔离、超限新结果不误用旧结果，以及既有共享运行时边界。
+- `node scripts/agent-panel-browser-smoke.js --gap`：真实 Electron22/Chromium108，测试 Host/模型与宿主 IndexedDB。覆盖执行中/空闲时各 650 条事件裁剪、待确认消息与审批/停止保留、完整结果恢复且不重复请求、宿主/独立页面两套存储及多标签页游标冲突。不是实际 HESYN 或长期压力验收。
+- 后续放大验证：设置 `AGENT_PANEL_OVERFLOW_EVENTS=100000` 后执行同一 `--gap` 用例，执行中和空闲时各 100000 条事件（共 200000 条）通过。默认 650 是快速回归样本量，不是产品总事件数上限；该突发测试不等同于数天的真实持续运行或逐条进度无损回放。
+- 功能交互与图像验收分别记录：本机 CDP 截图超时，系统窗口截图为黑图，未宣称图像验收通过；可在可用桌面环境附加 `--screenshot` 复测。未运行整套浏览器测试或本轮全量检查，未打安装包，未在 Win7 真机验证。
 
 ## 9. 已知限制
 
@@ -222,3 +239,7 @@ panel.setTheme('auto')
 - 多标签页写入由宿主 Adapter 决定，组件未实现租约/围栏。
 - 审批请求本身保存在 Service 内存，Service 重启后不会恢复待审批授权。
 - 组件只覆盖聊天、工具状态、审批、取消和运行状态，不包含桌面设置、终端、插件管理或全局文件浏览。
+
+## 稳定连接入口与版本发现（2026-11-16）
+
+直连宿主只接收服务根连接地址和凭证；每次挂载或重新连接，通过认证头调用 `GET /api/v1/direct/info`（`cache: no-store`），校验返回的 `panelVersion` 并从同一 Origin 加载对应不可变版本模块。不得在宿主写死版本或仅按 Origin 缓存；执行中不强制热换，也不重发消息。发现/加载失败明确报错，不回退旧版本。已有 IndexedDB 原地保留，宿主适配器须提供事务式 `recover`。浏览器已注册旧的 `agent-panel` 时，新版使用其自身的版本化标签，`AgentPanel.tag` 返回实际标签；宿主应持有返回的元素，不能假定固定标签。该注册行为从 1.0.24 起提供，旧版本之间的同页升级仍需安全刷新。

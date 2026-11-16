@@ -1,13 +1,12 @@
 // 本机开发示例：回环 HTTP 需显式启用；远程部署须改为实际 HTTPS Service origin。
 // 宿主后端（不是浏览器）持有用户 Bearer，负责创建会话并按需签发一次性面板票据；
 // 浏览器只拿到短期票据与面板令牌，不接触长期密钥。
-// 本示例依赖宿主实现 /agent-session-ticket；不代表真实 HESYN 联调或验收。
-import AgentPanel from 'http://127.0.0.1:18090/panel/1.0.8/agent-panel.js'
-import { createHostStorage } from 'http://127.0.0.1:18090/panel/1.0.8/host-storage.js'
+// 本示例依赖宿主实现 /agent-service-info 与 /agent-session-ticket；不代表真实 HESYN 联调或验收。
 
 const SERVICE = 'http://127.0.0.1:18090'
 let sessionId = sessionStorage.getItem('agent-session-id') || ''
 let panel = null
+let AgentPanel = null
 
 async function ticket(request) {
   // 宿主后端：已有会话时调用 POST /api/v1/sessions/:id/tickets，
@@ -23,6 +22,16 @@ async function ticket(request) {
 }
 
 async function mount() {
+  // 宿主后端通过既有 /api/v1/direct/info 查询服务版本，浏览器不持有长期用户 Bearer。
+  const response = await fetch('/agent-service-info', { cache: 'no-store' })
+  if (!response.ok) throw new Error('无法查询 Agent 组件版本。')
+  const { panelVersion } = await response.json()
+  if (typeof panelVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(panelVersion)) throw new Error('Agent 组件版本无效。')
+  const base = SERVICE + '/panel/' + panelVersion
+  const [component, adapter] = await Promise.all([import(base + '/agent-panel.js'), import(base + '/host-storage.js')])
+  AgentPanel = component.default
+  if (AgentPanel.version !== panelVersion) throw new Error('Agent 组件版本不一致。')
+  const { createHostStorage } = adapter
   panel = await AgentPanel.mount(document.getElementById('agent'), {
     endpoint: SERVICE,
     sessionId: sessionId || undefined,

@@ -327,6 +327,7 @@ class AgentPanelElement extends HTMLElement {
       setTimeout(() => { if (!this._destroyed && this._ready) this._focusInput() }, 0)
     } catch (error) {
       this._handleStartFailure(error)
+      if (error && error.code === 'EVENT_RECOVERY_PENDING') return this
       throw error
     }
     return this
@@ -343,6 +344,17 @@ class AgentPanelElement extends HTMLElement {
   }
 
   _handleStartFailure(error) {
+    if (error && error.code === 'EVENT_RECOVERY_PENDING') {
+      this._ready = false
+      this._blocked = false
+      this._setStatus('正在同步执行结果')
+      this._setError(error.message)
+      this._updateControls()
+      this._attachHostConnector()
+      this._refreshApprovals().catch(() => {})
+      this._schedulePoll()
+      return
+    }
     this._ready = false
     this._running = false
     this._blocked = /缺口|代次|未确认|已变化|无效|不匹配/.test(String(error && error.message || ''))
@@ -814,7 +826,36 @@ class AgentPanelElement extends HTMLElement {
     }
     const result = await this._request('/events?after=' + encodeURIComponent(state.cursor) + '&epoch=' + encodeURIComponent(state.epoch))
     if (!result || !Array.isArray(result.events)) throw fail('服务事件数据无效。')
-    if (result.gap || result.epoch !== state.epoch) {
+    if (result.gap && result.epoch === state.epoch) {
+      const snapshot = await this._snapshot()
+      this._acceptSnapshot(snapshot)
+      if (snapshot.epoch !== state.epoch) return this._syncEvents(allowRebase)
+      const checkpoint = result.checkpoint
+      const usable = checkpoint && Number.isSafeInteger(checkpoint.sequence) && checkpoint.sequence > 0 &&
+        Number.isSafeInteger(checkpoint.cursor) && checkpoint.cursor >= checkpoint.sequence && checkpoint.cursor > state.cursor &&
+        checkpoint.event && checkpoint.event.type === 'finished' &&
+        (!state.pending || checkpoint.event.requestId === state.pending.requestId)
+      if (!usable) {
+        if (snapshot.running) {
+          const error = fail('部分实时进度已过期，正在同步完整执行结果；不会重新执行。')
+          error.code = 'EVENT_RECOVERY_PENDING'
+          throw error
+        }
+        throw fail('服务事件历史存在缺口且没有可用的完整结果，请核对实际执行结果；不会自动重发。')
+      }
+      if (typeof this._storage.recover !== 'function') throw fail('宿主存储适配器缺少 recover，事件缺口无法安全恢复；请更新适配器。')
+      try { state = validateState(await this._storage.recover(state.cursor, state.epoch, checkpoint)) }
+      catch (error) {
+        if (error.message === '其他页面已更新会话，请重试同步。') return this._syncEvents(allowRebase)
+        throw error
+      }
+      this._messages.querySelectorAll('[data-transient]').forEach(element => element.remove())
+      this._streams.clear()
+      this._paint(state)
+      this._emit('recovered', { cursor: state.cursor, epoch: state.epoch })
+      return this._syncEvents(false)
+    }
+    if (result.epoch !== state.epoch) {
       if (allowRebase === false) throw fail('服务事件历史存在缺口。')
       const snapshot = await this._snapshot()
       // 新代次从游标 0 开始提供事件，可重新跟上当前会话（包括正在执行的任务）。
@@ -886,6 +927,10 @@ class AgentPanelElement extends HTMLElement {
       this._emit('status', { running: this._running })
     } catch (error) {
       if (this._destroyed || this._suspended || !this._connected || (error && error.name === 'AbortError')) return
+      if (error && error.code === 'EVENT_RECOVERY_PENDING') {
+        this._handleStartFailure(error)
+        return
+      }
       this._pollFailures += 1
       this._ready = false
       const blocked = /缺口|代次|未确认|已变化|不匹配|无效/.test(String(error && error.message || ''))
@@ -1002,7 +1047,7 @@ class AgentPanelElement extends HTMLElement {
   }
 
   async _cancel() {
-    if (!this._ready || this._busy || !this._running) return
+    if (!this._connected || this._blocked || this._busy || !this._running) return
     this._busy = true
     this._updateControls()
     try {
@@ -1545,7 +1590,9 @@ class AgentPanelElement extends HTMLElement {
   _updateControls() {
     if (!this._send) return
     const settling = !this._running && Boolean(this._state && this._state.pending)
-    this._send.disabled = !this._ready || this._busy || (!this._running && (!this._input.value.trim() || settling))
+    this._send.disabled = this._busy || (this._running
+      ? !this._connected || this._blocked
+      : !this._ready || !this._input.value.trim() || settling)
     this._input.disabled = !this._ready
     this._send.title = this._running ? '停止' : settling ? '正在同步上一条消息结果' : '发送'
     this._send.setAttribute('aria-label', this._running ? '停止执行' : '发送')
@@ -1808,22 +1855,28 @@ class AgentPanelElement extends HTMLElement {
   }
 }
 
-if (!customElements.get('agent-panel')) customElements.define('agent-panel', AgentPanelElement)
+// Custom-element registrations cannot be replaced. A new version gets its own tag
+// only when another constructor already owns the compatibility tag.
+const PANEL_TAG = customElements.get('agent-panel') && customElements.get('agent-panel') !== AgentPanelElement
+  ? 'agent-panel-v' + VERSION.split('.').join('-') : 'agent-panel'
 
 function defineAgentPanel() {
-  if (!customElements.get('agent-panel')) customElements.define('agent-panel', AgentPanelElement)
+  if (!customElements.get(PANEL_TAG)) customElements.define(PANEL_TAG, AgentPanelElement)
+  if (customElements.get(PANEL_TAG) !== AgentPanelElement) throw fail('组件版本注册冲突，已停止挂载。')
   return AgentPanelElement
 }
 
+defineAgentPanel()
+
 const AgentPanel = Object.freeze({
-  tag: 'agent-panel',
+  tag: PANEL_TAG,
   version: VERSION,
   element: AgentPanelElement,
   define: defineAgentPanel,
   async mount(container, options) {
     if (!container || typeof container.appendChild !== 'function') throw fail('mount 需要有效的容器元素。')
     defineAgentPanel()
-    const element = document.createElement('agent-panel')
+    const element = document.createElement(PANEL_TAG)
     element.style.display = 'block'
     container.appendChild(element)
     try { await element.connect(options) } catch (error) {

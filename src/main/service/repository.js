@@ -65,9 +65,12 @@ class ServiceRepository {
   event(sessionId, event) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(sessionId)) throw Error('SERVICE_SESSION_INVALID')
     let buffer = this.eventBuffers.get(sessionId)
-    if (!buffer) { buffer = { sequence: 0, bytes: 0, rows: [] }; this.eventBuffers.set(sessionId, buffer) }
+    if (!buffer) { buffer = { sequence: 0, bytes: 0, rows: [], checkpoint: null }; this.eventBuffers.set(sessionId, buffer) }
     const row = { sequence: ++buffer.sequence, event }
     const bytes = Buffer.byteLength(JSON.stringify(row))
+    // One bounded, in-memory full result survives transient event eviction.
+    // Never persist conversation history or retain an older result after an oversized one.
+    if (event.type === 'finished') buffer.checkpoint = bytes <= this.eventBufferMaxBytes ? row : null
     buffer.rows.push({ row, bytes }); buffer.bytes += bytes
     while (buffer.rows.length > 500 || buffer.bytes > this.eventBufferMaxBytes) buffer.bytes -= buffer.rows.shift().bytes
     return row
@@ -75,6 +78,11 @@ class ServiceRepository {
   events(sessionId, after) {
     const buffer = this.eventBuffers.get(sessionId)
     return buffer ? buffer.rows.filter(item => item.row.sequence > after).map(item => item.row) : []
+  }
+  eventCheckpoint(sessionId, after, epoch) {
+    if (epoch !== this.epoch) return null
+    const buffer = this.eventBuffers.get(sessionId)
+    return buffer && buffer.checkpoint && buffer.sequence > after ? { ...buffer.checkpoint, cursor: buffer.sequence } : null
   }
   eventGap(sessionId, after, epoch) {
     const buffer = this.eventBuffers.get(sessionId)

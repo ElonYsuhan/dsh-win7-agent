@@ -107,6 +107,27 @@ async function main() {
     assert.equal(snapshot.headers['access-control-allow-origin'], panelOrigin)
     assert(!Object.prototype.hasOwnProperty.call(snapshot.body, 'messages'))
 
+    // A completed result must survive rolling-event eviction, within the same epoch only.
+    const final = { type: 'finished', requestId: 'overflow-test', messages: [{ role: 'assistant', content: 'full checkpoint' }], memory: null }
+    const completion = service.repo.event(sessionId, final)
+    for (let i = 0; i < 601; i++) service.repo.event(sessionId, { type: 'status', text: 'transient ' + i })
+    const overflow = await request({ port, path: route + '/events?after=0&epoch=' + snapshot.body.epoch, headers: bearer })
+    assert.equal(overflow.body.gap, true)
+    assert.equal(overflow.body.events.length, 0)
+    assert.equal(overflow.body.checkpoint.sequence, completion.sequence)
+    assert.equal(overflow.body.checkpoint.cursor, completion.sequence + 601)
+    assert.deepStrictEqual(overflow.body.checkpoint.event, final)
+    assert.equal((await request({ port, path: route + '/events?after=0&epoch=old', headers: bearer })).body.checkpoint, null)
+    assert.equal((await request({ port, path: route + '/events?after=0&epoch=' + snapshot.body.epoch, headers: { authorization: 'Bearer ' + 'o'.repeat(32) } })).status, 401)
+    const oversizedId = crypto.randomUUID(), oldLimit = service.repo.eventBufferMaxBytes
+    service.repo.eventBufferMaxBytes = 256
+    service.repo.event(oversizedId, final)
+    service.repo.event(oversizedId, { ...final, messages: [{ role: 'assistant', content: 'x'.repeat(1024) }] })
+    assert.equal(service.repo.eventCheckpoint(oversizedId, 0, service.repo.epoch), null, 'oversized new result must not expose stale result')
+    service.repo.eventBufferMaxBytes = oldLimit
+    assert(!fs.readFileSync(service.repo.file, 'utf8').includes('full checkpoint'), 'checkpoint must not persist')
+    console.log('PASS bounded checkpoint: 601 evictions, epoch/auth isolation, oversized-result refusal')
+
     const crossOriginWrite = await request({ port, path: route + '/cancel', method: 'POST', headers: { authorization: 'Bearer ' + token.body.token, origin: 'http://evil.example' }, body: {} })
     assert.equal(crossOriginWrite.status, 403, '面板令牌的写请求必须来自已登记 Origin')
     assert.equal((await request({ port, path: route + '/cancel', method: 'POST', headers: bearer, body: {} })).status, 200)

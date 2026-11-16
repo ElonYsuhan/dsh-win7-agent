@@ -37,6 +37,15 @@ binding. The Node 16 adapter is limited to loopback and uses an explicitly isola
 data directory. It is not a production authentication boundary. Snapshot delay,
 real-model and target-machine validation limits are recorded in `AGENT-SERVICE.md`.
 
+Within one Service epoch, rolling-event eviction is recovered by an additive
+full-completion checkpoint and the host storage adapter's atomic, cursor-fenced
+`recover` capability. The repository retains at most one completion checkpoint per
+session, bounded by its existing event-byte limit, exclusively in memory. It does
+not run business policy or repeat tools. Active requests keep their pending
+identity and approvals until a matching full result arrives; unavailable or
+invalid checkpoints fail closed. The replaceable HTTP/IndexedDB adapters use only
+Node16/Chromium108 APIs; runtime and platform dependencies are unchanged.
+
 Remote conversation history belongs to the browser's IndexedDB at a stable origin,
 not to the Service's disk. Both session adapters use the Agent reducer and execution loop; desktop
 persistence remains unchanged. The Service keeps bounded per-session

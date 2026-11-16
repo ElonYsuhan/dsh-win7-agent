@@ -63,6 +63,22 @@
             currentEpoch = epoch
             return state
           }),
+          recover: (expected, epoch, checkpoint) => transaction(state => {
+            if (state.gap || state.epoch !== epoch) throw new Error('事件历史存在缺口或服务代次已变化，无法安全恢复。')
+            if (state.cursor !== expected) throw new Error('其他页面已更新会话，请重试同步。')
+            if (!checkpoint || !Number.isSafeInteger(checkpoint.sequence) || checkpoint.sequence < 1 || !Number.isSafeInteger(checkpoint.cursor) || checkpoint.cursor < checkpoint.sequence || checkpoint.cursor <= expected) throw new Error('恢复检查点游标无效。')
+            const event = checkpoint.event
+            if (!event || event.type !== 'finished' || !Array.isArray(event.messages) || !Object.prototype.hasOwnProperty.call(event, 'memory')) throw new Error('恢复检查点缺少完整历史或记忆。')
+            if (event.messages.some(item => !item || typeof item.role !== 'string' || item.role === 'system')) throw new Error('恢复检查点包含无效历史。')
+            if (state.pending && event.requestId !== state.pending.requestId) throw new Error('完成事件与待确认请求不匹配，无法安全恢复。')
+            state.messages = event.messages
+            state.memory = event.memory
+            state.pending = null
+            state.events.push({ ...checkpoint, recovery: { after: expected, cursor: checkpoint.cursor } })
+            state.cursor = checkpoint.cursor
+            state.updatedAt = Date.now()
+            return state
+          }),
           apply: (expected, epoch, entries) => transaction(state => {
             if (state.gap || state.epoch !== epoch) throw new Error('事件历史存在缺口或服务代次已变化，无法安全恢复。')
             if (state.cursor !== expected) throw new Error('其他页面已更新会话，请重试同步。')

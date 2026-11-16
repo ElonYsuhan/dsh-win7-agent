@@ -630,7 +630,8 @@ async function createService(options) {
         const epoch = url.searchParams.get('epoch') || ''
         const gap = repo.eventGap(id, after, epoch)
         const events = gap ? [] : repo.events(id, after).slice(0, 500)
-        json(res, 200, { events, epoch: repo.epoch, gap, cursor: events.length ? events[events.length - 1].sequence : after }); return
+        const checkpoint = gap ? repo.eventCheckpoint(id, after, epoch) : null
+        json(res, 200, { events, epoch: repo.epoch, gap, cursor: events.length ? events[events.length - 1].sequence : after, checkpoint }); return
       }
       if (action === '/events/ack' && req.method === 'POST') {
         const input = await body(req)

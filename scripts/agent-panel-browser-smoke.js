@@ -57,7 +57,8 @@ function hostPage(serviceOrigin, panelVersion) {
 
 function hostScript(serviceOrigin, panelVersion) {
   const base = serviceOrigin + '/panel/' + panelVersion
-  return `import AgentPanel from ${JSON.stringify(base + '/agent-panel.js')}
+  const previous = process.argv.includes('--versions') ? "import '" + serviceOrigin + "/panel/1.0.22/agent-panel.js'\n" : ''
+  return `${previous}import AgentPanel from ${JSON.stringify(base + '/agent-panel.js')}
 import { createHostStorage } from ${JSON.stringify(base + '/host-storage.js')}
 const state = { panel: null, sessionId: localStorage.getItem('panel-session') || '', attached: 0, detached: 0, events: [] }
 const storage = createHostStorage({ databaseName: 'agent-panel-e2e' })
@@ -96,6 +97,8 @@ window.__ready = () => Boolean(window.__panel && window.__panel.connected && win
 }
 
 async function main() {
+  const overflowEvents = Number(process.env.AGENT_PANEL_OVERFLOW_EVENTS || 650)
+  assert(Number.isSafeInteger(overflowEvents) && overflowEvents > 500 && overflowEvents <= 1000000, 'overflow fixture count must be 501..1000000')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-panel-browser-'))
   const hostHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-panel-browser-host-'))
   const userToken = 'u'.repeat(32), hostToken = 'h'.repeat(32)
@@ -171,14 +174,16 @@ async function main() {
 
     const binary = electronBinary()
     browser = new BrowserDriver()
-    await browser.launch('http://127.0.0.1:' + hostPort + '/', { electronPath: binary, width: 1200, height: 900, noSandbox: process.env.SMOKE_NO_SANDBOX === '1' })
+    await browser.launch('http://127.0.0.1:' + hostPort + '/', { electronPath: binary, width: 1200, height: 900, hidden: process.platform === 'win32', noSandbox: process.env.SMOKE_NO_SANDBOX === '1' })
     try { await wait(() => browser.evaluate('typeof window.__mount === "function"'), 'host module loaded') }
     catch (error) { console.error('console:', browser.consoleErrors, 'network:', browser.networkErrors, 'url:', await browser.url()); throw error }
     await browser.evaluate('window.__mount()', { awaitPromise: true })
     await wait(() => browser.evaluate('window.__panel && window.__panel.connected && !window.__panel.running'), 'panel connected')
-    assert.equal(await browser.evaluate('document.querySelector("agent-panel") !== null'), true)
-    assert.equal(await browser.evaluate('document.querySelector("agent-panel").shadowRoot.querySelector(".panel-empty").textContent.includes("还没有消息")'), true)
+    assert.equal(await browser.evaluate('Boolean(window.__panel && window.__panel.isConnected)'), true)
+    assert.equal(await browser.evaluate('window.__panel.shadowRoot.querySelector(".panel-empty").textContent.includes("还没有消息")'), true)
     assert.equal(await browser.evaluate('window.__panelState.attached >= 1'), true, 'Host Connector attach hook must run')
+    assert.equal(await browser.evaluate('window.__panel.version'), VERSION, 'actual mounted element must use the discovered module version')
+    if (process.argv.includes('--versions')) assert.equal(await browser.evaluate('window.__panel.localName'), 'agent-panel-v' + VERSION.split('.').join('-'), 'old custom element must not pin the new module')
 
     // 顶部两行已移除；左上角“历史会话/新建会话”图标按钮交给宿主处理。
     assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-header, .panel-notice').length === 0`), true, 'header and notice rows must be removed')
@@ -198,7 +203,7 @@ async function main() {
     assert.equal(await browser.evaluate(`!window.__panel.shadowRoot.querySelector('.panel-overlay').querySelector('input[type=password]').value.includes('secret')`), true)
     await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-dialog-cancel').click(); true`)
     await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-overlay').hidden`), 'model dialog closed')
-    assert.equal(await browser.evaluate('document.activeElement === document.querySelector("agent-panel")'), true, '关闭设置后焦点应回到组件')
+    assert.equal(await browser.evaluate('document.activeElement === window.__panel'), true, '关闭设置后焦点应回到组件')
 
     // Real 401 responses must refresh the ticket and send the new bearer on both request paths.
     assert.equal(await browser.evaluate(`(async () => {
@@ -247,17 +252,74 @@ async function main() {
         root.querySelector('.panel-state').textContent.includes('正在生成') &&
         getComputedStyle(root.querySelector('.panel-state')).width !== '1px'
     })()`), true, 'running state must be visible and the composer action must switch to stop')
+    const overflowSession = await browser.evaluate('window.__panel.sessionId')
+    // The --gap scenario deliberately loses deltas; the default scenario still requires streaming.
+    if (process.argv.includes('--gap')) {
+    await browser.evaluate('(() => { window.__panel._stopTransport(); window.__panel._abort = new AbortController(); return true })()')
+      const requestsBeforeGap = modelBodies.length
+      for (let i = 0; i < overflowEvents; i++) service.repo.event(overflowSession, { type: 'status', text: 'overflow ' + i })
+      await browser.evaluate('window.__panel._poll()', { awaitPromise: true })
+      assert.equal(await browser.evaluate(`(async () => {
+        const p = window.__panel, state = await p._storage.read()
+        return !p.blocked && p.running && Boolean(state.pending) && Boolean(p._timer) &&
+          !p.shadowRoot.querySelector('.panel-send').disabled &&
+          Boolean(p.shadowRoot.querySelector('.panel-approval .panel-primary'))
+      })()`, { awaitPromise: true }), true, 'preserve pending, polling, approval and Stop during catch-up')
+      assert.equal(modelBodies.length, requestsBeforeGap, 'gap must not resend the request')
+    }
     await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-approval .panel-primary').click(); true`)
     let streamed = false
-    for (let index = 0; index < 80; index++) {
+    for (let index = 0; !process.argv.includes('--gap') && index < 80; index++) {
       if (await browser.evaluate(`Boolean(window.__panel.shadowRoot.querySelector('.panel-bubble.assistant.streaming'))`)) { streamed = true; break }
       await sleep(100)
     }
     await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-messages').textContent.includes('测试 Host 已返回结果。')`), 'assistant reply')
-    assert(streamed, 'streaming assistant bubble must appear before completion')
+    if (!process.argv.includes('--gap')) assert(streamed, 'streaming assistant bubble must appear before completion')
     assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-tool, .panel-activity, .panel-tool-history').length === 0`), true, 'tool calls and tool results must not render in the panel')
     assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-messages').textContent.includes('测试工具结果')`), false, 'tool output must stay out of the chat stream')
-    assert.equal(await browser.evaluate(`document.querySelector('agent-panel').shadowRoot.querySelectorAll('.panel-bubble.user').length === 1`), true)
+    assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-bubble.user').length === 1`), true)
+
+    await wait(() => browser.evaluate(`(async () => { const p = window.__panel; return !p.running && !p.blocked && !(await p._storage.read()).pending && !p._input.disabled })()`, { awaitPromise: true }), 'active overflow full result committed')
+    await browser.evaluate('(() => { window.__panel._stopTransport(); window.__panel._abort = new AbortController(); return true })()')
+    const callsAfterResult = modelBodies.length
+    const cursorBeforeGap = await browser.evaluate('(async () => (await window.__panel._storage.read()).cursor)()', { awaitPromise: true })
+    for (let i = 0; i < overflowEvents; i++) service.repo.event(overflowSession, { type: 'status', text: 'idle overflow ' + i })
+    await browser.evaluate('window.__panel._poll()', { awaitPromise: true })
+    assert.equal(await browser.evaluate(`(async () => {
+      const p = window.__panel, s = await p._storage.read()
+      return !p.blocked && !p._input.disabled && !s.pending && s.cursor > __CURSOR__ &&
+        s.events.some(e => e.recovery) && p.shadowRoot.querySelectorAll('.panel-bubble.user').length === 1
+    })()`.replace('__CURSOR__', String(cursorBeforeGap)), { awaitPromise: true }), true, 'idle gap restores history without duplication')
+    assert.equal(modelBodies.length, callsAfterResult, 'idle recovery must not execute a new request')
+    const adapterResult = await browser.evaluate(`(async () => {
+      const { createHostStorage } = await import('__ORIGIN__/panel/__VERSION__/host-storage.js')
+      await import('__ORIGIN__/renderer/service-session-db.js')
+      for (const [name, storage] of [['host', createHostStorage({ databaseName:'panel-recovery-contract' })], ['standalone', window.agentSessionDB]]) {
+        const identity = { userId:'fixture', hostId:'fixture', sessionId:'recover-' + name, epoch:'fixture-epoch' }
+        const a = await storage.open(identity), b = await storage.open(identity)
+        await a.reserve('pending', 'pending-id', 0)
+        const entry = { sequence:10, cursor:30, event:{ type:'finished', requestId:'wrong', messages:[{role:'assistant',content:'complete'}], memory:null } }
+        let refused = false; try { await a.recover(0, identity.epoch, entry) } catch (_) { refused = true }
+        if (!refused || !(await a.read()).pending) throw Error(name + ' cleared unmatched pending')
+        entry.event.requestId = 'pending-id'
+        const result = await a.recover(0, identity.epoch, entry)
+        if (result.cursor !== 30 || result.pending || result.messages[0].content !== 'complete') throw Error(name + ' checkpoint mismatch')
+        refused = false; try { await b.recover(0, identity.epoch, entry) } catch (_) { refused = true }
+        if (!refused) throw Error(name + ' accepted stale multi-tab recovery')
+        await a.reserve('next', 'next-id', 30)
+        await a.apply(30, identity.epoch, [{ sequence:31, event:{ ...entry.event, requestId:'next-id' } }])
+        if ((await a.read()).cursor !== 31) throw Error(name + ' cannot resume contiguous events')
+      }
+      return true
+    })()`.replaceAll('__ORIGIN__', serviceOrigin).replaceAll('__VERSION__', VERSION), { awaitPromise: true })
+    assert(adapterResult)
+    // Image capture is separate from the transport/storage regression on locked Windows desktops.
+    if (process.argv.includes('--screenshot')) {
+      fs.mkdirSync(path.join(ROOT, 'release/validation'), { recursive: true })
+      fs.writeFileSync(path.join(ROOT, 'release/validation/panel-gap-recovered.png'), Buffer.from(await browser.screenshot(), 'base64'))
+    }
+    console.log('PASS Chromium 108 + IndexedDB: active/idle ' + overflowEvents + '-event overflow, pending/approval/Stop, no replay, both adapters and multi-tab fencing')
+    if (process.argv.includes('--gap')) return
 
     // 空闲轮询不得重绘消息区：用户上翻阅读时不能被拉回底部。
     const probe = await browser.evaluate(`(() => {
@@ -568,8 +630,9 @@ function postJson(url, token, body) {
 
 async function panelLogicSmoke() {
   const calls = []
+  const registry = new Map()
   const context = {
-    VERSION, HTMLElement: class {}, customElements: { get: () => true }, TextEncoder, URL, AbortController, setTimeout, clearTimeout,
+    VERSION, HTMLElement: class {}, customElements: { get: name => registry.get(name), define: (name, constructor) => registry.set(name, constructor) }, TextEncoder, URL, AbortController, setTimeout, clearTimeout,
     fetch: async (url, options) => {
       calls.push(options.headers.authorization)
       return calls.length === 1 ? { status: 401, ok: false } : { status: 200, ok: true, json: async () => ({ ok: true }) }
@@ -587,7 +650,7 @@ async function panelLogicSmoke() {
   const panel = Object.create(context.Panel.prototype)
   let label = ''
   const button = { setAttribute: (name, value) => { label = value } }
-  Object.assign(panel, { _send: button, _sendIcon: {}, _stopIcon: {}, _input: { value: 'draft' }, _ready: true, _busy: false, _running: true })
+  Object.assign(panel, { _send: button, _sendIcon: {}, _stopIcon: {}, _input: { value: 'draft' }, _ready: true, _busy: false, _running: true, _connected: true, _blocked: false })
   panel._updateControls()
   assert.equal(label, '停止执行')
   assert.equal(button.disabled, false)

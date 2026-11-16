@@ -37,7 +37,11 @@ MCP、Skill 和插件是否可用取决于启用状态、权限、运行环境�
 
 桌面启用的 Agent Service 是进程内传输入口，与桌面共用 PluginHost、Cordis 和 AgentPool；远程会话、审批、工具授权与会话存储按宿主绑定隔离，停止入口不会关闭桌面运行时。独立服务仍可单独运行。Host Integration Protocol 的首期实现和验收状态见 [Agent Service 文档](docs/AGENT-SERVICE.md)。远程会话历史使用浏览器 IndexedDB；浏览器存储被清除、Origin 变化或服务重启前事件未保存时，历史可能不可恢复。当前不提供生产部署保证：真实授权模型、真实 HESYN 和 Win7 真机联调尚未完成；测试 Host 不代表 HESYN 验收。
 
-可嵌入的 `AgentPanel` 本机开发入口为 `http://127.0.0.1:18090/panel/1.0.8/`（组件文件为 `agent-panel.js`；回环 HTTP 仅用于显式启用的本机测试，远程须使用 HTTPS）。当前传输调用 ID 不是稳定业务 operationId，业务状态查询及 Host SSE 断线无损恢复尚未实现；不得自动重放结果不确定的副作用。宿主只需注入 Service 地址、短期票据、自身 IndexedDB 存储适配器和可选 Host 连接器；组件不使用 iframe，也不自行创建第二套 IndexedDB。聊天输入区与桌面端一致，并在 Service 开启 `allowPanelSettings` 时提供模型切换与模型设置（密钥只保存在 Service、不回显）。接口、生命周期、CORS/CSP 与版本摘要见 [AgentPanel 文档](docs/AGENT-PANEL.md)。
+可嵌入的 `AgentPanel` 本机开发入口为 `http://127.0.0.1:18090/panel/1.0.24/`（组件文件为 `agent-panel.js`；回环 HTTP 仅用于显式启用的本机测试，远程须使用 HTTPS）。当前传输调用 ID 不是稳定业务 operationId，业务状态查询及 Host SSE 断线无损恢复尚未实现；不得自动重放结果不确定的副作用。宿主只需注入 Service 地址、短期票据、自身 IndexedDB 存储适配器和可选 Host 连接器；组件不使用 iframe，也不自行创建第二套 IndexedDB。聊天输入区与桌面端一致，并在 Service 开启 `allowPanelSettings` 时提供模型切换与模型设置（密钥只保存在 Service、不回显）。接口、生命周期、CORS/CSP 与版本摘要见 [AgentPanel 文档](docs/AGENT-PANEL.md)。
+
+宿主使用稳定服务连接地址，每次打开或重连通过服务发现当前组件版本，不写死版本号；组件与存储适配器配套升级，不清除聊天记录或自动重发任务。
+
+AgentPanel `1.0.24` 支持同一服务代次内的事件缓冲裁剪恢复：配合新版 Service 和宿主适配器 `recover` 事务，从有界的完整完成结果恢复历史与游标；执行未结束时继续读取和处理审批，不清除待确认请求，不自动重发。固定版本 URL 的组件与 `host-storage.js` 必须一起更新；自定义适配器须实现该可选能力。Service 重启、检查点缺失或结果超限仍不能保证恢复。
 
 ## 开发
 
