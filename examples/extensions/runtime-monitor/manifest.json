@@ -1,0 +1,19 @@
+{
+  "formatVersion": 1,
+  "publisher": "dsh",
+  "name": "runtime-monitor",
+  "displayName": "Agent Runtime Monitor",
+  "description": "Agent 运行时监控的只读查询入口。复用宿主 telemetry 采集层（不自建采集、不另建事件总线、不新增模型调用入口），提供本轮/会话级的 Token（provider 真实口径）、TPS、上下文估算、TTFT、工具耗时与失败重试统计，输出 text/json/svg 三种报表。未获取到的指标一律返回 —，不用 0 冒充；上下文恒为估算并标注非计费口径。不输出提示词、模型密钥、供应商地址、工作区路径与工具参数。零生产依赖、零网络、零运行时下载。",
+  "version": "1.0.0",
+  "type": "plugin",
+  "engines": {
+    "extensionApi": 1,
+    "node": "16",
+    "electron": "22",
+    "chromium": "108"
+  },
+  "targets": [
+    "any"
+  ],
+  "entry": "index.cjs"
+}

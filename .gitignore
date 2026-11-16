@@ -6,3 +6,5 @@ dist/
 /.build-tools/
 /.worktrees/
 .agent-home
+/.agent/node-compile-cache/
+/.agent/validation/
