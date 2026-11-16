@@ -54,7 +54,88 @@
 
 `type: plugin`，CommonJS 入口导出 `name: 'publisher.name'`；推荐 `cordis: true`，声明 inject 并通过 ctx.effect 注册和释放资源。既有 apply/setup + PluginContext 插件仍兼容。
 
-插件代码受信任，与宿主拥有相同进程权限；包校验不是沙箱，也不是发布者签名。SHA256 用于内容完整性核对，不证明来源可信。前端不加载包内 HTML/JS，不接受安装钩子。首版不提供包依赖下载、跨扩展版本依赖求解、签名商店、任意自定义 UI 和原生二进制。
+主进程插件代码受信任，与宿主拥有相同进程权限；包校验不是沙箱，也不是发布者签名。SHA256 用于内容完整性核对，不证明来源可信。不接受安装钩子。可选 Client 入口支持加载自定义前端页面（见下节）；不提供包依赖下载、跨扩展版本依赖求解、签名商店和新增原生二进制。
+
+### Host/Client 双入口（API 1）
+
+技术分层对齐 DeepSeek Harness：Host 插件负责业务与权威状态，Client 插件由浏览器
+Cordis 装配，通过 Slots 提供真正的界面，通过公开 API 调用宿主。不是 DSH 包格式
+兼容承诺，也不迁入其现代运行时或依赖。参考与固定源码提交见架构文档。
+
+仍使用同一 formatVersion 1 / .plugin.pgk，可选字段如下：
+
+```json
+{
+  "entry": "index.cjs",
+  "client": {
+    "apiVersion": 1,
+    "root": "client",
+    "entry": "client/index.js",
+    "methods": ["list", "export"]
+  }
+}
+```
+
+- Host 入口保持 CommonJS 与真实 Cordis，公开方法通过导出的 clientMethods 对象提供；
+  方法签名为 handler(input, { signal })，返回可 JSON 序列化的值，按既有业务权限检查
+  实施，不在 Host 方法中绕过工具授权。停用时取消 signal 并等待在途调用清理。
+- client.root 是明确公开的前端资源目录；浏览器入口必须在其中，宿主入口不得在其中。
+  所有资源仍须列入 files 并通过摘要验证。Client 入口为 `.js` 经典脚本（下文 factory），
+  不是直接 ESM；仅跳过 Host CommonJS 编译检查，实际加载错误明确显示。预构建
+  离线分发，不在目标机安装依赖。
+- Host 的 clientRead 接收 id、version、digest、path，仅返回该启用版本公开目录中
+  已列入清单且摘要匹配的文件内容（Base64）。clientCall 接收同样的版本身份和
+  method、input，仅派发声明过的本插件方法；输入、结果序列化 JSON 各最多
+  1,048,576 个 UTF-16 代码单元（不是 UTF-8 字节数），每插件最多
+  32个并发调用。停用、版本变化和关闭后拒绝新调用。
+- 原生 Client 是可信代码，可以在同一文档组合自定义组件、页面、布局和交互，不能
+  将其描述为权限沙箱；其能访问页面已有应用接口。安装确认必须明确该信任边界，
+  不强制所有插件采用 iframe。Electron 的 sandbox、contextIsolation、禁止直接
+  Node 访问和顶层 IPC 验证继续保留，优先使用现有 CSP 允许的同源离线资源加载。
+- 合规插件（包括用户自行开发的插件）通过同一公开安装入口与校验规则，不要求
+  作者白名单、官方签发、人工审批或额外的 UI 专属授权。沿用现有安装确认与启用
+  配置，不把开发工具对源码安全修改的权限确认设计成产品使用门槛。
+- Client 模块由同源脚本加 SRI 加载，不使用 eval、blob script 或运行时下载依赖。
+  clientSource 返回当前启用版本入口与摘要；桌面为 file URL，HTTP 适配为同源资源。
+  清单、资源、方法调用及启停清理已实现，AMF 已通过实际 HTTP 应用业务回归与
+  Electron22 本地脚本加载专项；Win7 真机、其他平台及已安装应用升级未验收。
+
+客户端预构建入口示例（包 ID 必须一致）：
+
+```js
+window.AgentClientModules.define('example.growth', {
+  inject: ['slots'],
+  async apply(ctx, api) {
+    await api.assets.style('client/styles.css')
+    ctx.effect(() => ctx.slots.register('capabilities.tabs', {
+      id: 'example.growth',
+      title: '自定义页面',
+      mount(container) {
+        const node = document.createElement('p')
+        node.textContent = '插件自己的界面'
+        container.append(node)
+        return async () => { node.remove() }
+      }
+    }))
+  }
+})
+```
+
+当前公开 Slot 为 `capabilities.tabs`（能力中心标签页）与 `composer.toolbar`（输入框
+右侧工具栏）。标签页贡献包含唯一 id、title、mount；工具栏贡献包含唯一 id、mount。
+mount 同步返回可选的清理函数，函数可以异步，停用等待其完成。不是所有宿主界面
+均已插件化。
+
+- `api.connection.call(method, input)` 调用本插件声明的 Host 方法，固定版本及摘要。
+- `api.assets.text(path)`、`url(path, mime)`、`style(path)` 读取本插件公开目录；
+  样式与资源 URL 由加载器跟踪释放，组件自身事件及任务仍须注册 Cordis effect。
+- `api.session.current()` 返回当前会话 id 与历史粗估 token（宿主按消息身份缓存，
+  不返回消息正文），用于只读展示；插件不能借此写会话。
+- `api.dialogs` 为共享应用弹窗 confirm/prompt/alert，密码 prompt 可传
+  `{ type: 'password', maxLength: 256, signal }`；请求排队、支持取消。
+- Host 插件所需的公开服务仍通过 inject 声明；例如 AMF 需要 secretProtection。
+  旧宿主缺少 Client API 或服务时不能获得这些能力，需要更新宿主，不能假称装包即兼容。
+
 
 ## 打包
 

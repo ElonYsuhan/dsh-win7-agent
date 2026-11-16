@@ -77,7 +77,7 @@
 /* ── 浮动详情面板 ───────────────────────────────────────────── */
 .tm-panel {
   position: fixed;
-  z-index: 1200;
+  z-index: 3000;
   width: 340px;
   max-height: 62vh;
   display: flex;
@@ -225,3 +225,9 @@ html[data-theme="light"] .tm-ring-bg { stroke: #c8c8c8; }
 html[data-theme="light"] .tm-ring-fg { stroke: #5a5a5a; }
 html[data-theme="light"] .tm-pill { border-color: #cfcfcf; }
 html[data-theme="light"] .tm-pill:hover { border-color: #9a9a9a; }
+
+/* 会话历史粗估（原宿主 #contextUsage，随插件统一提供） */
+.tm-usage { font-size: var(--font-size-caption); color: var(--muted); white-space: nowrap; padding-left: 2px; }
+.tm-usage[hidden] { display: none; }
+@media (max-width: 600px) { .tm-usage { display: none; } }
+.client-toolbar-slot { display: contents; }

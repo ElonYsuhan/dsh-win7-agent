@@ -5,6 +5,7 @@ const { foundation } = require('./plugins/foundation')
 function defaultProfile(options) {
   const plugins = [
     ...foundation(options),
+    require('./plugins/secret-protection'),
     require('./plugins/licensing'),
     require('./plugins/skill-library'),
     require('./plugins/model'),

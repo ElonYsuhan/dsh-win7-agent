@@ -275,6 +275,10 @@ function getEl(id) {
   'workspacePath', 'messages', 'messagesInner', 'input', 'composerAttachments',
   'dirBrowserModal'].forEach(getEl)
 
+// Dynamic capability tabs delegate events through the real tab-list container.
+const capabilityTabs = makeEl('div'); capabilityTabs.className = 'capability-tabs'
+getEl('capabilityCenter').appendChild(capabilityTabs)
+
 const storage = new Map()
 
 /* 整页就是一个网页，「刷新」= location.reload()、「链接」= location.origin。

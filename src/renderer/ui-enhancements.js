@@ -152,12 +152,6 @@
     const labels={running:'运行中',completed:'已完成',cancelled:'已停止',failed:'出错',timed_out:'超时',blocked:'受阻',exhausted:'达到上限',interrupted:'已中断',idle:'未运行'}
     const badge=el('span','session-state state-'+status);badge.title=labels[status]||status;badge.setAttribute('aria-label',badge.title);return badge
   }
-  api.context = function(session,settings) {
-    const node=doc.getElementById('contextUsage');if(!node)return
-    const used=estimatedTokens((session&&session.messages)||[]), limit=Number(settings&&settings.contextWindowTokens)||0
-    node.textContent='≈ '+(used/1000).toFixed(1)+'k'+(limit?' / '+Math.round(limit/1000)+'k':' tokens')
-    node.title='会话内容粗略估算，不含系统提示词、工具定义与图片成本；不是模型计费数据。'
-  }
   /* 空状态的建议按**当前工作区里实际有什么**来出（用户 2026-10-17：「这几个是你写死的还是？
      到时候是内网。你能根据现状推荐有用的吗」）。
      先给一句通用兜底，拿到目录清单后再替换成贴合项目的三条。 */

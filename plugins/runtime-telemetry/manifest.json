@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "publisher": "agent",
+  "name": "runtime-telemetry",
+  "displayName": "运行监控",
+  "description": "Token、TPS、Context 与上下文估算统一由该插件提供，只读运行时指标。",
+  "version": "1.0.2",
+  "type": "plugin",
+  "engines": {
+    "extensionApi": 1,
+    "node": "16",
+    "electron": "22",
+    "chromium": "108"
+  },
+  "targets": [
+    "any"
+  ],
+  "entry": "index.cjs",
+  "client": {
+    "apiVersion": 1,
+    "root": "client",
+    "entry": "client/index.js",
+    "methods": [
+      "snapshot"
+    ]
+  }
+}

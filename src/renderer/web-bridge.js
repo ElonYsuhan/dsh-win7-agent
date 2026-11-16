@@ -122,7 +122,11 @@
     knowledgeRequest: (action, data) => action === 'list' ? request('GET', '/api/knowledge') : request('POST', '/api/knowledge/' + action, data || {}),
     memoryRequest: (action, data) => request('POST', '/api/memory/' + action, data || {}),
     knowledgeUpload: async (raw, file) => { const query = new URLSearchParams(raw); const response = await fetch('/api/knowledge/import?' + query.toString(), { method: 'POST', body: file }); const value = await response.json(); if (!response.ok) throw new Error(value.error || 'KNOWLEDGE_IMPORT_FAILED'); return value },
-    extensionRequest: (action, data) => action === 'list' ? request('GET', '/api/extensions') : request('POST', '/api/extensions/' + action, data || {}),
+    extensionRequest: async (action, data) => {
+      const result = action === 'list' ? await request('GET', '/api/extensions') : await request('POST', '/api/extensions/' + action, data || {})
+      if (action === 'clientSource') result.url = '/api/extensions/clientResource?' + new URLSearchParams({ ...data, path: result.path }).toString()
+      return result
+    },
     mcpRequest: (action, data) => action === 'list' ? request('GET', '/api/mcp') : request('POST', '/api/mcp/' + action, data || {}),
     uiStoreGet: () => request('GET', '/api/ui-store'),
     uiStorePut: (store) => request('PUT', '/api/ui-store', store),

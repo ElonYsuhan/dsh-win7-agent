@@ -41,6 +41,15 @@ function manifest(raw, target) {
     if(raw.mcp.transport==='stdio'){out.entry=relativeFile(raw.entry);if(!/\.(js|cjs)$/.test(out.entry))fail('本地 MCP 必须使用随包 Node 的 CommonJS 入口');if(raw.mcp.args!==undefined&&(!Array.isArray(raw.mcp.args)||raw.mcp.args.length>32||raw.mcp.args.some(a=>typeof a!=='string'||a.length>2048)))fail('MCP 参数无效');out.mcp.args=raw.mcp.args||[]}
     else{let url;try{url=new URL(raw.mcp.url)}catch(_){fail('MCP URL 无效')}if(!['http:','https:'].includes(url.protocol)||url.username||url.password)fail('MCP URL 无效');out.mcp.url=url.href;if(raw.mcp.bearerTokenEnv){if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.mcp.bearerTokenEnv))fail('令牌环境变量名称无效');out.mcp.bearerTokenEnv=raw.mcp.bearerTokenEnv}}
   }
+  if(raw.client !== undefined){
+    const c=raw.client
+    if(raw.type!=='plugin'||!object(c)||c.apiVersion!==1)fail('客户端入口需要 plugin / client apiVersion 1')
+    const root=relativeFile(c.root),entry=relativeFile(c.entry)
+    if(!entry.startsWith(root+'/')||!out.files[entry]||!entry.endsWith('.js'))fail('客户端入口必须位于公开资源目录并列入文件清单')
+    if(out.entry.startsWith(root+'/'))fail('宿主入口不能位于客户端公开资源目录')
+    if(!Array.isArray(c.methods)||c.methods.length>32||new Set(c.methods).size!==c.methods.length||c.methods.some(m=>typeof m!=='string'||!/^[a-z][a-zA-Z0-9]{0,63}$/.test(m)))fail('客户端方法声明无效')
+    out.client={apiVersion:1,root,entry,methods:[...c.methods]}
+  }
   if(out.entry&&!Object.prototype.hasOwnProperty.call(out.files,out.entry))fail('入口不在文件清单中')
   return out
 }

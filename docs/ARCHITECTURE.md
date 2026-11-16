@@ -16,6 +16,60 @@ are implemented by upper-layer plugins. Cordis itself does not define them.
 或不可测试的实现。重要变更必须记录问题、边界、兼容方案、验证证据与替换路径。
 完整长期规则见仓库根目录 `AGENTS.md`；平台约束见 `docs/WIN7-COMPAT.md`。
 
+## 新增业务的插件交付边界（2026-11-16）
+
+从 AMF 成长包开始，新增业务通过独立 Cordis 插件交付，而非继续将业务编入宿主入口。
+现有运行时插件分层解决执行与生命周期问题，但仅在源码中注册 core 插件并不等于实现
+了可独立安装、升级的业务插件。新增功能须复用统一离线扩展仓储与 formatVersion 1
+的 .plugin.pgk；默认预装不改变该边界。
+
+插件拥有业务逻辑、持久化、数据迁移及其自定义 UI；宿主拥有通用扩展契约、权限、
+平台能力与视图组合容器。桌面与远程入口调用同一 Cordis 服务，禁止另起 Agent Runtime
+或硬编码业务路径。
+缺少公开接入点时按本次功能所需最小补齐，不能为此预建完整插件市场或重构无关业务。
+
+### DSH 对齐与当前落地状态
+
+已核对 DeepSeek Harness 官方源码提交 39163dd30f703a79079e2d2446545cff3c453738：
+[Web Client](https://github.com/deepseek-ai/deepseek-harness/blob/39163dd30f703a79079e2d2446545cff3c453738/docs/subsystems/web-client.zh.md)、
+[Client Modules](https://github.com/deepseek-ai/deepseek-harness/blob/39163dd30f703a79079e2d2446545cff3c453738/packages/client/modules/README.md)、
+[UI Slots](https://github.com/deepseek-ai/deepseek-harness/blob/39163dd30f703a79079e2d2446545cff3c453738/packages/client/ui-slots/README.zh.md)。
+其前端是独立的浏览器 Cordis 应用：模块加载、宿主 API、界面 Slots 与具体 UI 功能
+各有职责。对齐该分层，不等于迁入其现代依赖、复制完整 React UI 或兼容其包格式。
+
+本项目新增可选 client 清单，沿用同一个 .plugin.pgk；宿主 CommonJS 入口与预构建
+浏览器经典脚本入口分开（预构建 factory，通过 AgentClientModules.define 注册，不直接加载 ESM）。Host 已提供按启用状态、版本和摘要约束的资源读取与方法调用，
+资源只读取清单中的公开前端目录，逐文件验证摘要；停用先取消并等待在途调用。
+浏览器 Cordis 由现有固定 vendor 离线包装生成，不修改上游或升级运行时。
+
+原生客户端插件属于可信代码，可在同一文档中通过 Slots 组合真正的 UI，不能把同页
+插件描述为安全隔离。其可访问页面已有应用接口；本地 Node 与直接 Electron IPC
+仍受既有 sandbox/contextIsolation 与顶层 IPC 验证约束。插件后台也仍为可信代码。
+界面可自由定义 HTML、CSS、JavaScript、组件和交互，不强制采用 iframe 或预设表单。
+安装不要求逐插件授权、作者白名单、官方签发或人工审批；自行开发的合规插件与
+其他合规插件沿用相同安装和启用流程，不设置自定义 UI 专属审批。开发工具对安全
+配置修改的权限确认不属于产品机制；资源加载优先沿用现有 CSP 的同源离线来源，
+不绕过开发环境中的安全拒绝。
+
+当前已实现 Host 契约、浏览器模块加载、capabilities.tabs Slot 与 AMF 自定义页面闭环。
+Client 通过 connection、assets、dialogs 访问宿主；桌面加载校验过的 file URL，HTTP
+入口提供同源脚本，两者保持现有 CSP。停用等待 Host 调用与 Cordis 清理，释放页面、
+样式、事件及资源 URL。原生客户端不是 iframe，也不创建第二个 Agent Runtime。
+运行时监控（Token/TPS/Context 与上下文估算）已从宿主页面迁出为独立插件
+`agent.runtime-telemetry`，通过 `composer.toolbar` Slot 与 `api.session` 只读契约接入；
+宿主不再渲染这套指标，避免出现两份实现。
+
+已通过内嵌 Node16、Chromium108 的真实 HTTP 应用安装/热加载/重启/导入导出回归，
+及 Electron22 file URL + SRI 沙箱加载专项；后者不是已安装桌面应用升级验收。
+截图采集失败、Win7 真机与其他平台未验证。未来可替换模块交付和平台凭据适配器，
+不改变插件服务、Slot、AMF 数据及持久化事实边界。
+
+停用、卸载、升级不隐式删除业务数据。默认成长包自动提供、不可删除、可导出，保护
+采用系统凭据方向；凭据不可用须明确失败，不以明文回退。AMF 文件协议、迁移和保护
+细节见 [AMF 1.0](AMF.md)。业务仓储、导入导出和工具在独立插件中，宿主仅补通用
+Client 与系统凭据服务。Windows 桌面与 Node 服务统一使用 DPAPI，避免同一仓储因
+入口不同而切换密钥封装格式；不自动迁移既有长期记忆。
+
 ## Agent Service conversation boundary (development)
 
 The desktop-hosted Service is an in-process transport over the existing PluginHost,

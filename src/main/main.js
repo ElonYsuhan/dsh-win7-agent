@@ -665,7 +665,7 @@ licensedHandle('knowledge:request', async (_event, action, data) => {
   throw new Error('KNOWLEDGE_ACTION_INVALID')
 })
 
-licensedHandle('extensions:request',async(_event,action,data)=>{const service=pluginHost.get('extensions');if(action==='list')return service.list();if(!['inspect','discard','install','enable','remove'].includes(action))throw Error('EXTENSION_ACTION_INVALID');return service[action](data||{})})
+licensedHandle('extensions:request',async(_event,action,data)=>{const service=pluginHost.get('extensions');if(action==='list')return service.list();if(!['inspect','discard','install','enable','remove','clientRead','clientCall','clientSource'].includes(action))throw Error('EXTENSION_ACTION_INVALID');return service[action](data||{})})
 
 licensedHandle('mcp:request', async (_event, action, data) => {
   const mcp = pluginHost.get('mcp')

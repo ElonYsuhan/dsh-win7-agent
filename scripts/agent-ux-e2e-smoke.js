@@ -53,7 +53,7 @@ async function main(){
   await wait(()=>driver.evaluate('document.querySelectorAll(".reference-list button").length>0'),'file roots')
   await driver.click('.reference-list button');await wait(()=>driver.evaluate('Array.from(document.querySelectorAll(".reference-list button")).some(x=>x.textContent.includes("example.txt"))'),'files')
   await driver.click('.reference-list button');ok('@文件选择插入实际项目路径',await driver.evaluate('document.getElementById("input").textContent.includes("example.txt") && document.querySelectorAll(".artifact-overlay").length===0'))
-  ok('上下文用量明确为估算',await driver.evaluate('document.getElementById("contextUsage").textContent.startsWith("≈")'))
+  /* 上下文用量估算随运行时监控插件提供，改由 telemetry 浏览器回归验证。 */
   const count=await driver.evaluate('currentSession().messages.length')
   await driver.evaluate('setInputContent("输入法选词");document.getElementById("input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,isComposing:true}));true')
   ok('中文输入法选词 Enter 不发送消息',await driver.evaluate('currentSession().messages.length')===count)

@@ -748,6 +748,15 @@ function currentSession() {
   return findSessionById(state.currentSessionId)
 }
 
+/* 运行时监控插件只拿到会话 id 与历史估算，不暴露消息正文或写接口。 */
+let sessionEstimateCache={key:'',value:null}
+function telemetrySessionSnapshot(){
+  const session=currentSession(),messages=(session&&session.messages)||[],last=messages.length?messages[messages.length-1]:null
+  const key=(session&&session.id||'')+'|'+messages.length+'|'+(last&&last.id||'')+'|'+(last&&last.content!==undefined?String(last.content).length:0)
+  if(key!==sessionEstimateCache.key)sessionEstimateCache={key,value:(window.agentUI&&window.agentUI.estimatedTokens)?window.agentUI.estimatedTokens(messages):null}
+  return {id:session&&session.id||'',estimatedTokens:sessionEstimateCache.value}
+}
+
 function conversationVisible(sessionId) {
   const frame = byId('contentFrame')
   return sessionId === state.currentSessionId && frame && !frame.classList.contains('hidden') && !document.documentElement.classList.contains('chat-hidden') && document.visibilityState !== 'hidden' && (typeof document.hasFocus !== 'function' || document.hasFocus())
@@ -1411,7 +1420,6 @@ async function selectSession(sessionId) {
     return
   }
   state.currentSessionId = sessionId
-  if (window.telemetryUI) window.telemetryUI.setSession()
   saveCurrentSessionId(sessionId)
   /* 换会话前先丢掉上一个会话留下的「思考中」引用（它们是上一个会话的 DOM 节点，
      留着会让 beginThinking 复用到一个已经不在文档里的块）。 */
@@ -1480,11 +1488,20 @@ async function deleteSession(session) {
 let confirmPriorFocus = null
 const confirmBacklog = []
 function confirmDialog(message, options) {
-  if(state.confirmResolver)return new Promise(resolve=>confirmBacklog.push({message,options,resolve}))
+  const opts = options || {}
+  if (opts.signal && opts.signal.aborted) return Promise.resolve(false)
+  if (state.confirmResolver) return new Promise(resolve => {
+    const item = { message, options, resolve(value) { if (opts.signal) opts.signal.removeEventListener('abort', abort); resolve(value) } }
+    const abort = () => { const index = confirmBacklog.indexOf(item); if (index >= 0) { confirmBacklog.splice(index, 1); item.resolve(false) } }
+    confirmBacklog.push(item)
+    if (opts.signal) opts.signal.addEventListener('abort', abort, { once: true })
+  })
   confirmPriorFocus=document.activeElement
   return new Promise((resolve) => {
-    const opts = options || {}
-    state.confirmResolver = resolve
+    const finish = value => { if (opts.signal) opts.signal.removeEventListener('abort', abort); resolve(value) }
+    const abort = () => { if (state.confirmResolver === finish) resolveConfirm(false) }
+    state.confirmResolver = finish
+    if (opts.signal) opts.signal.addEventListener('abort', abort, { once: true })
     byId('confirmTitle').textContent = opts.cancel === false ? '\u63d0\u793a' : '\u786e\u8ba4'
     byId('confirmMessage').textContent = message || '\u786e\u8ba4\u64cd\u4f5c\uff1f'
     const cancel = byId('confirmCancel')
@@ -2465,7 +2482,7 @@ function byId(id) {
   return document.getElementById(id)
 }
 
-function renderModelInfo() { if (window.agentUI) window.agentUI.context(currentSession(), state.settings); if (window.telemetryUI) window.telemetryUI.refresh() }
+function renderModelInfo() { /* 用量展示已移交运行时监控插件 */ }
 function setStatus(text) {
   const statusLine = byId('statusLine')
   if (statusLine) {
@@ -3900,7 +3917,7 @@ function updateComposerRunHint() {
    本会话在跑 → 藏发送、露停止；本会话空闲 → 反过来（哪怕别的会话在跑也照样能发）。 */
 function applyRunState() {
   const running = currentRunning()
-  if (window.agentUI) { window.agentUI.context(currentSession(), state.settings); window.agentUI.runState(running) }
+  if (window.agentUI) { window.agentUI.runState(running) }
   if (not(running)) endThinking()
   const send = byId('send')
   const stop = byId('stop')
@@ -4526,43 +4543,38 @@ async function sendMessage() {
   }
 }
 
-function promptText(title, defaultValue) {
-  const prior=document.activeElement
-  return new Promise((resolve) => {
-    const modal = byId('textPromptModal')
-    const input = byId('textPromptInput')
-    const ok = byId('textPromptOk')
-    const cancel = byId('textPromptCancel')
+let textPromptQueue = Promise.resolve()
+function promptText(title, defaultValue, options = {}) {
+  const result = textPromptQueue.then(() => openTextPrompt(title, defaultValue, options))
+  textPromptQueue = result.catch(() => {})
+  return result
+}
+function openTextPrompt(title, defaultValue, options) {
+  if (options.signal && options.signal.aborted) return Promise.resolve(null)
+  const prior = document.activeElement
+  return new Promise(resolve => {
+    const modal = byId('textPromptModal'), input = byId('textPromptInput')
+    const ok = byId('textPromptOk'), cancel = byId('textPromptCancel')
     byId('textPromptTitle').textContent = title
-    input.value = defaultValue || ''
-    modal.classList.remove('hidden')
-    input.focus()
+    input.type = options.type === 'password' ? 'password' : 'text'
+    input.autocomplete = 'off'; input.maxLength = options.maxLength || 524288
+    input.setAttribute('aria-labelledby', 'textPromptTitle')
+    input.value = defaultValue || ''; modal.classList.remove('hidden'); input.focus()
     const cleanup = () => {
-      modal.classList.add('hidden')
-      ok.removeEventListener('click', onOk)
-      cancel.removeEventListener('click', onCancel)
+      modal.classList.add('hidden'); input.value = ''; input.type = 'text'
+      ok.removeEventListener('click', onOk); cancel.removeEventListener('click', onCancel)
       input.removeEventListener('keydown', onKey)
-      setTimeout(()=>{if(prior&&prior.isConnected&&typeof prior.focus==='function')prior.focus()},0)
+      if (options.signal) options.signal.removeEventListener('abort', onCancel)
+      setTimeout(() => { if (!document.querySelector('.modal:not(.hidden),.task-dialog:not(.hidden)') && prior && prior.isConnected) prior.focus() }, 0)
     }
-    const onOk = () => {
-      const value = input.value.trim()
-      cleanup()
-      resolve(value)
+    const onOk = () => { const value = options.type === 'password' ? input.value : input.value.trim(); cleanup(); resolve(value) }
+    const onCancel = () => { cleanup(); resolve(null) }
+    const onKey = event => {
+      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); onOk() }
+      if (event.key === 'Escape') { event.preventDefault(); onCancel() }
     }
-    const onCancel = () => {
-      cleanup()
-      resolve(null)
-    }
-    const onKey = (event) => {
-      if (event.key === 'Enter' && !event.isComposing) {
-        event.preventDefault()
-        onOk()
-      }
-      if (event.key === 'Escape') onCancel()
-    }
-    ok.addEventListener('click', onOk)
-    cancel.addEventListener('click', onCancel)
-    input.addEventListener('keydown', onKey)
+    ok.addEventListener('click', onOk); cancel.addEventListener('click', onCancel); input.addEventListener('keydown', onKey)
+    if (options.signal) options.signal.addEventListener('abort', onCancel, { once: true })
   })
 }
 
@@ -5387,12 +5399,7 @@ window.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('keydown', handleGlobalKeydown)
   /* Telemetry UI：纯展示层，只读现有会话与设置，不持有会话状态。
      挂载失败不影响聊天主流程（composer 没就绪就什么都不做）。 */
-  try {
-    if (window.telemetryUI) window.telemetryUI.mount({
-      getSessionId: () => state.currentSessionId,
-      getSettings: () => state.settings || {}
-    })
-  } catch (error) { /* 展示层异常不外溢 */ }
+  try { if (window.clientPlugins && window.clientPlugins.setSessionProvider) window.clientPlugins.setSessionProvider(telemetrySessionSnapshot) } catch (error) { /* 展示层异常不外溢 */ }
   init().catch((error) => { if (window.agentUI) window.agentUI.connection(false, error.message); addBubble('error', formatError(error.message)) })
 })
 
@@ -5941,23 +5948,24 @@ function setupCapabilityCenter() {
   byId('closeCapabilities').addEventListener('click', () => open(false))
   byId('skillSearch').addEventListener('input', () => renderSkills())
   setupMcp()
-  const tabs = Array.from(center.querySelectorAll('[data-cap-tab]'))
-  for (const tab of tabs) {
-    tab.addEventListener('click', () => {
-      for (const other of tabs) {
-        const active = other === tab
-        other.setAttribute('aria-selected', String(active)); other.tabIndex = active ? 0 : -1
-        byId(other.getAttribute('aria-controls')).classList.toggle('hidden', !active)
-      }
-      if (tab.dataset.capTab === 'connectors') refreshMcp()
-    })
-    tab.addEventListener('keydown', (event) => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-      event.preventDefault()
-      const index = tabs.indexOf(tab)
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
-      tabs[next].click(); tabs[next].focus()
-    })
-  }
+  const liveTabs = () => Array.from(center.querySelectorAll('[data-cap-tab]'))
+  center.querySelector('.capability-tabs').addEventListener('click', event => {
+    const tab = event.target.closest('[data-cap-tab]')
+    if (!tab) return
+    for (const other of liveTabs()) {
+      const active = other === tab
+      other.setAttribute('aria-selected', String(active)); other.tabIndex = active ? 0 : -1
+      byId(other.getAttribute('aria-controls')).classList.toggle('hidden', !active)
+    }
+    if (tab.dataset.capTab === 'connectors') refreshMcp()
+  })
+  center.querySelector('.capability-tabs').addEventListener('keydown', event => {
+    const tab = event.target.closest('[data-cap-tab]')
+    if (!tab || event.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const tabs = liveTabs(), index = tabs.indexOf(tab)
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+    tabs[next].click(); tabs[next].focus()
+  })
   center.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); open(false) } })
 }

@@ -71,13 +71,18 @@ async function main(){
   if (isWindows) { assert.strictEqual(process.arch,'x64'); assert(process.argv[2], 'provide the unpacked protected Windows directory') }
   assert(fs.existsSync(executable(protectedBundle)) && fs.existsSync(appDirectory(protectedBundle)), 'protected app directory must contain executable and resources/app')
   const target=isWindows?'win-x64':'mac-'+process.arch
-  const baselineRoot=await require('./build-desktop').buildTarget(target,{noZip:true,outRoot:path.join(root,'release/.desktop-build/performance-baseline')})
+  const suppliedBaseline=process.env.AGENT_PERF_BASELINE
+  const baselineRoot=suppliedBaseline?path.resolve(suppliedBaseline):await require('./build-desktop').buildTarget(target,{noZip:true,outRoot:process.env.AGENT_PERF_BASELINE_OUTPUT?path.resolve(process.env.AGENT_PERF_BASELINE_OUTPUT):path.join(root,'release/.desktop-build/performance-baseline')})
   const baselineBundle=isWindows?baselineRoot:path.join(baselineRoot,'Agent.app'),app=appDirectory(baselineBundle)
+  assert(fs.existsSync(executable(baselineBundle))&&fs.existsSync(app),'baseline payload required')
+  if(!suppliedBaseline){
   require('./desktop/license-policy').stamp(app)
   fs.writeFileSync(path.join(app,'distribution.json'),JSON.stringify({formatVersion:1,target,version:require('../package.json').version,kind:isWindows?'nsis':'app-bundle',directoryTakeover:!isWindows}))
   const baselineMeta={formatVersion:1,target,version:require('../package.json').version,electron:'22.3.27',node:'16.17.1',chromium:'108',uiBuild:require('../src/main/agent/ui-build').computeUiBuild(path.join(app,'src/renderer')),packageBuildId:require('../shell/installer').computePackageBuildId(app)}
   fs.writeFileSync(path.join(app,'desktop-build.json'),JSON.stringify(baselineMeta))
   if(!isWindows)cp.execFileSync('codesign',['--force','--deep','--sign','-',baselineBundle],{stdio:'ignore'})
+  }
+  if(process.env.AGENT_PERF_PREPARE_ONLY==='1'){console.log('Performance baseline prepared: '+baselineBundle);return}
   const samples={baseline:[],protected:[]}
   for(let i=0;i<count;i++)for(const kind of i%2?['protected','baseline']:['baseline','protected']){const value=await sample(kind==='baseline'?baselineBundle:protectedBundle,i===0?20:1);samples[kind].push(value);console.log(kind+' '+(i+1)+'/'+count+' ready='+value.readyMs+'ms')}
   const baseline=summary(samples.baseline),protectedStats=summary(samples.protected)

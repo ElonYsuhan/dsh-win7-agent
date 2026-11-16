@@ -1,0 +1,33 @@
+{
+  "formatVersion": 1,
+  "publisher": "agent",
+  "name": "amf-growth",
+  "displayName": "AMF 成长记忆",
+  "description": "独立的成长记忆插件：默认成长包、AMF 导入、口令导出及系统凭据保护。",
+  "version": "1.0.2",
+  "type": "plugin",
+  "engines": {
+    "extensionApi": 1,
+    "node": "16",
+    "electron": "22",
+    "chromium": "108"
+  },
+  "targets": [
+    "any"
+  ],
+  "entry": "index.cjs",
+  "client": {
+    "apiVersion": 1,
+    "root": "client",
+    "entry": "client/index.js",
+    "methods": [
+      "list",
+      "inspect",
+      "install",
+      "discard",
+      "toggle",
+      "remove",
+      "export"
+    ]
+  }
+}
