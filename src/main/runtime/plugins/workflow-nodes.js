@@ -5,6 +5,24 @@ function replaceSlots(template,input,inputs=[]){
  const text=String(template||'')
  return text.replace(/\{\{input(\d*)\}\}/g,(_match,index)=>index?(inputs[Number(index)-1]===undefined?'':String(inputs[Number(index)-1])):String(input||''))
 }
+function toolArguments(request) {
+ const bindings = request.node.bindings || {}
+ const mapped = Object.keys(bindings).length ? JSON.parse(request.input) : {}
+ function convert(value) {
+  if (typeof value === 'string') {
+   const reference = /^\{\{bound:([a-zA-Z][a-zA-Z0-9_]{0,39})\}\}$/.exec(value)
+   if (!reference) return replaceSlots(value, request.input, request.inputs)
+   const field = reference[1]
+   if (!Object.prototype.hasOwnProperty.call(mapped, field)) throw Error('工具参数缺少绑定字段：' + field)
+   return mapped[field]
+  }
+  if (Array.isArray(value)) return value.map(convert)
+  if (value && typeof value === 'object')
+   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, convert(item)]))
+  return value
+ }
+ return convert(request.node.tool.arguments)
+}
 // Native Cordis capability; the canvas never executes node code.
 module.exports={name:'core/workflow-nodes',inject:['llm','workflowAgent'],apply(ctx){
  const handlers={
@@ -13,7 +31,7 @@ module.exports={name:'core/workflow-nodes',inject:['llm','workflowAgent'],apply(
   condition:async({input})=>input,
   merge:async({input})=>input,
   rest:async({node,input,inputs,signal})=>{const method=node.rest.method;let body='';if(!['GET','DELETE'].includes(method)){body=node.text?replaceSlots(node.text,input,inputs):JSON.stringify({input});try{JSON.parse(body)}catch(_){throw Error('REST 请求体需要有效的 JSON')}}return requestText({url:node.rest.url,method,body,signal})},
-  tool:request=>{const convert=value=>typeof value==='string'?replaceSlots(value,request.input,request.inputs):Array.isArray(value)?value.map(convert):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,convert(v)])):value;return ctx.workflowAgent.invoke({...request,args:convert(request.node.tool.arguments)})},
+  tool:request=>ctx.workflowAgent.invoke({...request,args:toolArguments(request)}),
   agent:request=>ctx.workflowAgent.execute(request),
   input:async({node,input})=>[node.text,input].filter(Boolean).join('\n\n'),
   template:async({node,input,inputs})=>node.text?replaceSlots(node.text,input,inputs):String(input||''),
