@@ -2,9 +2,9 @@
 
 // Pure MCP configuration and protocol vocabulary. No filesystem, process, HTTP
 // or Cordis imports belong in this layer.
-const PROTOCOL_VERSION = '2024-11-05'
+const PROTOCOL_VERSION = '2025-11-25'
 const HTTP_PROTOCOL_VERSION = '2025-06-18'
-const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18'])
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18', PROTOCOL_VERSION])
 const CLIENT_NAME = 'agent-local'
 const CLIENT_VERSION = '0.4.3'
 const TRANSPORTS = Object.freeze(['stdio', 'http'])
@@ -178,7 +178,14 @@ function formatToolResult(result) {
     } else if (typeof item.text === 'string') parts.push(item.text)
   }
   if (object(result.structuredContent)) {
-    try { parts.push(JSON.stringify(result.structuredContent)) } catch (error) {}
+    try {
+      const structured = JSON.stringify(result.structuredContent)
+      let duplicated = parts.includes(structured)
+      if (!duplicated && content.length === 1 && content[0]?.type === 'text') {
+        try { duplicated = JSON.stringify(JSON.parse(parts[0])) === structured } catch (error) {}
+      }
+      if (!duplicated) parts.push(structured)
+    } catch (error) {}
   }
   const text = parts.join('\n').slice(0, 256 * 1024)
   if (result.isError === true) return 'ERROR: ' + (text || 'MCP tool returned isError=true')

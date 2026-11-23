@@ -40,6 +40,8 @@
 
 ### MCP
 
+手工配置的 stdio 客户端支持 MCP `2025-11-25` 的工具发现和调用，并接受已支持的旧版协商结果。HTTP 连接仍使用原有版本范围。同一份结构化结果同时以 JSON 文本出现时，工具输出只保留一份。
+
 `type: mcp`，声明 `mcp.permission` 为 read/write/edit/command。
 
 本地服务使用 `mcp: {"transport":"stdio","permission":"read","args":[]}` 和 CommonJS `entry`。命令固定为随包内嵌 Node，工作目录为扩展目录，开启 ELECTRON_RUN_AS_NODE；不通过命令行 shell，不运行 npx/npm install。依赖需预先离线放入包中。此版不支持自带 EXE、Python 环境或 Node native addon。
