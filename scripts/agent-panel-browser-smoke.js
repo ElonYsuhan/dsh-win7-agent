@@ -210,6 +210,9 @@ async function workflowSmoke(browser, service, modelWorkflow) {
 
 async function main() {
   const workflowOnly = process.argv.includes('--workflow')
+  const ragflowMode = process.argv.includes('--ragflow')
+  const ragflowKey = 'ragflow-' + 'r'.repeat(28)
+  const ragflowQuote = '访客在前台登记后领取访客卡。'
   const directKey = workflowOnly ? 'fixture-browser-direct-key' : ''
   const directClientId = crypto.randomUUID()
   const overflowEvents = Number(process.env.AGENT_PANEL_OVERFLOW_EVENTS || 650)
@@ -223,12 +226,38 @@ async function main() {
     let data = ''
     req.on('data', chunk => { data += chunk })
     req.on('end', () => {
+      if (ragflowMode && req.url.startsWith('/api/v1/')) {
+        res.setHeader('content-type', 'application/json')
+        if (req.headers.authorization !== 'Bearer ' + ragflowKey) {
+          res.writeHead(401); res.end('{}'); return
+        }
+        if (req.url.startsWith('/api/v1/datasets?')) {
+          res.end(JSON.stringify({ code: 0, data: [{ id: 'office-guide', name: '办公室指南' }] })); return
+        }
+        if (req.url === '/api/v1/retrieval') {
+          const request = JSON.parse(data)
+          assert.deepStrictEqual(request.dataset_ids, ['office-guide'])
+          res.end(JSON.stringify({ code: 0, data: { chunks: [{ id: 'office-1', document_keyword: 'office.md', content: ragflowQuote }] } })); return
+        }
+        res.writeHead(404); res.end('{}'); return
+      }
       modelBodies.push(JSON.parse(data))
       const hasTool = modelBodies[modelBodies.length - 1].messages.some(message => message.role === 'tool')
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       const messages = modelBodies[modelBodies.length - 1].messages
       const lastUser = messages.map(item => item.role).lastIndexOf('user')
       const userText = String(messages[lastUser]?.content)
+      if (ragflowMode) {
+        const hasResult = messages.slice(lastUser + 1).some(item => item.role === 'tool')
+        const delta = hasResult
+          ? { content: '检索结果：' + ragflowQuote }
+          : { tool_calls: [{ index: 0, id: 'ragflow_search_fixture', type: 'function', function: {
+            name: 'ragflow_retrieve',
+            arguments: JSON.stringify({ query: '如何办理访客卡', datasetIds: ['office-guide'] })
+          } }] }
+        res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n')
+        return
+      }
       if (process.argv.includes('--attachments')) {
         res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '已读取' } }] }) + '\n\n')
         setTimeout(() => res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: '附件。' } }] }) + '\n\ndata: [DONE]\n\n'), 800)
@@ -301,6 +330,7 @@ async function main() {
       port: servicePort,
       panelOrigins: ['http://127.0.0.1:' + hostPort],
       allowPanelSettings: true,
+      ...(ragflowMode ? { ragflowOrigin: 'http://127.0.0.1:' + modelPort } : {}),
       ...(directKey ? { directKey } : {}),
       users: [{ id: 'user', tokenHash: hash(userToken), hosts: ['host'] }],
       hosts: [{ id: 'host', tokenHash: hash(hostToken), users: ['user'], tools: { lookup: 'write' } }]
@@ -339,6 +369,24 @@ async function main() {
     assert.equal(await browser.evaluate('window.__panel.version'), VERSION, 'actual mounted element must use the discovered module version')
     if (process.argv.includes('--versions')) assert.equal(await browser.evaluate('window.__panel.localName'), 'agent-panel-v' + VERSION.split('.').join('-'), 'old custom element must not pin the new module')
     if (workflowOnly) { await workflowSmoke(browser, service, modelWorkflow); return }
+    if (ragflowMode) {
+      const draft = '请使用 RAGFlow 查一下如何办理访客卡。\n' + config.ragflowOrigin + '\n' + ragflowKey
+      await browser.evaluate(`(() => {
+        const root = window.__panel.shadowRoot
+        const area = root.querySelector('textarea')
+        area.value = ${JSON.stringify(draft)}
+        area.dispatchEvent(new Event('input'))
+        root.querySelector('.panel-send').click()
+        return true
+      })()`)
+      await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-messages').textContent.includes(${JSON.stringify(ragflowQuote)}) && !window.__panel.running`), 'conversation retrieval completed', 120)
+      assert(modelBodies[0].tools.some(item => item.function?.name === 'ragflow_retrieve'))
+      assert(modelBodies.some(item => item.messages.some(message => message.role === 'tool' && String(message.content).includes(ragflowQuote))))
+      assert(!JSON.stringify(modelBodies).includes(ragflowKey))
+      assert.equal(await browser.evaluate(`(async () => JSON.stringify(await window.__panel._storage.read()).includes(${JSON.stringify(ragflowKey)}))()`, { awaitPromise: true }), false)
+      console.log('PASS Browser: conversation adds retrieval tool, invokes it and keeps the credential out of model and history')
+      return
+    }
     if (process.argv.includes('--attachments')) {
       const { createWord } = require('../src/main/mcp/documents/ooxml')
       const { writeZip } = require('../src/main/mcp/documents/zip')

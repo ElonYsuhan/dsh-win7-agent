@@ -241,13 +241,15 @@ async function createService(options) {
     }
   }
   const pool = shared ? options.pool.createIngress(poolOptions) : new AgentPool(poolOptions)
-  let server, removePrompt, detachWorkflowRemote, mounted = false
+  let server, removePrompt, detachWorkflowRemote, mounted = false, ragflowMounted = false
   try {
     if (shared) {
       if (plugins.get('hostConnector') || plugins.plugins.has('service/host-connector')) throw Error('SERVICE_ALREADY_MOUNTED')
       plugins.mount(require('../src/main/runtime/plugins/host-connector'), { repository: repo }, true)
       mounted = true
     }
+    plugins.mount(require('../src/main/runtime/plugins/ragflow'), { origin: config.ragflowOrigin }, true)
+    ragflowMounted = true
     await plugins.ready()
     if (!shared) await plugins.configure()
     // Validate the workflow store before reporting the service ready, not on the
@@ -607,6 +609,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         const user = users.find(item => item.id === binding.userId), host = hosts.find(item => item.id === binding.hostId)
         const permitted = tool.plugin === 'core/workflow-tools' ? serviceTools : binding.tools
         if (!hostAllowed(user, host)) return false
+        if (plugins.get('ragflow')?.permits(binding.id, tool)) return true
         if (desktopFileOrigin && binding.hostId === 'hesyn' && binding.userId === 'direct' &&
             plugins.get('mcp')?.allowsLocalHesynTool(tool)) return true
         return permitted[tool.name] === fingerprint(tool)
@@ -868,6 +871,21 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         json(res, 200, { credential, expiresAt }); return
       }
       const binding = bindingFor(req, id)
+      if (action === '/ragflow' && req.method === 'POST') {
+        const input = await body(req, 2048)
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        res.once('close', abort)
+        try {
+          const result = await plugins.requireService('ragflow').bind(id, input?.origin, input?.key, controller.signal)
+          json(res, 200, result)
+        } catch (error) {
+          if (controller.signal.aborted) return
+          const code = /^RAGFLOW_[A-Z0-9_]+$/.test(error.message) ? error.message : 'RAGFLOW_CONNECTION_FAILED'
+          throw problem(code === 'RAGFLOW_AUTH_FAILED' ? 403 : 400, code)
+        } finally { res.off('close', abort) }
+        return
+      }
       if (action === '/attachments' && req.method === 'POST') {
         const uploaded = await attachments.upload(attachmentRoot, id, url.searchParams.get('name'), await attachments.readUpload(req))
         json(res, 201, uploaded); return
@@ -1053,6 +1071,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
           value.history = checkpoint.event.messages
         }
         const input = contract.message(value), key = hash('message:' + id + ':' + input.requestId), digest = hash({ text: input.text, history: input.history, ...(input.images.length ? { images: input.images } : {}) })
+        if (/\bragflow-[A-Za-z0-9_-]{16,256}\b/.test(input.text)) throw problem(400, 'RAGFLOW_KEY_NOT_ALLOWED_IN_MESSAGE')
         const old = repo.data.receipts[key]
         if (old) { if (old.digest !== digest) throw problem(409, 'REQUEST_CONFLICT'); json(res, 200, { requestId: input.requestId, status: old.status }); return }
         refreshModels()
@@ -1141,6 +1160,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         if (removePrompt) removePrompt()
         if (shared) {
           await pool.close()
+          if (ragflowMounted) await plugins.unload('service/ragflow')
           if (mounted) await plugins.unload('service/host-connector')
         } else { await pool.dispose(); await plugins.dispose() }
         await closing; repo.close()
@@ -1152,6 +1172,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
     if (removePrompt) removePrompt()
     if (shared) {
       await pool.close()
+      if (ragflowMounted) await plugins.unload('service/ragflow')
       if (mounted) await plugins.unload('service/host-connector')
     } else { await pool.dispose(); await plugins.dispose() }
     repo.close(); throw error

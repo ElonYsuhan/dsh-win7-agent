@@ -1,6 +1,6 @@
 {
   "name": "@agent/panel",
-  "version": "1.0.45",
+  "version": "1.0.46",
   "description": "可跨源嵌入的 Agent 聊天组件；会话历史由宿主 IndexedDB 持久化。",
   "entry": "agent-panel.js",
   "dependencies": [],

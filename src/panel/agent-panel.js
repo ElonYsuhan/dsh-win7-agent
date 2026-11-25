@@ -1924,16 +1924,31 @@ class AgentPanelElement extends HTMLElement {
 
   async _submit(event) {
     if (event) event.preventDefault()
-    const message = this._input.value.trim()
-    const text = this._files.length
-      ? (message || '请查看附件。') + ATTACHMENT_MARKER + JSON.stringify(this._files)
-      : message
+    const draft = this._input.value.trim()
     const images = this._images.slice()
-    if (!this._ready || this._busy || this._readingFiles || this._running || (!text && !images.length)) return
+    if (!this._ready || this._busy || this._readingFiles || this._running || (!draft && !images.length && !this._files.length)) return
     this._busy = true
     this._updateControls()
     let writeUnconfirmed = false
     try {
+      let message = draft
+      const ragflowKey = /\bragflow-[A-Za-z0-9_-]{16,256}\b/g
+      const keys = draft.match(ragflowKey)
+      if (keys) {
+        const origin = draft.match(/https?:\/\/[\w.\-:[\]]+/i)?.[0]
+        message = draft.replace(ragflowKey, '').replace(/\r?\n\s*\r?\n/g, '\n').trim()
+        if (origin) message = message.replaceAll(origin, '').trim()
+        this._input.value = message
+        const unique = new Set(keys)
+        if (unique.size !== 1) throw fail('一次只接入一个 RAGFlow 密钥。')
+        await this._request('/ragflow', { body: { origin, key: keys[0] } })
+        this._notice = 'RAGFlow 已接入当前会话，可以检索资料。'
+        this._showNotice()
+        if (!message && !images.length && !this._files.length) return
+      }
+      const text = this._files.length
+        ? (message || '请查看附件。') + ATTACHMENT_MARKER + JSON.stringify(this._files)
+        : message
       const state = validateState(await this._storage.read())
       const requestId = this._requestId()
       const checkpoint = this._historyRef

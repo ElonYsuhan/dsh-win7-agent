@@ -41,7 +41,7 @@ async function main() {
   const hostHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-panel-host-'))
   const userToken = 'u'.repeat(32), hostToken = 'h'.repeat(32)
   const panelOrigin = 'http://127.0.0.1:18888'
-  let service, connector
+  let service, connector, ragflow
   const config = {
     publicOrigin: 'http://127.0.0.1:0',
     host: '127.0.0.1',
@@ -52,6 +52,30 @@ async function main() {
     hosts: [{ id: 'host', tokenHash: hash(hostToken), users: ['user'], tools: {} }]
   }
   try {
+    const ragflowKey = 'ragflow-' + 'r'.repeat(28)
+    ragflow = http.createServer((req, res) => {
+      res.setHeader('content-type', 'application/json')
+      if (req.headers.authorization !== 'Bearer ' + ragflowKey) {
+        res.writeHead(401); res.end('{}'); return
+      }
+      if (req.method === 'GET' && req.url.startsWith('/api/v1/datasets?')) {
+        res.end(JSON.stringify({ code: 0, data: [{ id: 'handbook', name: '员工手册' }] })); return
+      }
+      if (req.method === 'POST' && req.url === '/api/v1/retrieval') {
+        const chunks = []
+        req.on('data', chunk => chunks.push(chunk))
+        req.on('end', () => {
+          const input = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          assert.deepStrictEqual(input.dataset_ids, ['handbook'])
+          assert.equal(input.question, '会议室如何预订')
+          res.end(JSON.stringify({ code: 0, data: { chunks: [{ id: 'a1', document_keyword: 'handbook.md', content: '在日历中选择会议室。' }] } }))
+        })
+        return
+      }
+      res.writeHead(404); res.end('{}')
+    })
+    await new Promise(resolve => ragflow.listen(0, '127.0.0.1', resolve))
+    config.ragflowOrigin = 'http://127.0.0.1:' + ragflow.address().port
     service = await createService({ home, config })
     const port = service.server.address().port
     config.publicOrigin = 'http://127.0.0.1:' + port
@@ -113,6 +137,24 @@ async function main() {
     assert.equal(snapshot.body.userId, 'user')
     assert.equal(snapshot.headers['access-control-allow-origin'], panelOrigin)
     assert(!Object.prototype.hasOwnProperty.call(snapshot.body, 'messages'))
+
+    const connectRagflow = (origin, key, headers = bearer) =>
+      request({ port, path: route + '/ragflow', method: 'POST', headers, body: { origin, key } })
+    assert.equal((await connectRagflow(config.ragflowOrigin, ragflowKey, {})).status, 401)
+    assert.equal((await connectRagflow('http://127.0.0.1:1', ragflowKey)).body.error, 'RAGFLOW_ORIGIN_NOT_ALLOWED')
+    assert.equal((await connectRagflow(config.ragflowOrigin, 'ragflow-' + 'z'.repeat(28))).status, 403)
+    const connected = await connectRagflow(config.ragflowOrigin, ragflowKey)
+    assert.equal(connected.status, 200)
+    assert.deepStrictEqual(connected.body.datasets, [{ id: 'handbook', name: '员工手册' }])
+    const retrieve = service.plugins.tools.get('ragflow_retrieve')
+    const ragflowService = service.plugins.requireService('ragflow')
+    assert.equal(retrieve.permission, 'read')
+    assert(ragflowService.permits(sessionId, retrieve))
+    assert(!ragflowService.permits(crypto.randomUUID(), retrieve))
+    const result = JSON.parse(await retrieve.execute({ query: '会议室如何预订', datasetIds: ['handbook'] }, { agent: { serviceBinding: { id: sessionId } } }))
+    assert.equal(result.chunks[0].content, '在日历中选择会议室。')
+    assert(!JSON.stringify(service.repo.data).includes(ragflowKey))
+    console.log('PASS RAGFlow 会话接入、检索、鉴权与密钥隔离')
 
     const { createWord } = require('../src/main/mcp/documents/ooxml')
     const { writeZip } = require('../src/main/mcp/documents/zip')
@@ -209,6 +251,7 @@ async function main() {
   } finally {
     if (connector) await connector.close()
     if (service) await service.close()
+    if (ragflow) await new Promise(resolve => ragflow.close(resolve))
     fs.rmSync(home, { recursive: true, force: true })
     fs.rmSync(hostHome, { recursive: true, force: true })
   }
