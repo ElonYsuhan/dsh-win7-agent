@@ -149,6 +149,18 @@ hardware validation. Future platform-specific asynchronous proxy resolution
 or a supported PAC/SOCKS adapter can replace discovery/transport without
 changing model contracts or Cordis assembly.
 
+### Repetitive model output
+The default selected flow provides a pure, bounded stream-inspection transition
+(32 recent prose units and an 8192-character pending-line tail per channel).
+The existing agent-loop invokes it before forwarding content/reasoning; callback
+failure closes only that model request, not the turn's user AbortSignal.
+A dedicated request.failed decision allows at most one correction per turn,
+then an explicit failed state. Existing request/turn/unattended budgets and
+permissions remain authoritative. Drafts are not committed, tools are not replayed,
+and no new runtime service or persistent execution flags are introduced.
+Fenced code, quoted/list examples and tool arguments/results are excluded.
+The loopback-SSE and embedded Node16 regressions are separate from Win7 hardware.
+
 ### Conversation model reconnection
 
 A transient transport failure after completed tools formerly terminated the turn.
@@ -823,3 +835,9 @@ P3 在协议 v2 增加 filter、table、progress、flow、map 五种声明式组
 P4 把 `render_ui` / `update_ui` 接入普通产品 profile，但工具是否对模型可见由当前轮客户端声明的渲染能力决定。聊天在本地 UI 资源加载成功后通过既有 send/action 传输附带 `{versions,components}`；服务端仅用其做协商元数据，不写入请求事实、不参与动作幂等比较，也不构成工具授权。`Agent.rendererCapabilities` 只驻留当前轮并在 finally 清空；ToolRegistry 的 `available(context)` 同时过滤模型定义和直接执行，发布前再次 `assertRenderable`。没有声明、未来版本无交集、unattended 或插件被禁用时不提供 UI 工具；直接猜调用返回拒绝且不落 UI 事实。既有许可、权限、审批、取消、预算和选定的 Cordis agentLoop 仍是唯一执行路径。旧 v1 历史继续可读，未知未来版本仍形成不执行、不可绕回的不透明屏障。
 
 隔离 Electron 22/Node 16/Chromium 108 已用真实保护变换后的浏览器代码验证普通 profile 工具、v2 业务选择、真实离线地图/降级、窄屏触控、CSP 与本地资源无 404；普通 profile 契约回归覆盖无能力、v1 子集、v2、未来/畸形协商、逐轮/逐会话隔离、动作幂等、unattended 与禁用路径。真实 Win7、Android WebView、OS 输入法和屏幕阅读器仍未验收；本次受保护载荷已通过加密 Node16 回归、编译包内 v2/离线地图渲染和 30 组性能验收，安装包内端到端 Agent 对话仍单独验收。
+
+### 远程项目工作流
+
+工作流定义在现有仓库内记录远程归属，基于已认证的宿主、用户及项目派生。无项目标识时退回会话范围。实例的创建事实只保存已有 Service 会话 ID，节点在执行前由 Service 重新验证连接、项目及宿主工具指纹。固定调用和 Headless Agent 继续使用同一 Cordis 工具注册表、节点能力快照和既有执行器。宿主及 MCP 写入走原会话的单次审批闸口，服务卸载时取消并等待自身会话的节点。连接和审批句柄不持久化，无法确认结果时不自动重放。
+
+Web 组件通过会话 API 编辑相同的流程定义和 revision，旧桌面共享定义可读取或另存。Node16 通过内嵌运行时执行，浏览器仍为 Chromium 108。更换宿主传输只需替换 Service 的会话解析与连接适配，不改变工作流定义、节点契约或实例事实。定向验证使用 direct-host-context-smoke 和 agent-panel-browser-smoke --workflow。Win7 真机单独验收。

@@ -1,8 +1,14 @@
 # Agent Service 与 Host Integration Protocol（建设中）
 
+## Windows 同机自动连接
+
+桌面 Agent 随启动开启回环 Agent Service。SageFlow 桌面版通过当前用户会话的 Windows 命名管道发现服务端口和临时凭证，并按服务返回的版本与摘要加载 AgentPanel。Agent 自动接入 HESYN 的项目 MCP 和窗口 MCP，能力中心以一张 HESYN 卡片展示地址、状态和工具。连接项随进程维护，无需复制地址或在设置里填入密钥。独立网络部署沿用原有配置。
+
 ## HESYN 本机联调（开发用途，含写入）
 
-`service/hesyn-development.js` 在回环地址启动独立 Service 和 HESYN 桥接，默认端口分别为 18090、18100；`HESYN_ORIGIN` 默认 `http://127.0.0.1:5180`。桥接通过既有 HostConnector 注册只读工具 `get_context`、`list_equipment`、`get_selected_entity`、`entity_list`、`hesyn_capabilities`，写入工具 `entity_create`、`entity_update`、`entity_delete`，以及通用能力入口 `hesyn_call`（`command`）。写工具在服务会话中强制人工审批；执行经 HESYN Capability Registry 落到其业务服务，桥接本身不复制业务校验或持久化。能力发现与执行走 SSE 下行 + `/tool-result` HTTP 上行，HESYN 侧通过内部 Host Adapter 模块调用正式协议，不使用页面全局对象作为接口。结果回传区分业务提交（`committed`、`entityId`、`entityRevision`、`receipt`）与渲染观察（`renderStatus`），写入以 Host 命令 ID 作为稳定 operationId 实现重试幂等。一次只允许一个活跃工作台；面板会话与该工作台绑定，关闭、过期或被其他工作台接管后，旧会话不能读取或操作新工作台。面板不接触 Host 或用户长期令牌。令牌每次启动随机生成、只存在进程内；Service 和 Host 各自使用 `HESYN_AGENT_HOME` 下独立目录。
+固定航点工作流示例可通过 `node examples/hesyn-path-workflow.cjs <测试实体ID> <宿主ID>` 生成 JSON 草稿。宿主 ID 默认 `host`，用于匹配会话可见的 `host__<宿主ID>__hesyn_call`。将草稿提交给已绑定 HESYN 测试场景的工作流草稿入口。人工预览列出三处虚构航点，确认后调用 `animation.preset.add`，再通过 `animation.get` 回读该实体的动画轨道。宿主的工具审批仍生效。示例只处理当前工作台的路径动画，独立航路数据与求解器留待后续接入。
+
+`service/hesyn-development.js` 在回环地址启动独立 Service 和 HESYN 桥接，默认端口分别为 18090、18100；`HESYN_ORIGIN` 默认 `http://127.0.0.1:5180`。桥接通过既有 HostConnector 注册只读工具 `get_context`、`list_equipment`、`get_selected_entity`、`entity_list`、`hesyn_capabilities`，写入工具 `entity_create`、`entity_update`、`entity_delete`，以及通用能力入口 `hesyn_call`（`command`）。写工具在服务会话中强制人工审批；执行经 HESYN Capability Registry 落到其业务服务，桥接本身不复制业务校验或持久化。能力发现与执行走 SSE 下行 + `/tool-result` HTTP 上行，HESYN 侧通过内部 Host Adapter 模块调用正式协议，不使用页面全局对象作为接口。结果回传区分业务提交（`committed`、`entityId`、`entityRevision`、`receipt`）与渲染观察（`renderStatus`），写入以 Host 命令 ID 作为稳定 operationId 实现重试幂等。本机桥接一次只允许一个活跃工作台；面板会话与该工作台绑定，关闭、过期或被其他工作台接管后，旧会话不能读取或操作新工作台。桌面版“服务 → 连接地址”的按键直连模式不经过此桥接，支持多个面板同时在线，见下文“direct 浏览器上下文”。面板不接触 Host 或用户长期令牌。令牌每次启动随机生成、只存在进程内；Service 和 Host 各自使用 `HESYN_AGENT_HOME` 下独立目录。
 
 Host 重新注册工具时，Service 会同步刷新该 Host 下所有已存在会话的工具表；下一条消息即可看到新工具，无需新建会话。若面板仍显示旧状态，刷新页面或重新打开面板即可。
 
@@ -10,7 +16,7 @@ Host 重新注册工具时，Service 会同步刷新该 Host 下所有已存在�
 
 消息按宿主生成的 `requestId` 去重，回执不能替代业务操作状态查询。存在未确认操作时必须先人工核对，不自动重发。
 
-2026-11-10 长会话请求修复：原 128 KiB 消息体限制会在超限时直接断连接，导致 `ERR_EMPTY_RESPONSE` / `Failed to fetch`。消息接口默认改为 64 MiB，`messageBodyMaxBytes` 可配置 128 KiB–256 MiB，实际值随会话快照返回；去掉独立的历史条数和文本字符数限制，不静默裁剪历史。其余接口仍保持 128 KiB；超限正常返回 JSON 413 与 CORS 响应头。已有事件缓冲字节预算同步为消息限额的两倍加 4 MiB，仍保留 500 事件的运行期边界。模型上下文窗口限制独立存在。
+2026-11-10 长会话请求修复：原 128 KiB 消息体限制会在超限时直接断连接，导致 `ERR_EMPTY_RESPONSE` / `Failed to fetch`。消息接口默认改为 64 MiB，`messageBodyMaxBytes` 可配置 128 KiB–256 MiB，实际值随会话快照返回；去掉独立的历史条数和文本字符数限制，不静默裁剪历史。Host 工具结果回传接口单独允许 8 MiB（包含 Base64 和 JSON 开销），用于场景截图等产物。其余使用默认解析器的接口仍保持 128 KiB；超限正常返回 JSON 413 与 CORS 响应头。已有事件缓冲字节预算同步为消息限额的两倍加 4 MiB，仍保留 500 事件的运行期边界。模型上下文窗口限制独立存在。
 
 HESYN 编辑流程通过 Service 自有系统提示注入现有 Agent：先列实体/参数及动画/参数计划并等待明确确认；确认后依次完成实体部署与参数修改、动画编辑与参数修改及回读。保持现有工具审批，不新增 Agent Loop、业务 Store 或自动重放。该流程是模型行为策略，不是额外的事务执行器；系统提示范围和内容已有测试，真实授权模型完整遵循仍需验收。
 
@@ -35,11 +41,27 @@ HESYN 侧以相同 Origin 启动开发服务器。端口被占用时，在启动
 
 本文描述首期目标契约，不代表功能已经实现或验收通过。Agent Service 属于本项目，复用现有 Cordis Runtime、AgentPool、agentLoop、Session Repository、ToolRegistry、权限和消息展示能力。HESYN 是独立的 Host 实现，不承载 Agent 会话状态或执行循环。
 
-字段级现状、请求响应样例与待双方确认事项见 [Host Integration Protocol v1 开发草案](HOST-INTEGRATION-PROTOCOL.md)。独立 Service 的会话历史迁移至浏览器 IndexedDB；当前实现和未验证的恢复边界见该草案中的“客户端会话历史”章节。可嵌入宿主页面的聊天组件见 [AgentPanel](AGENT-PANEL.md)，本机开发入口为 `http://127.0.0.1:18090/panel/1.0.14/`。该地址仅用于显式启用的回环 HTTP 测试；远程部署需要 HTTPS。
+字段级现状、请求响应样例与待双方确认事项见 [Host Integration Protocol v1 开发草案](HOST-INTEGRATION-PROTOCOL.md)。独立 Service 的会话历史迁移至浏览器 IndexedDB；当前实现和未验证的恢复边界见该草案中的“客户端会话历史”章节。可嵌入宿主页面的聊天组件见 [AgentPanel](AGENT-PANEL.md)，宿主通过 `GET /api/v1/direct/info` 的 `panelVersion` 发现版本化入口。该地址仅用于显式启用的回环 HTTP 测试；远程部署需要 HTTPS。
 
 ## 协议边界
 
 Host Integration Protocol v1 是 Service 与 Host 之间的业务协议，首期使用 Host 主动发起的 HTTPS、SSE 和 POST：Host 注册并保持 SSE 接收指令，使用 POST 回传上下文、工具执行结果和心跳；Host 不开放本地业务监听端口。Host 工具的上下文、输入和结果是不可信业务数据，不得提升为系统指令。MCP 是独立的标准工具接入协议，不能把此传输称为 MCP。WSS 不属于首期实现，后续另行评估。
+
+### 局域网访问（默认）
+
+桌面启动的 Service 默认监听 `0.0.0.0`，并按私有 IPv4（优先 `192.168.*`，其次 `10.*`、`172.16–31.*`）生成连接地址；设置页只显示一个「连接地址」，本机和其他设备都用它连接。没有可用局域网地址时回退 `http://127.0.0.1:<端口>`。
+
+该模式下私有 IPv4 允许明文 HTTP（配置项 `allowInsecureLan`，由桌面启动器自动写入），公网地址仍强制 HTTPS。连接密钥随每个请求明文传输，只应在可信局域网使用；HESYN 页面若为 HTTPS，浏览器会拦截对 `http://` 服务地址的请求。Windows 防火墙需放行该端口；VPN/虚拟网卡不参与自动选择，多网卡时优先 `192.168.*`。
+
+### direct 浏览器上下文
+
+direct 浏览器宿主与标准 Node HostConnector 使用不同的上下文适配：前者通过已认证的 `POST /api/v1/direct/context` 按 `clientId` 上报快照，消息直接使用该面板的最新快照；后者继续通过 `context.get` RPC 取值。不得要求 direct 浏览器额外实现 Node 宿主的上下文回包。
+
+同一个 Agent 服务允许多个 HESYN 页面/面板同时在线。每个面板用自己的 `clientId` 保持一条 `/api/v1/direct/stream` 连接和一份快照；`POST /api/v1/direct/context` 要求该 `clientId` 已有活动连接，否则返回 `409 HOST_NOT_ACTIVE`。`/api/v1/direct/info` 的 `clients` 给出当前连接数，`online` 表示至少有一个面板在线。会话在创建或续票（`POST /api/v1/direct/session`）时绑定该 `clientId` 和项目，工具调用、工具事件只发给所属面板；某个面板断开只影响它自己的上下文和会话，其他面板继续工作。
+
+`/api/v1/direct/session` 可用请求体 `clientId`、请求头 `x-agent-client` 或查询参数 `clientId` 指明发起面板；宿主若只发送自己的窗口标识（`x-client-id`、`x-window-id` 或请求体 `windowId`），只有能对上已连接面板时才采用。未提供时先按请求项目匹配在线面板；无法唯一匹配时绑定**刚刚上报上下文**的面板——宿主在创建会话前会刷新本页上下文（HESYN 的 `refreshHost`），因此每个页面取票时都会落到自己的窗口，不再返回 `HOST_CLIENT_AMBIGUOUS`；完全没有上下文时才退回最近建立的连接。多窗口需要绝对精确时，宿主仍应在 `/api/v1/direct/session` 携带 `clientId`。会话创建后绑定该面板，消息阶段按绑定面板取上下文；续票时由持票面板接管该会话；工具结果只能由收到该调用的面板回传，其他面板代答返回 `409 HOST_RESULT_UNKNOWN`。
+
+快照缺失返回 `HOST_CONTEXT_UNAVAILABLE`；会话已绑定项目时，快照的 `sceneId` 必须与绑定项目一致，否则返回 `HOST_SESSION_PROJECT_MISMATCH`。两种情况均在模型/工具执行前失败，不使用空上下文、不复用其他面板或其他连接的快照。某个面板断线只清除它自己的上下文；它的会话须重新上报后才能继续，其他面板不受影响。标准工具权限、审批与结果不确定性规则不变。
 
 ## 首期接口目标
 
@@ -55,7 +77,14 @@ Host Integration Protocol v1 是 Service 与 Host 之间的业务协议，首期
 - `GET /panel/:version/agent-panel.js`、`/panel/:version/host-storage.js`、`/panel/:version/manifest.json`：固定版本嵌入组件、宿主存储参考实现与摘要清单。
 - `GET|PUT /settings/models`：仅在配置 `allowPanelSettings: true` 时开放；读取/更新 Service 级模型列表、当前模型与最大轮次，密钥永不回显。写请求必须来自 Service 同源或 `panelOrigins`。关闭时返回 `403 SETTINGS_DISABLED`。
 - `GET /sessions/:id`：返回经授权的会话身份、运行状态及事件代次，不返回聊天历史。
-- `POST /sessions/:id/messages`、`POST /sessions/:id/cancel`：发送消息和取消当前执行。
+- `POST /sessions/:id/ui`：`{action:"read"|"change"|"dispatch", request, capabilities?}`，读写该会话的生成式 UI 状态；`dispatch` 会启动一次 Agent 运行，仍走现有工具权限与审批。需要 Service 加载生成式 UI 插件，否则返回 `404 GENERATIVE_UI_UNAVAILABLE`。
+- `GET /sessions/:id/workflows`：列出已保存流程（名称、描述、版本、节点标题）与最近实例。
+- `POST /sessions/:id/workflows/run`：`{workflowId, confirmed:true}` 启动流程实例；缺少显式确认返回 `400 WORKFLOW_CONFIRM_REQUIRED`。
+- `GET /sessions/:id/workflows/runs/:runId`：读取实例详情（状态、步骤、人工视图与产物）；`POST .../stop` 停止，`POST .../submit` 提交人工节点（结论、决定、表单值、附件）。运行使用宿主已绑定的 workflow Agent 池，继续受流程确认与工具白名单约束。
+- `POST /sessions/:id/messages`、`POST /sessions/:id/cancel`：发送消息和取消当前执行。消息可附带最多 4 张内联图片（PNG/JPEG/WebP/GIF，单张 8 MB、合计 20 MB），作为视觉输入随消息发送；非法或超限图片在模型执行前返回 400。消息还可携带 `rendererCapabilities`（面板声明支持的 UI 版本与组件），用于协商 `render_ui`。
+- 成长包：服务会话放行 `memory_search`/`memory_remember`，宿主若还提供 `amf_search`/`amf_remember` 也一并放行。远程会话按用户范围读写，跨会话复用。场景制作（实体、装备、动画、相机等）开始前必须检索成长包经验；用户确认的新经验写回成长包，不写密钥或敏感信息。
+- 宿主能力网关：HESYN 可在 direct context 里附带 `hostApi: {baseUrl, sessionId, projectId, token}`（凭据只保存在 Service 内存，不落盘，断开或 `active:false` 时清除）。随后可用 `GET /sessions/:id/host/capabilities` 发现能力、`POST /sessions/:id/host/call`（`{capabilityId,input,confirmed,dryRun}`）调用并轮询 `operationId` 直到终态；凭据放在查询串，不要求 Authorization 头。绑定缺失或未携带 `hostApi` 时返回 `409 HOST_API_UNAVAILABLE`。
+- 远程 Agent 与工作流 tool 节点可使用 `hesyn_host_call` 工具走同一条 HTTP 网关（`{capabilityId,input,confirmed,dryRun}`），高风险管理由网关按 `confirmed` 校验；绑定到会话的工作流实例自动使用该会话的 `hostApi`。
 - `GET /sessions/:id/events`：按游标读取该会话事件。
 - `GET /sessions/:id/approvals`、`POST /sessions/:id/approvals/:approvalId`：查看和处理该会话的待审批请求。
 
@@ -116,3 +145,7 @@ node scripts/agent-panel-browser-smoke.js
 固定版本 AgentPanel 组件已在真实 Chromium 108 中验证跨源加载、挂载、流式回复、工具与审批、卸载/重挂载、页面刷新、Service 重启后的票据重新注入、销毁，以及宿主 IndexedDB 历史恢复；HTTPS 入口使用自签名证书在本机验证。它们仍使用测试 Host 与确定性模型替身，不代表真实 HESYN、授权模型或生产证书验收。
 
 `npm run check` 在 Cordis vendor 摘要检查失败：工作树文件为 CRLF，其 SHA-256 与 LF 清单不同；只读核对 LF 规范化后的摘要与清单一致，未修改 vendor。内嵌 Node16 定向检查的默认探测未找到 Electron；显式指定上级工程目录中的 Electron 22 后，三项 Host/Service 定向 smoke 在 Node 16.17.1 通过；真实 HTTPS/TLS 部署、断线故障注入、恶意输入全面安全审计和真实 Win7 均未完成。确定性模型替身和示例 Host 仅用于协议开发及自动化测试。真实授权模型调用、真实 HESYN 上下文和工具执行与结果回传，以及 Win7 真机验证均待独立验收；任何模拟测试均不能替代。未要求打包、提交、推送或合并。
+
+### 远程项目工作流
+
+会话级 `/workflows` 返回可见流程及可选工具与技能；`/workflows/drafts` 创建项目草稿，`/workflows/drafts/:id` 读取或匹配 revision 后更新。启动回执只确认接收，最新状态以实例详情为准。固定工具及 Headless Agent 共用已绑定的宿主连接和节点工具策略，MCP 与技能沿用 Cordis 注册和能力快照。宿主断开或切换项目会阻断调用，未确认结果不自动重放。
