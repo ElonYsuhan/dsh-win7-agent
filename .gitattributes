@@ -1,2 +1,7 @@
 # License fallback hashes are pinned to upstream bytes; preserve LF on Windows.
 ui/generative-ui/licenses/**/LICENSE text eol=lf
+# AgentPanel 的构建摘要按原始字节校验；源码与版本化产物必须保持 LF。
+src/panel/** text eol=lf
+service/panel/** -text
+src/renderer/markdown.js text eol=lf
+src/renderer/highlight.js text eol=lf
