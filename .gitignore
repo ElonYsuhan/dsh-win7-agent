@@ -7,4 +7,5 @@ dist/
 /.worktrees/
 .agent-home
 /.agent/node-compile-cache/
+/node-compile-cache/
 /.agent/validation/
