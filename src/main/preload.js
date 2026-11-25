@@ -222,6 +222,8 @@ contextBridge.exposeInMainWorld('dsh', {
   /* sessionId 一路带到后端（多实例池：一条会话一台 worker，见 agent-pool.js）。
      stop / reset / clear 都按会话生效，不带就退化成全局。 */
   send: (text, history, images, memory, sessionId, uiCapabilities, workspacePath) => ipcRenderer.invoke('chat:send', { text, history, images, memory, sessionId, uiCapabilities, workspacePath }),
+  uploadChatAttachment: (name, bytes) => ipcRenderer.invoke('chat:attachment-upload', name, bytes),
+  openChatAttachment: id => ipcRenderer.invoke('chat:attachment-open', id),
   generativeUiRead: (request) => ipcRenderer.invoke('generative-ui:read', request),
   generativeUiChange: (request) => ipcRenderer.invoke('generative-ui:change', request),
   generativeUiAction: (request, capabilities) => ipcRenderer.invoke('generative-ui:action', request, capabilities),

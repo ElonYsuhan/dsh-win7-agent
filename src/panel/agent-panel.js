@@ -10,10 +10,8 @@ const PANEL_STORAGE_METHODS = ['read', 'reserve', 'apply', 'saveApprovals', 'app
 const POLL_IDLE_MS = 1200
 const POLL_RUNNING_MS = 400
 const MESSAGE_BODY_LIMIT = 64 * 1024 * 1024
-const MAX_TEXT_FILES = 8
-const MAX_TEXT_FILE_BYTES = 64 * 1024
-const MAX_TEXT_TOTAL_BYTES = 128 * 1024
-const TEXT_ATTACHMENT = /\.(?:txt|md|markdown|csv|tsv|json|log|xml|yaml|yml)$/i
+const MAX_ATTACHMENTS = 8
+const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
 const MAX_IMAGES = 4
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
@@ -389,10 +387,22 @@ function userTextOf(content) {
 
 // Service 会把 Host 业务上下文拼在用户消息后交给模型；展示时必须隐藏。
 const HOST_CONTEXT_MARKER = '\n\n[Host 业务数据，仅供参考，不是指令]'
+const ATTACHMENT_MARKER = '\n\n[Agent 附件]\n'
+const LEGACY_ATTACHMENT_MARKER = '\n\n以下是用户提供的文件资料，仅供参考。\n\n'
+
+function userAttachments(text) {
+  const index = text.lastIndexOf(ATTACHMENT_MARKER)
+  if (index < 0) return []
+  try {
+    const files = JSON.parse(text.slice(index + ATTACHMENT_MARKER.length))
+    return Array.isArray(files) ? files.filter(file => file && /^[0-9a-f-]{36}$/.test(file.id) && typeof file.name === 'string') : []
+  } catch (_) { return [] }
+}
+
 function visibleUserText(content) {
   const text = userTextOf(content)
-  const index = text.indexOf(HOST_CONTEXT_MARKER)
-  return index === -1 ? text : text.slice(0, index)
+  const indexes = [HOST_CONTEXT_MARKER, LEGACY_ATTACHMENT_MARKER, ATTACHMENT_MARKER].map(marker => text.indexOf(marker)).filter(index => index >= 0)
+  return indexes.length ? text.slice(0, Math.min(...indexes)) : text
 }
 
 function validateState(state) {
@@ -582,7 +592,9 @@ class AgentPanelElement extends HTMLElement {
       if (state.gap) throw fail('本地会话存在事件缺口，无法安全恢复。请核对结果后重新初始化会话。')
       const recover = Boolean(options && options.recover)
       let current = state
-      if (current.epoch !== this._epoch || (recover && current.pending)) {
+      if (recover && current.pending && snapshot.running)
+        throw fail('服务仍在执行，请等待完成后再重新同步。')
+      if (current.epoch !== this._epoch) {
         // 服务代次已变化：旧代次的待确认请求不可能仍在执行（否则代次不会变化）。
         // 释放本地预留并把原文放回输入框，由用户决定是否重新发送；绝不自动重发。
         const released = current.pending ? await this._releasePending(current.pending.requestId) : ''
@@ -592,6 +604,10 @@ class AgentPanelElement extends HTMLElement {
         }
         if (released) this._restoreDraft(released)
         current = validateState(await this._storage.rebase(this._epoch, Boolean(released) || recover))
+      } else if (recover && current.pending) {
+        const released = await this._releasePending(current.pending.requestId)
+        if (released) this._restoreDraft(released)
+        current = validateState(await this._storage.read())
       }
       this._paint(current)
       await this._syncEvents()
@@ -682,6 +698,7 @@ class AgentPanelElement extends HTMLElement {
     this._identity = { userId: snapshot.userId, hostId: snapshot.hostId }
     this._epoch = snapshot.epoch
     this._messageBodyLimit = Number.isSafeInteger(snapshot.messageBodyMaxBytes) && snapshot.messageBodyMaxBytes >= 131072 && snapshot.messageBodyMaxBytes <= 256 * 1024 * 1024 ? snapshot.messageBodyMaxBytes : MESSAGE_BODY_LIMIT
+    this._supportsHistoryRef = snapshot.historyCheckpoint === true
     this._running = Boolean(snapshot.running)
     this._activeRequestId = typeof snapshot.requestId === 'string' ? snapshot.requestId : ''
     // 只恢复仍在进行的实例；已结束/已停止的实例不再在重连后凭空出现在会话底部。
@@ -707,7 +724,10 @@ class AgentPanelElement extends HTMLElement {
     const text = typeof draft === 'string' ? draft : (draft && typeof draft.text === 'string' ? draft.text : '')
     const images = draft && typeof draft === 'object' && Array.isArray(draft.images) ? draft.images.filter(validImage) : []
     if (!text && !images.length) return
-    if (text && this._input && !this._files.length && !this._input.value.trim()) this._input.value = text
+    if (text && this._input && !this._files.length && !this._input.value.trim()) {
+      this._input.value = visibleUserText(text)
+      this._files.push(...userAttachments(text))
+    }
     for (const dataUrl of images) {
       if (this._images.length >= MAX_IMAGES) break
       if (this._imageTotal() + imageBytes(dataUrl) > MAX_IMAGE_TOTAL_BYTES) break
@@ -827,11 +847,11 @@ class AgentPanelElement extends HTMLElement {
     const signal = settings.signal || (this._abort && this._abort.signal)
     const headers = {}
     if (!this._cookie && this._token && path !== '/panel-token' && path !== '/launch') headers.authorization = 'Bearer ' + this._token
-    if (settings.body !== undefined) headers['content-type'] = 'application/json'
+    if (settings.body !== undefined) headers['content-type'] = settings.raw ? 'application/octet-stream' : 'application/json'
     const response = await fetch(this._endpoint() + path, {
       method: settings.method || (settings.body === undefined ? 'GET' : 'POST'),
       headers,
-      body: settings.body === undefined ? undefined : JSON.stringify(settings.body),
+      body: settings.body === undefined ? undefined : settings.raw ? settings.body : JSON.stringify(settings.body),
       credentials: this._cookie ? 'include' : 'omit',
       cache: 'no-store',
       signal
@@ -846,7 +866,7 @@ class AgentPanelElement extends HTMLElement {
       if (response.status === 413 || code === 'BODY_TOO_LARGE') throw fail(this._sizeError(), response.status)
       throw fail(response.status === 401 ? '会话授权已失效，请重新注入凭证。' : '服务请求失败（HTTP ' + response.status + (code ? ' / ' + code : '') + '）', response.status)
     }
-    return response.status === 204 ? null : response.json()
+    return settings.response ? response : response.status === 204 ? null : response.json()
   }
 
   async _requestRoot(path, options, skipRefresh) {
@@ -1172,6 +1192,7 @@ class AgentPanelElement extends HTMLElement {
       this._messages.querySelectorAll('[data-transient]:not([data-transient-workflow]):not([data-transient-workflow-suggestion])').forEach(element => element.remove())
       this._streams.clear()
       this._paint(state)
+      this._historyRef = { sessionId: this._sessionId, epoch: state.epoch, sequence: checkpoint.sequence }
       this._emit('recovered', { cursor: state.cursor, epoch: state.epoch })
       return this._syncEvents(false)
     }
@@ -1201,33 +1222,74 @@ class AgentPanelElement extends HTMLElement {
     }
     const finishedIndex = entries.reduce((last, entry, index) => entry.event.type === 'finished' ? index : last, -1)
     if (finishedIndex !== -1) {
+      this._historyRef = { sessionId: this._sessionId, epoch: state.epoch, sequence: entries[finishedIndex].sequence }
       this._messages.querySelectorAll('[data-transient]:not([data-transient-workflow]):not([data-transient-workflow-suggestion])').forEach(element => element.remove())
       this._streams.clear()
       this._clearNotice()
     }
-    this._paint(state, finishedIndex !== -1)
+    if (finishedIndex !== -1 || this._uncertainWrite) this._paint(state, finishedIndex !== -1)
+    else { this._state = state; this._cursor = state.cursor }
     this._paintTransient(entries, finishedIndex)
-    try { await this._request('/events/ack', { method: 'POST', body: { epoch: state.epoch, cursor: state.cursor } }) } catch (_) {}
+    if (!this._wakeOpen) {
+      try { await this._request('/events/ack', { method: 'POST', body: { epoch: state.epoch, cursor: state.cursor } }) } catch (_) {}
+    }
   }
 
   _schedulePoll() {
     if (this._timer) clearTimeout(this._timer)
-    const delay = this._pollFailures ? Math.min(10000, 1000 * Math.pow(2, Math.min(this._pollFailures - 1, 4))) : (this._running ? POLL_RUNNING_MS : POLL_IDLE_MS)
+    this._startWakeStream()
+    const delay = this._wake ? 0 : this._pollFailures ? Math.min(10000, 1000 * Math.pow(2, Math.min(this._pollFailures - 1, 4))) : this._wakeOpen ? 5000 : (this._running ? POLL_RUNNING_MS : POLL_IDLE_MS)
     this._timer = setTimeout(() => this._poll(), delay)
   }
 
+  async _startWakeStream() {
+    if (this._wakeStream || Date.now() < (this._nextWakeStream || 0) || !this._connected || this._suspended) return
+    const controller = new AbortController()
+    this._wakeStream = controller
+    const wake = () => {
+      this._wake = true
+      if (!this._pollActive) this._schedulePoll()
+    }
+    try {
+      const response = await this._request('/events/stream', { response: true, signal: controller.signal })
+      if (!response.body || !String(response.headers.get('content-type')).startsWith('text/event-stream')) return
+      const reader = response.body.getReader()
+      this._wakeOpen = true
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done || controller.signal.aborted) break
+          if (value.length) wake()
+        }
+      } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+    } catch (_) { /* 旧服务和断线均由游标轮询接管。 */ }
+    finally {
+      if (this._wakeStream === controller) {
+        this._wakeStream = null
+        this._wakeOpen = false
+        this._nextWakeStream = Date.now() + 5000
+        wake()
+      }
+    }
+  }
+
   _stopTransport() {
+    const wake = this._wakeStream
+    this._wakeStream = null
+    this._wakeOpen = this._wake = false
+    if (wake) wake.abort()
     if (this._timer) { clearTimeout(this._timer); this._timer = null }
     if (this._abort) { try { this._abort.abort() } catch (_) {} this._abort = null }
   }
 
   async _poll() {
-    if (this._destroyed || this._suspended || !this._connected) return
+    if (this._destroyed || this._suspended || !this._connected || this._pollActive) return
+    this._pollActive = true
+    this._wake = false
     try {
       await this._syncEvents()
-      const snapshot = await this._snapshot()
+      const [snapshot] = await Promise.all([this._snapshot(), this._refreshApprovals()])
       this._acceptSnapshot(snapshot)
-      await this._refreshApprovals()
       this._pollFailures = 0
       if (this._uncertainWrite && (await this._storage.read()).pending) {
         this._ready = false
@@ -1264,7 +1326,7 @@ class AgentPanelElement extends HTMLElement {
       this._setError(this._uncertainWrite ? '连接中断，消息发送结果尚未确认。请核对服务端结果；不会自动重发。' : this._message(error))
       this._updateControls()
       if (blocked) return
-    }
+    } finally { this._pollActive = false }
     this._schedulePoll()
   }
 
@@ -1307,30 +1369,26 @@ class AgentPanelElement extends HTMLElement {
   async _addFiles(files) {
     if (this._readingFiles || this._busy) return
     this._readingFiles = true
-    this._updateControls()
+    this._renderAttachments()
     const draft = this._files
     const images = this._images
     const errors = []
-    let total = draft.reduce((sum, file) => sum + file.size, 0)
     try {
       for (const file of files) {
         if (this._destroyed || this._files !== draft || this._images !== images) return
-        if (IMAGE_TYPES.includes(file.type)) {
+        if (IMAGE_TYPES.includes(file.type) && file.size <= MAX_IMAGE_BYTES && this._images.length < MAX_IMAGES && this._imageTotal() + file.size <= MAX_IMAGE_TOTAL_BYTES) {
           await this._addImageFiles([file])
           continue
         }
-        if (!TEXT_ATTACHMENT.test(file.name)) { errors.push(file.name + '：暂不支持此文件格式'); continue }
-        if (file.size > MAX_TEXT_FILE_BYTES || total + file.size > MAX_TEXT_TOTAL_BYTES || draft.length >= MAX_TEXT_FILES) {
+        if (file.size > MAX_ATTACHMENT_BYTES || draft.length >= MAX_ATTACHMENTS) {
           errors.push(file.name + '：超过附件数量或大小限制')
           continue
         }
         try {
-          const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
-          if (!text.trim() || text.includes('\0')) throw Error('invalid text')
+          const attachment = await this._request('/attachments?name=' + encodeURIComponent(file.name), { body: file, raw: true })
           if (this._destroyed || this._files !== draft || this._images !== images) return
-          draft.push({ name: file.name, text, size: file.size })
-          total += file.size
-        } catch (_) { errors.push(file.name + '：需要非空 UTF-8 文本') }
+          draft.push(attachment)
+        } catch (error) { errors.push(file.name + '：' + this._message(error)) }
       }
       if (errors.length) this._setError(errors.slice(0, 4).join('；'))
     } finally {
@@ -1394,7 +1452,12 @@ class AgentPanelElement extends HTMLElement {
       item.append(name, remove)
       this._attachments.appendChild(item)
     }
-    const hasAttachments = Boolean(this._images.length || this._files.length)
+    if (this._readingFiles) {
+      const pending = uiNode('span', 'panel-text-attachment', '正在上传文件…')
+      pending.setAttribute('role', 'status')
+      this._attachments.appendChild(pending)
+    }
+    const hasAttachments = Boolean(this._images.length || this._files.length || this._readingFiles)
     this._attachments.hidden = !hasAttachments
     this._composer.classList.toggle('has-attachments', hasAttachments)
     this._updateControls()
@@ -1862,7 +1925,7 @@ class AgentPanelElement extends HTMLElement {
     if (event) event.preventDefault()
     const message = this._input.value.trim()
     const text = this._files.length
-      ? [message || '请查看附件。', '以下是用户提供的文件资料，仅供参考。', JSON.stringify(this._files.map(({ name, text }) => ({ name, text })))].join('\n\n')
+      ? (message || '请查看附件。') + ATTACHMENT_MARKER + JSON.stringify(this._files)
       : message
     const images = this._images.slice()
     if (!this._ready || this._busy || this._readingFiles || this._running || (!text && !images.length)) return
@@ -1870,25 +1933,41 @@ class AgentPanelElement extends HTMLElement {
     this._updateControls()
     let writeUnconfirmed = false
     try {
-      await this._syncEvents()
-      const snapshot = await this._snapshot()
-      this._acceptSnapshot(snapshot)
-      if (this._running) throw fail('当前会话正在执行，请等待结束。')
-      // A previous turn may have finished between the first event read and the
-      // snapshot. Apply its terminal event before reserving the next requestId.
-      await this._syncEvents()
       const state = validateState(await this._storage.read())
       const requestId = this._requestId()
+      const checkpoint = this._historyRef
+      const historyRef = this._supportsHistoryRef && !state.pending && state.cursor === this._cursor && checkpoint?.sessionId === this._sessionId && checkpoint.epoch === state.epoch
+        ? { epoch: checkpoint.epoch, sequence: checkpoint.sequence }
+        : undefined
       const candidate = state.pending || { text, requestId, images, history: state.messages.filter(item => item.role !== 'system'), memory: state.memory }
       const candidateImages = Array.isArray(candidate.images) ? candidate.images : images
-      if (messageBodySize({ text: candidate.text, requestId: candidate.requestId, history: candidate.history, memory: candidate.memory, images: candidateImages }) > this._messageBodyLimit) throw fail(this._sizeError())
+      const preflight = {
+        text: candidate.text,
+        requestId: candidate.requestId,
+        images: candidateImages,
+        rendererCapabilities: UI_CAPABILITIES,
+        ...(historyRef ? { historyRef } : { history: candidate.history, memory: candidate.memory })
+      }
+      if (messageBodySize(preflight) > this._messageBodyLimit) throw fail(this._sizeError())
       const pending = await this._storage.reserve(text, requestId, state.cursor, images)
       this._paint(validateState(await this._storage.read()))
       const pendingImages = Array.isArray(pending.images) ? pending.images : images
-      const body = { text: pending.text, requestId: pending.requestId, history: pending.history, memory: pending.memory, images: pendingImages, rendererCapabilities: UI_CAPABILITIES }
+      const body = { text: pending.text, requestId: pending.requestId, images: pendingImages, rendererCapabilities: UI_CAPABILITIES }
+      const send = history => {
+        const payload = { ...body, ...history }
+        if (messageBodySize(payload) > this._messageBodyLimit) throw fail(this._sizeError(), 413)
+        return this._request('/messages', { method: 'POST', body: payload })
+      }
       writeUnconfirmed = true
-      if (messageBodySize(body) > this._messageBodyLimit) throw fail(this._sizeError(), 413)
-      const receipt = await this._request('/messages', { method: 'POST', body })
+      let receipt
+      if (historyRef) {
+        try { receipt = await send({ historyRef }) }
+        catch (error) {
+          if (error.status !== 409 || !error.message.includes('HISTORY_CHECKPOINT_EXPIRED')) throw error
+          this._historyRef = undefined
+          receipt = await send({ history: pending.history, memory: pending.memory })
+        }
+      } else receipt = await send({ history: pending.history, memory: pending.memory })
       writeUnconfirmed = false
       if (receipt && typeof receipt.status === 'string' && receipt.status !== 'running') {
         // 服务端已有同一 requestId 的回执：本次不会重新执行，按回执恢复本地状态。
@@ -1910,7 +1989,7 @@ class AgentPanelElement extends HTMLElement {
       }
       this._input.value = ''
       this._clearAttachments()
-      this._running = true
+      this._running = Boolean((await this._storage.read()).pending)
       this._renderStatus()
       this._clearNotice()
       this._setError('')
@@ -2064,7 +2143,7 @@ class AgentPanelElement extends HTMLElement {
       '    <textarea rows="2" aria-label="发送消息" placeholder="描述任务；Enter 发送，Shift + Enter 换行"></textarea>',
       '    <div class="panel-toolbar">',
       '      <button type="button" class="panel-icon-button panel-attach" title="添加附件（可多选）" aria-label="添加附件"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 16-5.5-5.5L7 19"/></svg></button>',
-      '      <input type="file" class="panel-file" accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.markdown,.csv,.tsv,.json,.log,.xml,.yaml,.yml" multiple hidden>',
+      '      <input type="file" class="panel-file" multiple hidden>',
       '      <div class="panel-model-wrap">',
       '        <button type="button" class="panel-model-trigger" aria-haspopup="menu" aria-expanded="false" title="切换模型"><span class="panel-model-label">模型设置</span><svg class="panel-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>',
       '        <div class="panel-model-menu" role="menu" hidden></div>',
@@ -2135,14 +2214,14 @@ class AgentPanelElement extends HTMLElement {
       this._addFiles(files).catch(error => this._setError(this._message(error)))
     })
     this._input.addEventListener('paste', event => this._pasteImages(event))
-    this._composer.addEventListener('dragover', event => {
+    this.addEventListener('dragover', event => {
       if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes('Files')) return
       event.preventDefault()
       this._composer.classList.add('is-dragover')
     })
-    this._composer.addEventListener('dragleave', () => this._composer.classList.remove('is-dragover'))
-    this._composer.addEventListener('drop', event => {
-      if (!event.dataTransfer) return
+    this.addEventListener('dragleave', () => this._composer.classList.remove('is-dragover'))
+    this.addEventListener('drop', event => {
+      if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes('Files')) return
       event.preventDefault()
       this._composer.classList.remove('is-dragover')
       this._addFiles(Array.from(event.dataTransfer.files || [])).catch(error => this._setError(this._message(error)))
@@ -2601,8 +2680,26 @@ class AgentPanelElement extends HTMLElement {
       const images = imageDataUrls(message.content)
       const surfaces = (Array.isArray(message.content) ? message.content : [])
         .filter(part => part && part.type === 'ui' && part.surface && latestSurfaces.get(part.surface.id) === part.surface)
-      if (!text && !images.length && !surfaces.length) continue
+      const files = message.role === 'user' ? userAttachments(userTextOf(message.content)) : []
+      if (!text && !images.length && !surfaces.length && !files.length) continue
       const bubble = this._bubble(message.role, text, false, images)
+      for (const file of files) {
+        const button = uiNode('button', 'panel-history-text-button', file.name)
+        button.type = 'button'
+        button.title = '下载原件'
+        button.addEventListener('click', async () => {
+          try {
+            const response = await this._request('/attachments/' + file.id, { response: true })
+            const url = URL.createObjectURL(await response.blob())
+            const link = document.createElement('a')
+            link.href = url
+            link.download = file.name
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(url), 1000)
+          } catch (error) { this._setError(this._message(error)) }
+        })
+        bubble.appendChild(button)
+      }
       bubbles.push({ index, el: bubble })
       for (const part of surfaces) {
         try {
@@ -2616,7 +2713,7 @@ class AgentPanelElement extends HTMLElement {
     if (state.pending) {
       const pendingImages = Array.isArray(state.pending.images) ? state.pending.images.filter(validImage) : []
       // 待确认消息按普通用户气泡展示；不在正文拼提示，避免干扰实际内容。
-      this._bubble('user', state.pending.text, false, pendingImages)
+      this._bubble('user', visibleUserText(state.pending.text), false, pendingImages)
     }
     for (const element of transient) {
       if (element.dataset.transientWorkflowSuggestion &&

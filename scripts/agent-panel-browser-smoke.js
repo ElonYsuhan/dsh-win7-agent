@@ -229,6 +229,11 @@ async function main() {
       const messages = modelBodies[modelBodies.length - 1].messages
       const lastUser = messages.map(item => item.role).lastIndexOf('user')
       const userText = String(messages[lastUser]?.content)
+      if (process.argv.includes('--attachments')) {
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '已读取' } }] }) + '\n\n')
+        setTimeout(() => res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: '附件。' } }] }) + '\n\ndata: [DONE]\n\n'), 800)
+        return
+      }
       const workflowTool = userText.includes('启动编码工作流') ? 'workflow_run' : userText.includes('推荐编码工作流') ? 'workflow_suggest' : ''
       if (modelWorkflow.id && workflowTool) {
         const finish = delta => res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n')
@@ -243,7 +248,7 @@ async function main() {
         }
         return
       }
-      if (!hasTool) {
+      if (!hasTool || (userText.includes('停止测试') && !messages.slice(lastUser + 1).some(message => message.role === 'tool'))) {
         res.end('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'host__host__lookup', arguments: '{}' } }] } }] }) + '\n\ndata: [DONE]\n\n')
         return
       }
@@ -334,6 +339,46 @@ async function main() {
     assert.equal(await browser.evaluate('window.__panel.version'), VERSION, 'actual mounted element must use the discovered module version')
     if (process.argv.includes('--versions')) assert.equal(await browser.evaluate('window.__panel.localName'), 'agent-panel-v' + VERSION.split('.').join('-'), 'old custom element must not pin the new module')
     if (workflowOnly) { await workflowSmoke(browser, service, modelWorkflow); return }
+    if (process.argv.includes('--attachments')) {
+      const { createWord } = require('../src/main/mcp/documents/ooxml')
+      const { writeZip } = require('../src/main/mcp/documents/zip')
+      const modelOnly = 'Word内容不显示在聊天'
+      const word = writeZip(createWord({ paragraphs: [{ text: modelOnly }] })).toString('base64')
+      await wait(() => browser.evaluate('window.__panel._wakeOpen'), 'chat notification stream')
+      await browser.evaluate(`(() => {
+        const root = window.__panel.shadowRoot
+        const transfer = new DataTransfer()
+        const bytes = Uint8Array.from(atob(${JSON.stringify(word)}), value => value.charCodeAt(0))
+        transfer.items.add(new File([bytes], '说明.docx'))
+        root.querySelector('.panel-messages').dispatchEvent(new DragEvent('drop', { bubbles: true, composed: true, cancelable: true, dataTransfer: transfer }))
+        return true
+      })()`)
+      await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-text-attachment')?.textContent.includes('说明.docx')`), 'Word drop outside the composer')
+      await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-send').click(); true`)
+      await wait(() => browser.evaluate(`Boolean(window.__panel.shadowRoot.querySelector('.panel-bubble.assistant.streaming'))`), 'live assistant reply')
+      await browser.evaluate(`window.__panel._wakeStream.abort(); true`)
+      await wait(() => browser.evaluate(`!window.__panel.running && Boolean(window.__panel.shadowRoot.querySelector('.panel-bubble.user button[title="下载原件"]'))`), 'polling reconnect settles the attachment turn')
+      assert(modelBodies.some(body => JSON.stringify(body.messages).includes(modelOnly)))
+      assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-messages').textContent.includes(${JSON.stringify(modelOnly)})`), false)
+      await browser.evaluate(`(() => {
+        const original = window.fetch
+        window.fetch = function(url, options) {
+          if (String(url).endsWith('/messages') && options?.method === 'POST') window.__nextBody = JSON.parse(options.body)
+          return original.apply(this, arguments)
+        }
+        const root = window.__panel.shadowRoot
+        const input = root.querySelector('textarea')
+        input.value = '继续'
+        input.dispatchEvent(new Event('input'))
+        root.querySelector('.panel-send').click()
+        return true
+      })()`)
+      await wait(() => browser.evaluate('Boolean(window.__nextBody)'), 'second message received')
+      assert.equal(await browser.evaluate('Boolean(window.__nextBody.historyRef) && !window.__nextBody.history'), true)
+      await wait(() => browser.evaluate(`!window.__panel.running && window.__panel.shadowRoot.querySelectorAll('.panel-bubble.user').length === 2`), 'checkpoint turn settled')
+      console.log('PASS Browser: whole-panel Word drop, private parsing, stream fallback and history checkpoint')
+      return
+    }
 
     // 顶部两行已移除；左上角“历史会话/新建会话”图标按钮交给宿主处理。
     assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-header, .panel-notice').length === 0`), true, 'header and notice rows must be removed')
@@ -393,15 +438,15 @@ async function main() {
       return button ? true : false
     })()`), 'approval card')
     assert(approval)
-    assert.equal(await browser.evaluate(`(() => {
+    await wait(() => browser.evaluate(`(() => {
       const root = window.__panel.shadowRoot
       const button = root.querySelector('.panel-send')
-      return root.querySelectorAll('.panel-toolbar > button.panel-icon-button').length === 1 &&
+      return root.querySelectorAll('.panel-toolbar > button.panel-send').length === 1 &&
         button.getAttribute('aria-label') === '停止执行' && !button.disabled &&
-        !root.querySelector('.panel-stop-icon').hidden && root.querySelector('.panel-send-icon').hidden &&
+        !root.querySelector('.panel-stop-icon').hasAttribute('hidden') && root.querySelector('.panel-send-icon').hasAttribute('hidden') &&
         root.querySelector('.panel-state').textContent.includes('正在生成') &&
         getComputedStyle(root.querySelector('.panel-state')).width !== '1px'
-    })()`), true, 'running state must be visible and the composer action must switch to stop')
+    })()`), 'running state must be visible and the composer action must switch to stop')
     const overflowSession = await browser.evaluate('window.__panel.sessionId')
     // The --gap scenario deliberately loses deltas; the default scenario still requires streaming.
     if (process.argv.includes('--gap')) {
@@ -560,7 +605,8 @@ async function main() {
     await wait(() => browser.evaluate(`!window.__panel.running && window.__panel.shadowRoot.querySelector('.panel-messages').textContent.split('测试 Host 已返回结果。').length >= 3`), 'reply after restart', 400)
     assert(oldEpoch, 'session id must be available')
 
-    // 保留未确认消息并重启后重新挂载：面板必须显示核对入口，绝不自动发送。
+    // 重启换代后把本地预留还原成草稿，不得自动发送。
+    const modelRequestsBeforeRestart = modelBodies.length
     await browser.evaluate(`(async () => {
       const panel = window.__panel
       const state = await panel._storage.read()
@@ -573,10 +619,9 @@ async function main() {
     service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + modelPort + '/v1', apiKey: 'test', model: 'test-model', maxIterations: 5 })
     await wait(() => service.plugins.requireService('hostConnector').online('host'), 'Host reconnect after pending restart', 400)
     await browser.evaluate('window.__mount()', { awaitPromise: true })
-    assert.equal(await browser.evaluate(`window.__panel.blocked && !window.__panel.shadowRoot.querySelector('.panel-resync').hidden`), true)
-    assert.equal(await browser.evaluate(`(async () => Boolean((await window.__panel._storage.read()).pending))()` , { awaitPromise: true }), true)
-    await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-resync').click(); true`)
-    await wait(() => browser.evaluate('window.__panel && !window.__panel.blocked && !window.__panel.shadowRoot.querySelector("textarea").disabled'), 'manual recovery', 400)
+    await wait(() => browser.evaluate(`!window.__panel.blocked && window.__panel.shadowRoot.querySelector('textarea').value === '未确认测试消息'`), 'restart draft recovery')
+    assert.equal(await browser.evaluate(`(async () => Boolean((await window.__panel._storage.read()).pending))()` , { awaitPromise: true }), false)
+    assert.equal(modelBodies.length, modelRequestsBeforeRestart)
 
     // Inject an actual Host context failure through the real panel transport and IndexedDB adapter.
     connector.options.getContext = async () => { throw new Error('TEST_CONTEXT_FAILURE') }
@@ -608,15 +653,15 @@ async function main() {
     // The server-advertised byte limit is checked before reserving a message.
     assert.equal(await browser.evaluate(`(async () => {
       const panel = window.__panel
-      const snapshot = panel._snapshot.bind(panel)
-      panel._snapshot = async () => Object.assign(await snapshot(), { messageBodyMaxBytes: 131072 })
+      const sizeLimit = panel._messageBodyLimit
+      panel._messageBodyLimit = 131072
       const before = await panel._storage.read()
       panel._input.value = '中'.repeat(50000)
       panel._input.dispatchEvent(new Event('input'))
       await panel._submit()
       const after = await panel._storage.read()
       const ok = !before.pending && !after.pending && before.cursor === after.cursor && panel._errorText.textContent.includes('131072')
-      panel._snapshot = snapshot
+      panel._messageBodyLimit = sizeLimit
       panel._input.value = ''
       panel._clearNotice()
       panel._setError('')
@@ -626,6 +671,7 @@ async function main() {
     // A lost write response must never cause an automatic replay, even after polling recovers.
     await browser.evaluate(`(() => {
       window.__writeAttempts = 0
+      window.__realFetch = window.fetch
       window.fetch = function(url, options) {
         if (String(url).endsWith('/messages') && options && options.method === 'POST') {
           window.__writeAttempts++
@@ -690,10 +736,11 @@ async function main() {
     })()`)
     await wait(() => browser.evaluate('Boolean(window.__fileRequest)'), 'file message submitted')
     const fileText = await browser.evaluate('window.__fileRequest.text')
-    assert.ok(fileText.includes('notes.txt') && fileText.includes('第一份内容'))
-    assert.ok(fileText.includes('table.csv') && fileText.includes('second,data'))
+    assert.ok(fileText.includes('notes.txt') && !fileText.includes('第一份内容'))
+    assert.ok(fileText.includes('table.csv') && !fileText.includes('second,data'))
     assert.ok(!fileText.includes('draft.md'))
     await wait(() => browser.evaluate(`!window.__panel.running && !window.__panel.shadowRoot.querySelectorAll('.panel-text-attachment').length`), 'files cleared after send')
+    assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-bubble.user button[title="下载原件"]')?.textContent`), 'notes.txt')
     await browser.evaluate('window.fetch = window.__realFetch; true')
     console.log('PASS 多文件附件：同批选择、单项移除与实际消息发送')
 
@@ -906,7 +953,7 @@ async function panelLogicSmoke() {
   const state = { epoch: 'e', cursor: 0, messages: [], events: [], approvals: [] }
   let reserved = 0, writes = 0, errorText = ''
   Object.assign(panel, {
-    _input: { value: '中'.repeat(50000) }, _images: [], _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false,
+    _input: { value: '中'.repeat(50000) }, _images: [], _files: [], _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false,
     _storage: { read: async () => state, reserve: async () => { reserved++; return { text: 'x', requestId: 'id', history: [] } } },
     _syncEvents: async () => {}, _snapshot: async () => ({}), _acceptSnapshot: () => {}, _requestId: () => 'id',
     _setError: text => { errorText = text }, _emit: () => {}, _schedulePoll: () => {}, _paint: () => {}, _renderStatus: () => {}
@@ -931,7 +978,7 @@ async function panelLogicSmoke() {
   assert.equal(JSON.stringify(helpers.imageDataUrls([{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: png } }, { type: 'image', dataUrl: png }])), JSON.stringify([png, png]))
   const attachPanel = Object.create(context.Panel.prototype)
   Object.assign(attachPanel, {
-    _images: [], _ready: true, _busy: false, _running: false, _connected: true,
+    _images: [], _files: [], _ready: true, _busy: false, _running: false, _connected: true,
     _input: { value: '' }, _send: { disabled: false, title: '', setAttribute() {} }, _sendIcon: {}, _stopIcon: {}, _attach: { disabled: false },
     _composer: makeElement('form'), _attachments: makeElement('div'), _setError: () => {}
   })
@@ -946,7 +993,7 @@ async function panelLogicSmoke() {
   const imageState = { epoch: 'e', cursor: 0, messages: [], events: [], approvals: [] }
   const submitPanel = Object.create(context.Panel.prototype)
   Object.assign(submitPanel, {
-    _images: [png], _input: { value: '' }, _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false, _blocked: false,
+    _images: [png], _files: [], _input: { value: '' }, _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false, _blocked: false,
     _storage: { read: async () => imageState, reserve: async (...args) => { reserveArgs = args; return { text: '', requestId: 'imgid', history: [], images: [png] } } },
     _syncEvents: async () => {}, _snapshot: async () => ({}), _acceptSnapshot: () => {}, _requestId: () => 'imgid',
     _request: async (path, options) => { sentBody = options.body; return { status: 'running' } },

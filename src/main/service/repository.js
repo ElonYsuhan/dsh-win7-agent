@@ -3,6 +3,7 @@
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const { EventEmitter } = require('events')
 const { visitJsonLines } = require('../persistence/jsonl')
 const hash = value => crypto.createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex')
 
@@ -23,6 +24,8 @@ class ServiceRepository {
     }
     fs.writeFileSync(this.lockFd, JSON.stringify(require('../persistence/process-owner').record()))
     this.eventBuffers = new Map()
+    this.notifications = new EventEmitter()
+    this.notifications.setMaxListeners(0)
     this.epoch = crypto.randomUUID()
     this.file = path.join(this.dir, 'state.json')
     try {
@@ -73,6 +76,7 @@ class ServiceRepository {
     if (event.type === 'finished') buffer.checkpoint = bytes <= this.eventBufferMaxBytes ? row : null
     buffer.rows.push({ row, bytes }); buffer.bytes += bytes
     while (buffer.rows.length > 500 || buffer.bytes > this.eventBufferMaxBytes) buffer.bytes -= buffer.rows.shift().bytes
+    this.notifications.emit(sessionId)
     return row
   }
   events(sessionId, after) {

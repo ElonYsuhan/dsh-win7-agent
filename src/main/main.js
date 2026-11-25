@@ -13,6 +13,8 @@ const { AssetStore } = require('./agent/asset-store')
 const { PluginHost } = require('./plugins/plugin-host')
 const { UiStore } = require('../../server/ui-store')
 const { AgentService } = require('./agent-service')
+const chatAttachments = require('./service/chat-attachments')
+const chatAttachmentRoot = () => path.join(app.getPath('userData'), 'chat-attachments')
 
 const { assertSender, trustedSender, attachWebSecurity } = require('../../shell/ipc-security')
 const ipcFiles = [path.join(__dirname, '..', 'renderer', 'index.html')]
@@ -32,6 +34,8 @@ let telemetryPush = null
 
 function sendEvent(event) {
   if (not(mainWindow) || mainWindow.isDestroyed()) return
+  if (Array.isArray(event?.messages)) event = { ...event, messages: chatAttachments.displayMessages(event.messages) }
+  if (event?.type === 'user') event = { ...event, text: chatAttachments.displayText(event.text) }
   mainWindow.webContents.send('agent:event', event)
 }
 
@@ -432,11 +436,19 @@ licensedHandle('chat:send', async (_event, payload) => {
       workspacePath = resolved
     }
   }
-  await pool.run(sessionId, text, history, images, memory, undefined, undefined, undefined, payload && payload.uiCapabilities, workspacePath)
+  const userText = await chatAttachments.modelText(chatAttachmentRoot(), 'desktop', text)
+  await pool.run(sessionId, userText, history, images, memory, undefined, undefined, undefined, payload && payload.uiCapabilities, workspacePath)
   return true
 })
 
-licensedHandle('chat:conversation', (_event, sessionId) => pool.conversation(sessionId))
+licensedHandle('chat:conversation', async (_event, sessionId) => {
+  const result = await pool.conversation(sessionId)
+  return result && Array.isArray(result.messages) ? { ...result, messages: chatAttachments.displayMessages(result.messages) } : result
+})
+licensedHandle('chat:attachment-upload', (_event, name, bytes) =>
+  chatAttachments.upload(chatAttachmentRoot(), 'desktop', name, bytes instanceof ArrayBuffer && bytes.byteLength <= chatAttachments.LIMIT ? Buffer.from(bytes) : null))
+licensedHandle('chat:attachment-open', async (_event, id) =>
+  shell.openPath((await chatAttachments.file(chatAttachmentRoot(), 'desktop', id)).path))
 licensedHandle('chat:steer', (_event, payload) => pool.steer(payload?.sessionId, payload?.text))
 
 licensedHandle('chat:stop', (_event, sessionId) => {

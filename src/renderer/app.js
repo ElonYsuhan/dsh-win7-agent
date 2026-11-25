@@ -310,10 +310,26 @@ function rememberVisibleReply(sessionId) {
   }
 }
 
+const CHAT_ATTACHMENT_MARKER = '\n\n[Agent 附件]\n'
+let chatUploads = 0
+
+function splitChatAttachments(text) {
+  const index = text.lastIndexOf(CHAT_ATTACHMENT_MARKER)
+  if (index >= 0) {
+    try {
+      const files = JSON.parse(text.slice(index + CHAT_ATTACHMENT_MARKER.length))
+      if (Array.isArray(files) && files.every(file => file && /^[0-9a-f-]{36}$/.test(file.id) && typeof file.name === 'string')) return { text: text.slice(0, index), files }
+    } catch (_) {}
+  }
+  return { text, files: [] }
+}
+
 function composerMessage() {
   const input = byId('input'), attachments = byId('composerAttachments')
+  const files = Array.from(attachments?.querySelectorAll('[data-chat-attachment]') || [], item => JSON.parse(item.dataset.chatAttachment))
+  const text = String(input?.innerText || '').trim()
   return {
-    text: String(input?.innerText || '').trim(),
+    text: files.length ? (text || '请查看附件。') + CHAT_ATTACHMENT_MARKER + JSON.stringify(files) : text,
     images: attachments ? Array.from(attachments.querySelectorAll('img'), image => image.src).filter(Boolean) : []
   }
 }
@@ -321,9 +337,11 @@ function composerMessage() {
 function restoreComposer(message) {
   const input = byId('input')
   if (!input) return
-  input.innerText = message?.text || ''
+  const draft = splitChatAttachments(message?.text || '')
+  input.innerText = draft.text
   clearComposerAttachments()
   for (const image of message?.images || []) addComposerAttachment(image)
+  for (const file of draft.files) addComposerFile(file)
   autoResizeComposer()
 }
 
@@ -2983,6 +3001,7 @@ function extractUserContent(content) {
 
 function addUserBubble(content) {
   const parts = extractUserContent(content)
+  const { text, files } = splitChatAttachments(parts.text)
   const body = addBubble('user', '')
   if (parts.images.length > 0) {
     const imageBox = document.createElement('div')
@@ -3002,11 +3021,25 @@ function addUserBubble(content) {
     }
     body.appendChild(imageBox)
   }
-  if (parts.text) {
+  if (text) {
     const textBox = document.createElement('div')
     textBox.className = 'user-text'
-    textBox.textContent = parts.text
+    textBox.textContent = text
     body.appendChild(textBox)
+  }
+  for (const file of files) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'pill-button'
+    button.textContent = file.name
+    button.title = '打开原件'
+    button.addEventListener('click', async () => {
+      try {
+        const error = await window.dsh.openChatAttachment(file.id)
+        if (error) addBubble('error', error)
+      } catch (error) { addBubble('error', error.message) }
+    })
+    body.appendChild(button)
   }
   return body.parentElement || body
 }
@@ -4151,7 +4184,7 @@ function applyRunState() {
 function updateComposerAction() {
   const send = byId('send')
   if (!send) return
-  const hasDraft = Boolean(byId('input')?.textContent.trim() || byId('composerAttachments')?.querySelector('img'))
+  const hasDraft = Boolean(byId('input')?.textContent.trim() || byId('composerAttachments')?.querySelector('img, [data-chat-attachment]'))
   const running = currentRunning()
   const stopping = !hasDraft && running
   const icon = stopping ? 'stop' : 'send'
@@ -4659,6 +4692,62 @@ function clearComposerAttachments() {
   if (box) box.textContent = ''
 }
 
+function addComposerFile(file) {
+  const item = document.createElement('div')
+  item.dataset.chatAttachment = JSON.stringify(file)
+  const name = document.createElement('span')
+  name.textContent = file.name
+  const remove = document.createElement('button')
+  remove.type = 'button'
+  remove.className = 'pill-button'
+  remove.setAttribute('aria-label', '移除 ' + file.name)
+  remove.textContent = '×'
+  remove.addEventListener('click', () => { item.remove(); autoResizeComposer() })
+  item.append(name, remove)
+  byId('composerAttachments')?.appendChild(item)
+  autoResizeComposer()
+}
+
+async function addComposerFiles(files) {
+  if (chatUploads || !files.length) return
+  const owner = state.currentSessionId
+  chatUploads += 1
+  const pending = document.createElement('span')
+  pending.setAttribute('role', 'status')
+  pending.textContent = '正在加载文件…'
+  byId('composerAttachments')?.appendChild(pending)
+  try {
+    for (const file of files) {
+      if (owner !== state.currentSessionId) break
+      if (byId('composerAttachments')?.querySelectorAll('[data-chat-attachment]').length >= 8) {
+        addBubble('error', '每条消息最多添加 8 个文件')
+        break
+      }
+      try {
+        if (file.size > 24 * 1024 * 1024) throw Error('单个文件不能超过 24 MB')
+        if (/^image\/(png|jpeg|webp|gif)$/.test(file.type) && file.size <= 8 * 1024 * 1024) {
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = () => resolve(reader.result)
+            reader.onerror = () => reject(reader.error)
+            reader.readAsDataURL(file)
+          })
+          if (owner === state.currentSessionId) addComposerAttachment(dataUrl)
+          continue
+        }
+        const uploaded = await window.dsh.uploadChatAttachment(file.name, await file.arrayBuffer())
+        if (owner === state.currentSessionId) addComposerFile(uploaded)
+      } catch (error) {
+        if (owner === state.currentSessionId) addBubble('error', file.name + '：' + error.message)
+      }
+    }
+  } finally {
+    pending.remove()
+    chatUploads -= 1
+    autoResizeComposer()
+  }
+}
+
 function autoResizeComposer() {
   const input = byId('input')
   if (not(input)) return
@@ -4698,6 +4787,7 @@ function followUpStrategy() {
 
 async function sendMessage(options = {}) {
   const queued = options.queued
+  if (chatUploads && !queued) return
   const targetId = queued?.sessionId || state.currentSessionId
   const { text, images } = queued || composerMessage()
   const visible = () => state.currentSessionId === targetId
@@ -4774,8 +4864,8 @@ async function sendMessage(options = {}) {
        全清掉，用户 2026-09-23 报的「思考过程还是会丢失」主因就是它（攒了多少轮都白攒）。 */
     if (state.currentSessionId === sessionId) endThinking()
     session.messages = session.messages.concat([{ role: 'user', content: userContent }])
-    maybeAutoTitle(session, text || (images.length > 0 ? '\u56fe\u7247' : ''))
-    rememberSentMessage(text)
+    maybeAutoTitle(session, splitChatAttachments(text).text || (images.length > 0 ? '\u56fe\u7247' : ''))
+    rememberSentMessage(splitChatAttachments(text).text)
     session.updatedAt = new Date().toISOString()
     saveSessionStore()
     renderWorkspaceList()
@@ -5354,6 +5444,13 @@ function setupComposer() {
   const input = byId('input')
   if (not(input)) return
   input.addEventListener('input', autoResizeComposer)
+  const fileDrag = event => Array.from(event.dataTransfer?.types || []).includes('Files')
+  document.addEventListener('dragover', event => { if (fileDrag(event)) event.preventDefault() })
+  document.addEventListener('drop', event => {
+    if (!fileDrag(event) || event.defaultPrevented) return
+    event.preventDefault()
+    void addComposerFiles(Array.from(event.dataTransfer.files || []))
+  })
   /* 启动先归一化一次：不管上一次退出前高度停在哪，进来就是干净的 52px */
   autoResizeComposer()
   /* 兜底自愈：内容被任何途径改掉（撤销 / 拖字进来自动高度没跟上 / 脚本清空）
@@ -5395,7 +5492,7 @@ async function init() {
   setupComposer()
   if (window.agentUI) window.agentUI.init({
     status: setStatus, setInput: setInputContent, input: () => byId('input').textContent || '',
-    attach: addComposerAttachment, association: openSessionAssociation, workspace: () => byId('createWorkspace').click(), retry: reloadPage,
+    attachFiles: addComposerFiles, association: openSessionAssociation, workspace: () => byId('createWorkspace').click(), retry: reloadPage,
     logs: async () => { try { const info = await window.dsh.getState(); addBubble('notice', JSON.stringify({ runtime: info.runtime, executions: info.executions }, null, 2)) } catch (error) { addBubble('error', error.message) } }
   })
   const initial = await window.dsh.getState()

@@ -81,13 +81,15 @@ module.exports = {
       event(hostId, event, connectionKey) {
         const stream = connection(hostId, connectionKey)
         if (!stream || stream.destroyed) return false
-        if (!stream.write('data: ' + JSON.stringify({ protocolVersion: VERSION, method: 'event', event }) + '\n\n')) { disconnect(hostId, stream); stream.destroy(); return false }
+        if (stream.writableLength > MAX_HOST_RESULT_BYTES) return false
+        stream.write('data: ' + JSON.stringify({ protocolVersion: VERSION, method: 'event', event }) + '\n\n')
         return true
       },
       async request(hostId, command, options) {
         const key = (options && options.connectionKey) || ''
         const stream = connection(hostId, key)
         if (!stream || stream.destroyed) throw Error('HOST_OFFLINE')
+        if (stream.writableLength > MAX_HOST_RESULT_BYTES) throw Error('HOST_BUSY')
         const mutating = command.method === 'tools.call'
         const id = crypto.randomUUID()
         const data = { protocolVersion: VERSION, ...command, id }
@@ -117,9 +119,7 @@ module.exports = {
           pending.set(id, { hostId, connectionKey: key, mutating, timer, resolve: finish(resolve), reject: finish(reject) })
           if (signal) signal.addEventListener('abort', abort, { once: true })
           if (mutating) { repo.data.calls[id].status = 'running'; repo.save() }
-          if (!stream.write('data: ' + JSON.stringify(data) + '\n\n')) {
-            disconnect(hostId, stream); stream.destroy()
-          }
+          stream.write('data: ' + JSON.stringify(data) + '\n\n')
         })
       },
       result(hostId, result, connectionKey) {

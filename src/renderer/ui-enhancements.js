@@ -210,7 +210,7 @@
     const close=()=>{modal.remove();if(restore)restore.focus()}
     const add=(text,fn)=>card.appendChild(button(text,()=>{close();fn()}))
     add('引用文件 @',()=>filePicker())
-    add('添加图片附件',()=>{const input=el('input');input.type='file';input.accept='image/*';input.multiple=true;input.addEventListener('change',async()=>{for(const file of Array.from(input.files||[])){if(file.size>16*1024*1024){notify('图片超过 16MB');continue}const reader=new FileReader();reader.onload=()=>host.attach(reader.result);reader.readAsDataURL(file)}});input.click()})
+    add('添加文件',()=>{const input=el('input');input.type='file';input.multiple=true;input.addEventListener('change',()=>host.attachFiles(Array.from(input.files||[])));input.click()})
     add('新建普通会话',()=>host.association())
     add('新建关联项目的会话',()=>host.association('project'))
     add('新建关联知识库的会话',()=>host.association('knowledge'))

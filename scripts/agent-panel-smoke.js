@@ -15,16 +15,19 @@ const { hash } = require('../src/main/service/repository')
 const VERSION = require('../src/panel/manifest.json').version
 
 function request(options) {
-  return new Promise((resolve, reject) => {    const payload = options.body === undefined ? '' : JSON.stringify(options.body)
+  return new Promise((resolve, reject) => {
+    const raw = Buffer.isBuffer(options.body)
+    const payload = options.body === undefined ? '' : raw ? options.body : JSON.stringify(options.body)
     const headers = Object.assign({}, options.headers || {})
-    if (payload) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(payload) }
+    if (payload) { headers['content-type'] = raw ? 'application/octet-stream' : 'application/json'; headers['content-length'] = Buffer.byteLength(payload) }
     const req = http.request({ hostname: '127.0.0.1', port: options.port, path: options.path, method: options.method || 'GET', headers }, res => {
       const chunks = []
       res.on('data', chunk => { chunks.push(chunk) })
       res.on('end', () => {
         // 按字节拼接后再解码，避免多字节字符正好跨 chunk 时被截断成替换字符。
-        const text = Buffer.concat(chunks).toString('utf8')
-        resolve({ status: res.statusCode, headers: res.headers, text, body: text && /^application\/json/.test(res.headers['content-type'] || '') ? JSON.parse(text) : null })
+        const bytes = Buffer.concat(chunks)
+        const text = bytes.toString('utf8')
+        resolve({ status: res.statusCode, headers: res.headers, bytes, text, body: text && /^application\/json/.test(res.headers['content-type'] || '') ? JSON.parse(text) : null })
       })
     })
     req.on('error', reject)
@@ -110,6 +113,37 @@ async function main() {
     assert.equal(snapshot.body.userId, 'user')
     assert.equal(snapshot.headers['access-control-allow-origin'], panelOrigin)
     assert(!Object.prototype.hasOwnProperty.call(snapshot.body, 'messages'))
+
+    const { createWord } = require('../src/main/mcp/documents/ooxml')
+    const { writeZip } = require('../src/main/mcp/documents/zip')
+    const { modelText, displayMessages } = require('../src/main/service/chat-attachments')
+    const document = writeZip(createWord({ paragraphs: [{ text: 'Word正文仅交给模型' }], tables: [[['表格也可读取']]] }))
+    const upload = await request({ port, path: route + '/attachments?name=' + encodeURIComponent('说明.docx'), method: 'POST', headers: bearer, body: document })
+    assert.equal(upload.status, 201)
+    const downloadPath = route + '/attachments/' + upload.body.id
+    assert.equal((await request({ port, path: downloadPath })).status, 401)
+    assert.deepStrictEqual((await request({ port, path: downloadPath, headers: bearer })).bytes, document)
+    const visible = '整理附件\n\n[Agent 附件]\n' + JSON.stringify([upload.body])
+    const model = await modelText(path.join(home, 'chat-attachments'), sessionId, visible)
+    assert(model.includes('Word正文仅交给模型') && model.includes('表格也可读取'))
+    assert.deepStrictEqual(displayMessages([{ role: 'user', content: model }]), [{ role: 'user', content: visible }])
+    await assert.rejects(modelText(path.join(home, 'chat-attachments'), crypto.randomUUID(), visible), { message: 'ATTACHMENT_NOT_FOUND' })
+    await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: route + '/events/stream', headers: bearer }, res => {
+        assert.equal(res.statusCode, 200)
+        res.once('data', () => {
+          res.once('data', data => {
+            assert.match(data.toString(), /data: changed/)
+            res.destroy()
+            resolve()
+          })
+          service.repo.event(sessionId, { type: 'status', text: 'stream wake' })
+        })
+      })
+      req.on('error', reject)
+      req.setTimeout(1000, () => req.destroy(Error('event stream did not wake')))
+    })
+    console.log('PASS Word 上传、原件下载、解析隔离与会话推送')
 
     // A completed result must survive rolling-event eviction, within the same epoch only.
     const final = { type: 'finished', requestId: 'overflow-test', messages: [{ role: 'assistant', content: 'full checkpoint' }], memory: null }
