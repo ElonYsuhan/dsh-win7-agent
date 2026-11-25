@@ -134,6 +134,11 @@ function createWindow() {
   })
 }
 
+function startLocalAgentService() {
+  if (!agentService || !pluginHost.requireService('licensing').status().allowed) return
+  void agentService.start().catch(error => console.error('Agent Service 启动失败', error.message))
+}
+
 async function createAgent() {
   const userData = app.getPath('userData')
   settings = new Settings(userData)
@@ -143,7 +148,7 @@ async function createAgent() {
      存储点；打包壳走的是 service 子进程的 HTTP /api/ui-store（server/ui-store.js），
      两边落盘行为一致，只是目录不同：这边 userData/，那边 userData/agent-home/。 */
   uiStore = new UiStore(userData)
-  agentService = new AgentService({ root: path.join(__dirname, '..', '..'), home: path.join(userData, 'agent-service'), settingsHome: path.join(userData, 'agent-home') })
+  agentService = new AgentService({ root: path.join(__dirname, '..', '..'), home: path.join(userData, 'agent-service'), settingsHome: path.join(userData, 'agent-home'), localLink: true })
   pluginHost = new PluginHost({
     workspaceRoot: settings.data.workspacePath || '',
     settings
@@ -176,8 +181,15 @@ async function createAgent() {
     assetStore
   })
   agentService.attach(pluginHost, pool)
+  startLocalAgentService()
   pluginHost.get('workflowAgent').attach(pool)
   pluginHost.get('tasks').attach({ pool, home: userData, emit: sendEvent })
+  /* 插件存储变更（如成长包 remember/install）经事件总线转发到渲染层，
+     渲染层按插件 id 分发给 connection.onEvent 回调，卡片数量即时刷新。 */
+  pluginHost.events.on('plugin:client-event', (event) => {
+    if (not(event) || not(event.plugin)) return
+    sendEvent({ type: 'plugin:client-event', plugin: event.plugin, payload: event.payload || null })
+  })
 
   /* ── Telemetry 只读门面（第三阶段 UI）──────────────────────
      UI 只能经这条门面取数：query-api 只暴露只读方法，Collector 的
@@ -423,6 +435,9 @@ licensedHandle('chat:send', async (_event, payload) => {
   await pool.run(sessionId, text, history, images, memory, undefined, undefined, undefined, payload && payload.uiCapabilities, workspacePath)
   return true
 })
+
+licensedHandle('chat:conversation', (_event, sessionId) => pool.conversation(sessionId))
+licensedHandle('chat:steer', (_event, payload) => pool.steer(payload?.sessionId, payload?.text))
 
 licensedHandle('chat:stop', (_event, sessionId) => {
   pool.abort(sessionId)
@@ -689,7 +704,7 @@ licensedHandle('tasks:request', async (_event, action, data) => {
   throw new Error('TASK_ACTION_INVALID')
 })
 
-licensedHandle('licensing:request',(_event,action,data)=>{const service=pluginHost.requireService('licensing');if(!['status','request','activate','trial'].includes(action))throw Error('LICENSE_ACTION_INVALID');return action==='trial'?service.startTrial():service[action](data||{})})
+licensedHandle('licensing:request',(_event,action,data)=>{const service=pluginHost.requireService('licensing');if(!['status','request','activate','trial'].includes(action))throw Error('LICENSE_ACTION_INVALID');const result=action==='trial'?service.startTrial():service[action](data||{});if(action==='activate'||action==='trial')startLocalAgentService();return result})
 
 licensedHandle('service:request', async (_event, action) => {
   if (!agentService) throw new Error('AGENT_SERVICE_UNAVAILABLE')

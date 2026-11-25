@@ -60,7 +60,24 @@
     const boxes = ids.map((id,i) => '<g><rect x="30" y="' + (i*100+20) + '" width="290" height="60" rx="10" fill="#f4f4f4" stroke="#888"/><text x="45" y="' + (i*100+44) + '" font-size="13">' + nodes.get(id).split('\n').slice(0,3).map((line,j) => '<tspan x="45" dy="' + (j ? 16 : 0) + '">' + escape(line) + '</tspan>').join('') + '</text></g>').join('')
     return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 ' + height + '" role="img" aria-label="流程图"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8" fill="#777"/></marker></defs><g fill="#222" font-family="sans-serif">' + paths + boxes + '</g></svg>'
   }
-  const api = { outcome, lineDiff, flowSvg, estimatedTokens }
+  // Finished messages are authoritative. Until then, replay the plan tool fact
+  // from the same persisted process timeline used for the other live tool results.
+  function planFromHistory(messages, timeline) {
+    let lastUser = -1, lastPlan = -1
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i]
+      if (message.role === 'user') lastUser = i
+      if (message.role === 'tool' && typeof message.content === 'string' && message.content.startsWith('[agent-plan:v1]')) lastPlan = i
+    }
+    if (lastPlan !== -1 && lastPlan > lastUser) return messages[lastPlan].content
+    const entries = Array.isArray(timeline) ? timeline : []
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]
+      if (entry.afterMessage > lastUser && typeof entry.planResult === 'string' && entry.planResult.startsWith('[agent-plan:v1]')) return entry.planResult
+    }
+    return ''
+  }
+  const api = { outcome, lineDiff, flowSvg, estimatedTokens, planFromHistory }
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   if (!root || !root.document) return
   const doc = root.document
@@ -246,10 +263,10 @@
     if(before!==box)container.insertBefore(box,before)
   }
   api.clearPlan=function(){const box=doc.getElementById('taskPlan');if(box){box.textContent='';box.classList.add('hidden')}}
-  api.planFromMessages=function(messages){
-    let lastUser=-1,lastPlan=-1
-    for(let i=0;i<messages.length;i++){if(messages[i].role==='user')lastUser=i;if(messages[i].role==='tool'&&typeof messages[i].content==='string'&&messages[i].content.startsWith('[agent-plan:v1]'))lastPlan=i}
-    if(lastPlan===-1||lastPlan<lastUser)api.clearPlan();else api.planResult(messages[lastPlan].content)
+  api.planFromMessages=function(messages,timeline){
+    const result=planFromHistory(messages,timeline)
+    api.clearPlan()
+    if(result)api.planResult(result)
   }
   api.menu=composerMenu
   let initialized=false

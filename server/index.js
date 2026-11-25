@@ -28,6 +28,7 @@ try {
 } catch (error) {}
 // 实际监听端口：PORT 被占用时会自动向后顺延，这里保存最终生效值
 let currentPort = PORT
+const localDesktopLink = HOST === '127.0.0.1' && process.env.DSH_DESKTOP_LOCAL_LINK === '1'
 const AGENT_HOME = process.env.AGENT_HOME || path.resolve(process.cwd(), 'data')
 const RENDERER_DIR = path.resolve(__dirname, '..', 'src', 'renderer')
 const UI_BUILD = require('../src/main/agent/ui-build').uiBuild(RENDERER_DIR)
@@ -69,6 +70,13 @@ const pool = new AgentPool({
   sessionRoot: path.join(AGENT_HOME, 'sessions'),
   pluginHost,
   assetStore
+})
+
+/* 插件存储变更（如成长包 remember/install）经事件总线广播到 SSE，
+   渲染层按插件 id 分发给 connection.onEvent 回调，卡片数量即时刷新。 */
+pluginHost.events.on('plugin:client-event', (event) => {
+  if (!event || !event.plugin) return
+  broadcast({ type: 'plugin:client-event', plugin: event.plugin, payload: event.payload || null })
 })
 
 function json(response, status, value) {
@@ -255,6 +263,13 @@ function serveStatic(request, response, pathname) {
   })
 }
 
+function startLocalAgentService() {
+  if (!localDesktopLink || !pluginHost.requireService('licensing').status().allowed) return
+  void pluginHost.requireService('agentService').request('start').catch(error => {
+    console.error('[Agent Service] 本机连接启动失败:', error.message)
+  })
+}
+
 async function handleApi(request, response, url) {
   if (url.pathname.startsWith('/api/licensing/')) {
     if (!isLoopbackAddress(request.socket && request.socket.remoteAddress)) { json(response,403,{error:'FORBIDDEN'}); return true }
@@ -266,7 +281,7 @@ async function handleApi(request, response, url) {
     if(request.method==='GET' && ['status','request'].includes(action)){json(response,200,service[action]());return true}
     if(request.method==='POST' && ['activate','trial'].includes(action)){
       if(!String(request.headers['content-type']||'').startsWith('application/json')){json(response,415,{error:'JSON_REQUIRED'});return true}
-      try{const data=await readBodyLimit(request,96*1024);json(response,200,action==='trial'?service.startTrial():service.activate(data||{}))}catch(error){json(response,400,{error:error.message})}return true
+      try{const data=await readBodyLimit(request,96*1024);const result=action==='trial'?service.startTrial():service.activate(data||{});startLocalAgentService();json(response,200,result)}catch(error){json(response,400,{error:error.message})}return true
     }
     json(response,404,{error:'LICENSE_ACTION_INVALID'});return true
   }
@@ -493,6 +508,15 @@ async function handleApi(request, response, url) {
     } catch (error) { json(response, /CONFLICT|BUSY|REUSED/.test(error.message) ? 409 : 400, { error: error.message }) }
     return true
   }
+  if (request.method === 'POST' && ['/api/chat/conversation', '/api/chat/steer'].includes(url.pathname)) {
+    const body = await readBodyLimit(request, 128 * 1024)
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    const value = url.pathname.endsWith('/steer')
+      ? { accepted: Boolean(sessionId) && pool.steer(sessionId, body.text) }
+      : sessionId ? pool.conversation(sessionId) : null
+    json(response, 200, value)
+    return true
+  }
   if (url.pathname === '/api/chat' && request.method === 'POST') {
     // Chat carries history and image attachments; keep small-control APIs at 1 MB.
     const body = await readBodyLimit(request, 40 * 1024 * 1024)
@@ -651,6 +675,7 @@ pluginHost.ready().then(() => pluginHost.configure()).then(async () => {
   pluginHost.get('knowledge').attach(broadcast)
   pluginHost.get('workflowAgent').attach(pool)
   pluginHost.get('agentService').attach(pluginHost, pool)
+  startLocalAgentService()
   pluginHost.get('tasks').attach({pool,home:AGENT_HOME,emit:broadcast})
   startListen(PORT)
 }).catch(async (error) => {

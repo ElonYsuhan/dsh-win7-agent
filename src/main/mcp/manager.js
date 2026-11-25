@@ -104,6 +104,7 @@ class McpManager {
         name: String(tool.name || ''),
         description: String(tool.description || '').slice(0, 2000),
         inputSchema: tool.inputSchema || tool.parameters || { type: 'object', properties: {} },
+        ...(tool.annotations?.readOnlyHint === true ? { readOnly: true } : {}),
         exposedName: contract.toolName(entry.config.id, tool.name)
       })),
       config: entry.config

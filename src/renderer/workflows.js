@@ -75,7 +75,24 @@
   const style=getComputedStyle(page),value=name=>style.getPropertyValue('--workflow-node-'+name).trim()
   return{width:parseFloat(value('width')),height:parseFloat(value('height')),radius:parseFloat(value('radius')),background:value('background'),border:value('border'),selected:value('selected'),text:value('text'),muted:value('muted'),hover:value('hover'),hoverBorder:style.getPropertyValue('--hover-border').trim(),font:style.fontFamily,canvas:style.getPropertyValue('--bg').trim()}
  }
-function fitNodeText(ctx,text,width){let result=String(text||'');if(ctx.measureText(result).width<=width)return result;while(result&&ctx.measureText(result+'…').width>width)result=result.slice(0,-1);return result+'…'}
+const fittedNodeText=new Map()
+function fitNodeText(ctx,text,width){
+ const value=String(text||''),key=ctx.font+'\u0000'+width+'\u0000'+value
+ if(fittedNodeText.has(key))return fittedNodeText.get(key)
+ let result=value
+ if(ctx.measureText(value).width>width){
+  let low=0,high=value.length
+  while(low<high){
+   const middle=Math.ceil((low+high)/2)
+   if(ctx.measureText(value.slice(0,middle)+'…').width<=width)low=middle
+   else high=middle-1
+  }
+  result=value.slice(0,low)+'…'
+ }
+ if(fittedNodeText.size>=512)fittedNodeText.clear()
+ fittedNodeText.set(key,result)
+ return result
+}
 // 按宽度折行，超过行数上限时末行省略，保证卡片内文字不溢出。
 function interactionName(config){return config&&{handle:'办理',review:'审阅',approve:'审批'}[config.type]||''}
 // 右下角缩放握柄之外，卡片正文永远给出可读的一句话，避免出现空白卡片。
@@ -432,13 +449,29 @@ function drawNodeCard(n,ctx,size,selected,hovered){
   const workbenchBody=node('div',undefined,'workflow-workbench-body');right.append(workbenchBody)
 
   const history=node('details',undefined,'workflow-node-evidence');history.append(node('summary','节点输入与执行记录'));const propertyContent=node('div');history.append(propertyContent)
+  if(entry.type==='tool'&&entry.tool){
+   const toolName=entry.tool.name
+   history.open=true
+   propertyContent.append(node('p',(toolName.startsWith('mcp__')?'MCP 工具：':'固定工具：')+toolName))
+  }
   if(entry.description)propertyContent.append(node('p',entry.description))
-  if(step&&step.attempt)propertyContent.append(node('p','第 '+step.attempt+' 次尝试'+(step.agentSessionId?' · Agent '+step.agentSessionId:''),'muted'))
+  if(step&&step.attempt)propertyContent.append(node('p','第 '+step.attempt+' 次尝试'+(entry.type==='agent'&&step.agentSessionId?' · Agent '+step.agentSessionId:''),'muted'))
   if(step&&step.partial)propertyContent.append(node('pre',step.partial))
   if(step&&step.data!==undefined){const details=node('details');details.append(node('summary','结构化结果'),node('pre',JSON.stringify(step.data,null,2)));propertyContent.append(details)}
   if(step&&['failed','interrupted','paused','waiting'].includes(result.status)&&!['pending','skipped'].includes(step.status))propertyContent.append(button('从此步骤重试',async()=>{if(!await window.appDialogs.confirm('从“'+entry.title+'”重新执行？此步及下游的当前结果将失效，历史尝试保留。若涉及工具或外部接口，请先核查中间结果及外部操作是否已完成。'))return;await api('retry',{id:result.id,nodeId:entry.id,confirmExternal:true});pinnedSelection=false;detailSignature='';await refresh()}))
   if(step&&step.input)propertyContent.append(node('pre',step.input));if(step&&step.output)propertyContent.append(node('pre',step.output));if(step&&step.error)propertyContent.append(node('p',step.error,'workflow-error'));for(const file of step&&step.files||[])propertyContent.append(node('p','附件：'+file.name));
-  if(step&&step.timeline&&step.timeline.length){const records=node('details'),list=node('ul');records.append(node('summary','执行记录'));for(const fact of step.timeline){const row=node('li',new Date(fact.at).toLocaleTimeString()+' · '+fact.message);if(fact.output)row.append(node('pre',fact.output));list.append(row)}records.append(list);propertyContent.append(records)}
+  if(step&&step.timeline&&step.timeline.length){
+   const records=node('details'),list=node('ul')
+   const hasToolActivity=step.timeline.some(fact=>fact.tool)
+   if(entry.type==='tool'||hasToolActivity){records.open=true;history.open=true}
+   records.append(node('summary','执行记录'))
+   for(const fact of step.timeline){
+    const row=node('li',new Date(fact.at).toLocaleTimeString()+' · '+fact.message)
+    if(fact.output)row.append(node('pre',fact.output))
+    list.append(row)
+   }
+   records.append(list);propertyContent.append(records)
+  }
   const task=node('section',undefined,'workflow-current-task'),waiting=result.steps.find(s=>s.status==='waiting'),waitingEntry=waiting&&result.workflow.nodes.find(n=>n.id===waiting.id)
   const taskHead=node('div',undefined,'workflow-task-heading'),taskTitle=node('div');taskTitle.append(node('h3',waiting?(waiting.id===runSelection?'当前待办':'当前待办 · '+waiting.title):'当前待办'))
   taskHead.append(taskTitle);task.append(taskHead)
@@ -546,7 +579,10 @@ function renderHumanForm(result,entry,step,task,options={}){
   const id=activeRun;if(!id)return
   const result=await api('detail',{id});if(mode!=='detail'||id!==activeRun)return
   const signature=JSON.stringify(result);if(signature===detailSignature)return;detailSignature=signature;runDetail=result
-  if(!pinnedSelection||!result.workflow.nodes.some(n=>n.id===runSelection))runSelection=(result.steps.find(s=>['running','waiting','failed'].includes(s.status))||result.steps.find(s=>s.status==='pending')||result.steps[0]||{}).id
+  if(!pinnedSelection||!result.workflow.nodes.some(n=>n.id===runSelection)){
+   const lastToolStep=result.steps.slice().reverse().find(s=>s.timeline&&s.timeline.some(fact=>fact.tool))
+   runSelection=(result.steps.find(s=>['running','waiting','failed'].includes(s.status))||result.steps.find(s=>s.status==='pending')||lastToolStep||result.steps[0]||{}).id
+  }
   const host=$('workflowRunDetail');executionMapCleanup();host.textContent=''
   const runState=result.status==='succeeded'?'done':result.status==='failed'?'error':['running','waiting','paused'].includes(result.status)?'active':'pending'
   const head=node('header',undefined,'workflow-detail-heading')
@@ -704,6 +740,50 @@ function nextNodeId(type){
   const fallback=field(host,'默认分支名称',node('input'));fallback.maxLength=40;fallback.value=config.default.name;fallback.oninput=()=>{config.default.name=fallback.value;changed()}
   if(config.cases.length<8){const add=node('button','＋ 添加条件');add.type='button';add.onclick=()=>{let index=1;while(config.cases.some(item=>item.id==='case_'+index))index++;config.cases.push({id:'case_'+index,name:'条件 '+index,field:'value_'+index,operator:'eq',value:true});rebuild()};host.append(add)}
  }
+ function renderNodeContract(n){
+  const parent=$('workflowNodeTextField').parentElement
+  let host=$('workflowNodeContract')
+  if(!host){host=node('section',undefined,'workflow-node-contract');host.id='workflowNodeContract';parent.prepend(host)}
+  host.replaceChildren()
+  host.hidden=!n
+  if(!n)return
+  const props=n.properties,type=n.type.split('/')[1]
+  const types={start:'流程入口',end:'交付产物',human:'人工办理',ai:'AI 处理',evaluate:'AI 评估',agent:'Agent 自主执行',tool:'固定工具调用',rest:'HTTP 请求',condition:'条件分支',merge:'分支汇合'}
+  host.append(node('h3',types[type]||type))
+  const rows=node('dl')
+  const add=(label,value)=>{if(value)rows.append(node('dt',label),node('dd',value))}
+  const fields=schema=>Object.keys(schema?.properties||{}).map(key=>key+((schema.required||[]).includes(key)?'（必填）':'')).join('、')
+  add('节点目标',props.description||props.text||nodeSummary(n))
+  add('输入',fields(props.inputSchema)||Object.entries(props.bindings||{}).map(([key,value])=>key+' ← '+value.nodeId+(value.path?'.'+value.path:'')).join('、')||(n.inputs||[]).map(port=>port.name).join('、'))
+  add('输出',fields(props.outputSchema)||(n.outputs||[]).map(port=>port.name).join('、'))
+  if(type==='human'){
+   const options=processingForEditor(props)
+   const labels={instructions:'处理说明',reference:'上游资料',form:'填写表单',attachments:'上传附件',conclusion:'填写结论'}
+   add('办理内容',options.blocks.map(block=>block.title||labels[block.type]).filter(Boolean).join('、'))
+   if(props.interaction?.returnTo){
+    const target=graph?._nodes.find(item=>item.properties.workflowId===props.interaction.returnTo)
+    add('驳回去向',target?.title||(props.interaction.returnTo==='previous-human'?'上一人工节点':props.interaction.returnTo))
+   }
+  }
+  if(type==='agent'||type==='tool'){
+   const config=type==='agent'?props.agent:props.tool
+   const tools=type==='agent'?config?.tools||[]:[config?.name].filter(Boolean)
+   const catalog=new Map((data.capabilities?.tools||[]).map(tool=>[tool.name,tool]))
+   add('权限',({readonly:'只读',workspace:'工作区修改',full:'完全访问'})[config?.permission]||'未配置')
+   add('工具',tools.length?tools.map(name=>{
+    if(!catalog.has(name))return name+' · 当前会话不可用'
+    return name+(config.permission==='readonly'&&catalog.get(name).permission!=='read'?' · 权限不匹配':'')
+   }).join('\n'):type==='tool'?'未配置工具':'无工具，按节点指令处理')
+   if(type==='tool'&&config?.arguments)add('调用参数',JSON.stringify(config.arguments,null,2))
+  }
+  if(type==='rest'&&props.rest)add('HTTP 接口',(props.rest.method||'GET')+' '+props.rest.url)
+  if(props.skills?.length){
+   const skills=new Map((data.capabilities?.skills||[]).map(skill=>[skill.id,skill.name]))
+   add('技能',props.skills.map(id=>skills.get(id)||id+' · 当前未启用').join('、'))
+  }
+  if(props.deliverable)add('交付产物',[props.deliverable.name,props.deliverable.format].filter(Boolean).join(' · '))
+  host.append(rows)
+ }
  function parameter(n){
   selectedNode=n
   clearLinkSelection()
@@ -717,6 +797,7 @@ function nextNodeId(type){
   $('workflowNodeTextLabel').textContent=human?'处理描述':'执行指令'
   $('workflowNodeTitle').disabled=!n
   $('workflowNodeText').disabled=!n
+  renderNodeContract(n)
   $('workflowRemoveNode').disabled=!n
   renderExecutionSummary(n)
   renderBranchOptions(n)
@@ -734,7 +815,7 @@ function nextNodeId(type){
   for(const radio of document.querySelectorAll('[name=workflowRestMethod]'))radio.checked=!!n&&radio.value===(n.properties.rest&&n.properties.rest.method||'GET')
   // 属性面板不直接露出补充内容，但要把内容渲染好，「节点执行设计 → 更多设置」会把它搬过去。
   if(human){$('workflowStructuredOptions').textContent='';renderHumanExtras(n)}else renderStructured(n)
-  $('workflowNodeMode').textContent=n?(human?{handle:'人工办理 · 完成后继续',review:'人工审阅 · 已阅后继续',approve:'人工审批 · 通过或驳回'}[preset]:'自动执行 · 完成后继续'):'选择节点查看配置'
+  $('workflowNodeMode').textContent=n?(human?{handle:'人工办理 · 完成后继续',review:'人工审阅 · 已阅后继续',approve:'人工审批 · 通过或驳回'}[preset]:n.type==='workflow/start'?'提供流程初始输入':n.type==='workflow/end'?'汇总并交付结果':'自动执行 · 完成后继续'):'选择节点查看配置'
   const hint=$('workflowParamHint')
   if(hint){
    const type=n&&typeof n.type==='string'?n.type.split('/')[1]:''
@@ -761,9 +842,12 @@ function nextNodeId(type){
  }
  async function startRun(flow){
   if(!flow)return null
+  const latest=(await api('list')).workflows.find(item=>item.id===flow.id)
+  if(!latest)throw Error('流程不存在')
+  flow=latest
   const agents=flow.nodes.filter(n=>['agent','tool'].includes(n.type))
   if(agents.length&&!await window.appDialogs.confirm('确认执行“'+flow.name+'”？\n\n'+agents.map(n=>n.title+'：'+(n.type==='tool'?n.tool.name:((n.agent&&n.agent.tools)||[]).join('、')||'无工具')+(n.type==='tool'?'；固定调用一次':'；最多'+(n.agent&&n.agent.maxSteps||6)+'轮、'+(n.agent&&n.agent.maxRequests||6)+'次模型请求、'+(n.agent&&n.agent.maxToolCalls||8)+'次工具调用')+'；超时'+Math.round((n.agent&&n.agent.timeoutMs||120000)/1000)+'秒；'+((n.type==='tool'?n.tool.permission:n.agent&&n.agent.permission)==='workspace'?'允许工作目录内修改':'只读')).join('\n')+'\n\n人工步骤会等待确认，Agent 内部不会请求人工授权。'))return null
-  return api('run',{id:flow.id,confirmed:true})
+  return api('run',{id:flow.id,revision:flow.revision,confirmed:true})
  }
  // 布局只重写坐标：分层排序、重心法降交叉交给纯函数模块，这里负责映射回 node.pos。
  // 环形依赖不再拒绝布局，改为把环上的节点接在最后一层之后。
@@ -904,7 +988,53 @@ function edit(flow){
   canvas.connections_width=1.5;canvas.render_connections_border=false;canvas.render_connections_shadows=false
   const renderLink=canvas.renderLink,directions={[LiteGraph.RIGHT]:'right',[LiteGraph.LEFT]:'left',[LiteGraph.UP]:'up',[LiteGraph.DOWN]:'down'}
   let geometry='',router=null,routingSignature='';const routes=new Map()
+  // While geometry is changing, keep endpoints attached without rebuilding
+  // the obstacle grid or searching every route on each pointer move.
+  function drawMovingConnections(ctx,returnEdges){
+   const colors=window.workflowLinkRouting.PORT_COLORS
+   ctx.save()
+   ctx.lineWidth=1.6
+   ctx.lineJoin='round'
+   for(const link of Object.values(graph.links)){
+    if(!link)continue
+    const from=graph.getNodeById(link.origin_id),to=graph.getNodeById(link.target_id)
+    if(!from?.outputs?.[link.origin_slot]||!to?.inputs?.[link.target_slot])continue
+    const a=from.getConnectionPos(false,link.origin_slot),b=to.getConnectionPos(true,link.target_slot)
+    const reject=link.properties?.kind==='reject',cached=routes.get(link.id)
+    if(cached?.points&&!from.is_selected&&!to.is_selected&&!splitGesture&&from!==cardResizeGesture?.node&&to!==cardResizeGesture?.node){
+     ctx.strokeStyle=reject?REJECT_COLOR:colors.input
+     ctx.setLineDash(reject?[6,4]:[])
+     ctx.beginPath()
+     window.workflowLinkRouting.trace(ctx,cached.commands)
+     ctx.stroke()
+    }else{
+     drawMovingLink(ctx,a,b,reject,colors.input)
+    }
+   }
+   for(const edge of returnEdges||[]){
+    const from=graph.getNodeById(edge.source),to=graph.getNodeById(edge.target)
+    if(!from||!to)continue
+    const title=LiteGraph.NODE_TITLE_HEIGHT
+    drawMovingLink(ctx,[from.pos[0],from.pos[1]-title+(from.size[1]+title)*.35],[to.pos[0],to.pos[1]-title+(to.size[1]+title)*.7],true,colors.input)
+   }
+   ctx.restore()
+  }
+  function drawMovingLink(ctx,a,b,reject,color){
+   const center=(a[0]+b[0])/2
+   ctx.strokeStyle=reject?REJECT_COLOR:color
+   ctx.setLineDash(reject?[6,4]:[])
+   ctx.beginPath()
+   ctx.moveTo(a[0],a[1])
+   ctx.lineTo(center,a[1])
+   ctx.lineTo(center,b[1])
+   ctx.lineTo(b[0],b[1])
+   ctx.stroke()
+  }
   canvas.drawConnections=function(ctx){
+   if(this.node_dragged||splitGesture||cardResizeGesture){
+    drawMovingConnections(ctx,this._workflowReturnEdges)
+    return
+   }
    const rectangles=graph._nodes.map(n=>({id:n.id,left:n.pos[0],top:n.pos[1]-LiteGraph.NODE_TITLE_HEIGHT,right:n.pos[0]+n.size[0],bottom:n.pos[1]+n.size[1]})).sort((a,b)=>a.id-b.id),signature=rectangles.map(r=>[r.id,r.left,r.top,r.right,r.bottom].join(',')).join(';')
    if(!router||signature!==geometry){geometry=signature;router=window.workflowLinkRouting.create(rectangles)}
    const edges=[],fanout=new Map()
@@ -950,7 +1080,7 @@ function edit(flow){
   canvas.processContextMenu=(n,e)=>{if(e&&typeof e.preventDefault==='function')e.preventDefault();if(!e)return false;if(n){canvas.selectNode(n);parameter(n);showNodeMenu(n,e.clientX,e.clientY);return false}const link=canvasLinkAt(e);if(link){showLinkMenu(link,e.clientX,e.clientY);return false}showCanvasMenu(e.clientX,e.clientY);return false}
   canvas.onShowNodePanel=n=>{if(n.is_selected&&Object.keys(canvas.selected_nodes).length>1)return false;canvas.selectNode(n);parameter(n);if(!$('workflowNodeText').disabled)$('workflowNodeText').focus();return false}
   canvas.prompt=()=>false
-  canvas.onNodeMoved=()=>{dirty=true}
+  canvas.onNodeMoved=()=>{dirty=true;canvas.setDirty(true,true)}
   const selectionChanged=()=>{const nodes=Object.values(canvas.selected_nodes);parameter(nodes.length===1?nodes[0]:null);if(nodes.length>1)$('workflowNodeMode').textContent='已选择 '+nodes.length+' 个节点 · 拖动可整体移动，点击空白取消选择'}
   canvas.onNodeSelected=selectionChanged
   canvas.onNodeDeselected=()=>parameter(null)
@@ -1365,6 +1495,7 @@ function edit(flow){
   splitGuide=start;canvas.canvas.focus();canvas.setDirty(true,true);event.preventDefault();event.stopImmediatePropagation()
  },true)
  document.addEventListener(pointer+'move',event=>{
+  if(canvas?.node_dragged||canvas?.dragging_canvas)return
   updatePortHints(event)
   if(cardResizeGesture){moveCardResize(event);event.preventDefault();event.stopImmediatePropagation();return}
   if(mode==='editor'&&['select','resize'].includes(canvasMode)&&canvas&&event.target===canvas.canvas){const hit=cardResizeHit(event);queueMicrotask(()=>{if(canvas&&event.target===canvas.canvas&&['select','resize'].includes(canvasMode))canvas.canvas.style.cursor=hit?hit.cursor:'default'})}
@@ -1540,7 +1671,7 @@ $('workflowNodeTitle').addEventListener('input',()=>{if(selectedNode){selectedNo
  async function startDraft(id,options={}){
   if(!await confirmLeaveEditor())return
   const latest=await api('list'),flow=latest.workflows.find(w=>w.id===id);if(!flow)throw Error('流程不存在，请重新设计或选择已有流程')
-  if(options.inConversation){const existing=latest.runs.find(run=>(options.runIds||[]).includes(run.id)&&run.workflowId===id&&stoppable(run));if(existing)return existing}
+  if(options.inConversation){const existing=latest.runs.find(run=>(options.runIds||[]).includes(run.id)&&run.workflowId===id&&run.revision===flow.revision&&stoppable(run));if(existing)return existing}
   const run=await startRun(flow);if(!run)return
   if(options.inConversation)return run
   open();data=latest;filter=id;activeRun=run.id;runSelection='';pinnedSelection=false;detailSignature='';view('detail');await refresh()

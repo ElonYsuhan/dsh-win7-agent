@@ -8,12 +8,13 @@ const { actionPrompt } = require('../flow/generative-ui-policy')
 function createGenerativeUiService(ctx) {
   const active = new Set()
   let disposing = false
+  const sessionOf = worker => worker.serviceBinding?.id || worker.sessionId
   function acquire(pool, request, operation) {
     UI.assertRequest(request, operation)
     if (disposing || (pool.settings.data.disabledPlugins || []).includes('core/generative-ui')) throw new Error('GENERATIVE_UI_DISABLED')
     ctx.licensing.assert(operation === 'action' ? 'chat' : 'all')
     const worker = pool.acquire(request.sessionId)
-    if (worker.sessionId !== request.sessionId || worker.unattended) throw new Error('STATE_UI_SESSION_MISMATCH')
+    if (sessionOf(worker) !== request.sessionId || worker.unattended) throw new Error('STATE_UI_SESSION_MISMATCH')
     if (!pool.isRunning(request.sessionId)) {
       worker.state = ctx.sessions.load(worker)
       if (worker.running) worker.record(EVENTS.INTERRUPT, { reason: 'recovered unfinished turn; UI action is not replayed' })
@@ -23,7 +24,7 @@ function createGenerativeUiService(ctx) {
     }
     return worker
   }
-  function snapshot(worker) { return UI.snapshot(worker.state, worker.sessionId) }
+  function snapshot(worker) { return UI.snapshot(worker.state, sessionOf(worker)) }
   function notify(worker) {
     const value = snapshot(worker)
     try { worker.emit({ type: 'ui:interaction', snapshot: value }) } catch (_) {}

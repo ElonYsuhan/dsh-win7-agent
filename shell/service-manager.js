@@ -180,7 +180,8 @@ function spawnService(options) {
   const env = Object.assign({}, process.env, {
     PORT: String(toPort(settings.port) || DEFAULT_BASE_PORT),
     HOST: settings.host || '127.0.0.1',
-    ELECTRON_RUN_AS_NODE: '1'
+    ELECTRON_RUN_AS_NODE: '1',
+    DSH_DESKTOP_LOCAL_LINK: '1'
   })
   if (settings.agentHome) env.AGENT_HOME = settings.agentHome
 

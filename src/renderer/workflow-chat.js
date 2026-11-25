@@ -13,7 +13,7 @@
  function hasRuns(session){return runRefs(session).length>0}
  function bindRun(session,run){
   const refs=runRefs(session)
-  if(!refs.some(ref=>ref.runId===run.id))refs.push({workflowId:run.workflowId,runId:run.id,name:run.name,readSequence:0})
+  if(!refs.some(ref=>ref.runId===run.id))refs.push({workflowId:run.workflowId,runId:run.id,name:run.name,readSequence:0,afterMessages:(session.messages||[]).length})
   session.workflowRuns=refs;runSummaries.set(run.id,run);saveSessionStore()
   if(state.currentSessionId===session.id){render(session);mountRun(session,messagesContent())}
   renderWorkspaceList();syncSessionUnread()
@@ -44,22 +44,33 @@
  }
  function mountRun(session,host){
   const previous=mountedRuns;mountedRuns=[]
+  const start=historyStarts.get(session?.id)||0
+  const messages=Array.from(host.querySelectorAll('[data-chat-message-index]'))
   for(const ref of runRefs(session)){
+   const position=Number.isInteger(ref.afterMessages)?Math.min(ref.afterMessages,(session.messages||[]).length):0
+   const active=['pending','running','waiting','paused'].includes(runSummaries.get(ref.runId)?.status)
+   if(position<start&&!active)continue
+   const before=messages.find(message=>Number(message.dataset.chatMessageIndex)>=position)||null
    const existing=previous.find(view=>view.id===ref.runId&&view.sessionId===session.id)
-   if(existing){mountedRuns.push(existing);if(existing.host.parentNode!==host)host.append(existing.host);loadRun(existing).catch(()=>{});continue}
+   if(existing){
+    mountedRuns.push(existing)
+    if(existing.host.parentNode!==host||(before&&(before.compareDocumentPosition(existing.host)&Node.DOCUMENT_POSITION_FOLLOWING)))host.insertBefore(existing.host,before)
+    continue
+   }
    const section=element('section',undefined,'workflow-execution-chat'),header=element('header'),title=element('h3',ref.name||'流程执行'),open=element('button','打开流程面板'),status=element('p','正在读取…','workflow-chat-status'),progress=element('details'),summary=element('summary','执行记录'),records=element('ol'),task=element('div',undefined,'workflow-workbench'),artifacts=element('div')
    section.setAttribute('aria-label','流程执行');section.dataset.runId=ref.runId;open.type='button';status.setAttribute('role','status');status.tabIndex=-1
    open.addEventListener('click',()=>window.workflowUI.openReference(ref).catch(error=>window.appDialogs.alert(error.message)))
-   header.append(title,open);progress.append(summary,records);section.append(header,status,progress,task,artifacts);host.append(section)
+   header.append(title,open);progress.append(summary,records);section.append(header,status,progress,task,artifacts);host.insertBefore(section,before)
    const view={id:ref.runId,sessionId:session.id,host:section,title,status,summary,records,task,artifacts,sequence:0,taskId:'',loading:null}
    mountedRuns.push(view)
    loadRun(view).catch(()=>{})
   }
+  for(const view of previous)if(!mountedRuns.includes(view))view.host.remove()
  }
  function loadRun(view){
   if(view.loading)return view.loading
   view.loading=window.dsh.workflowRequest('detail',{id:view.id}).then(result=>{
-   if(!mountedRuns.includes(view)||state.currentSessionId!==view.sessionId||!view.host.isConnected||result.sequence<view.sequence)return
+   if(!mountedRuns.includes(view)||state.currentSessionId!==view.sessionId||!view.host.isConnected||result.sequence<=view.sequence)return
    view.sequence=result.sequence;view.title.textContent=result.name
    view.status.textContent=runLabels[result.status]||result.status
    if(result.error)view.status.textContent+='：'+result.error
@@ -79,10 +90,16 @@
     }
    }
    view.artifacts.textContent='';window.workflowUI.renderArtifacts(result,view.artifacts)
-   if(changedTask&&conversationVisible(view.sessionId))view.task.scrollIntoView({block:'start',inline:'nearest'})
+   if(waiting&&changedTask&&followLatestMessage&&conversationVisible(view.sessionId)&&
+      refAtTail(view))view.task.scrollIntoView({block:'start',inline:'nearest'})
    const session=findSessionById(view.sessionId);markRead(session);syncSessionUnread()
-  }).catch(error=>{if(mountedRuns.includes(view)&&view.host.isConnected){view.status.textContent='流程实例读取失败：'+error.message;const retry=element('button','重新读取');retry.type='button';retry.addEventListener('click',()=>loadRun(view).catch(()=>{}));view.status.append(retry)}throw error}).finally(()=>{view.loading=null}).then(()=>{const run=runSummaries.get(view.id);if(mountedRuns.includes(view)&&view.host.isConnected&&run&&run.sequence>view.sequence)return loadRun(view)})
+  }).catch(error=>{if(mountedRuns.includes(view)&&view.host.isConnected){view.status.textContent='流程实例读取失败：'+error.message;const retry=element('button','重新读取');retry.type='button';retry.addEventListener('click',()=>loadRun(view).catch(()=>{}));view.status.append(retry)}throw error}).finally(()=>{view.loading=null})
   return view.loading
+ }
+ function refAtTail(view){
+  const session=findSessionById(view.sessionId)
+  const ref=runRefs(session).find(item=>item.runId===view.id)
+  return ref?.afterMessages===(session?.messages||[]).length
  }
  function render(session){
   const host=$('workflowChatContext');if(!host)return;host.textContent=''

@@ -36,7 +36,15 @@ window.AgentClientModules.define('agent.amf-growth',{inject:['slots'],async appl
     if(action==='remove'&&await api.dialogs.confirm('删除此成长包？默认成长包和其他包不会受到影响。',{signal:controller.signal})){if(dead)return;await api.connection.call('remove',{id});}
    })
   }
-  one('[data-search]').addEventListener('input',render);root.addEventListener('click',onClick);one('[data-file]').addEventListener('change',onFile);refresh().catch(e=>notice(error(e)))
-  return()=>{dead=true;controller.abort();one('[data-search]').removeEventListener('input',render);root.removeEventListener('click',onClick);one('[data-file]').removeEventListener('change',onFile);for(const timer of timers)clearTimeout(timer);for(const url of downloads)URL.revokeObjectURL(url);root.remove()}
+  one('[data-search]').addEventListener('input',render);root.addEventListener('click',onClick);one('[data-file]').addEventListener('change',onFile)
+  /* 事件驱动刷新：主进程状态变更（含 amf_remember 等外部写入）会推 plugin:client-event，
+     去抖后重新拉取列表，卡片数量即时同步；旧宿主不发事件时回退到可见时轮询。 */
+  let syncTimer=null,unwatch=null,eventSeen=false,pollTimer=null
+  const scheduleSync=()=>{if(dead||syncTimer)return;syncTimer=setTimeout(()=>{syncTimer=null;if(!dead)refresh().catch(()=>{})},200)}
+  if(typeof api.connection.onEvent==='function'){try{unwatch=api.connection.onEvent(()=>scheduleSync())}catch(_){unwatch=null}}
+  /* 旧宿主没有 onEvent：回退到页面可见时每 15 秒拉一次，保证最终一致。 */
+  if(!unwatch&&typeof document!=='undefined'){pollTimer=setInterval(()=>{if(dead||document.hidden)return;refresh().catch(()=>{})},15000)}
+  refresh().catch(e=>notice(error(e)))
+  return()=>{dead=true;controller.abort();one('[data-search]').removeEventListener('input',render);root.removeEventListener('click',onClick);one('[data-file]').removeEventListener('change',onFile);if(syncTimer)clearTimeout(syncTimer);if(pollTimer)clearInterval(pollTimer);if(typeof unwatch==='function'){try{unwatch()}catch(_){}}for(const timer of timers)clearTimeout(timer);for(const url of downloads)URL.revokeObjectURL(url);root.remove()}
  }}))
 }})

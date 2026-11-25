@@ -64,6 +64,7 @@ async function run(userText, history, images, memory, uiActionId) {
   let taskToolCalls = 0
   let taskRequests = 0
   let taskOutputBytes = 0
+  let outputCorrections = 0
   try {
     limits = contracts.assertLimits(flow.limits(this.settings.data))
     maxIterations = limits.maxSteps
@@ -111,9 +112,14 @@ async function run(userText, history, images, memory, uiActionId) {
     this.appendMessage({ role: 'user', content: userContent })
     this.emit({ type: 'user', text })
     this.plugins.events.emit('agent:beforeRun', { agent: this, userText: text })
+    if (!unattended && !this.serviceBinding && !uiActionId) this.steering = []
     while (this.state.execution.step < maxIterations) {
       const iteration = this.state.execution.step
       if (signal.aborted) break
+      for (const instruction of this.steering?.splice(0) || []) {
+        this.appendMessage({ role: 'user', content: instruction })
+        this.emit({ type: 'user:steered', text: instruction })
+      }
       this.record(EVENTS.STEP, {})
       this.emit({ type: 'status', text: 'thinking (' + (iteration + 1) + '/' + maxIterations + ')' })
       let result = null
@@ -126,12 +132,26 @@ async function run(userText, history, images, memory, uiActionId) {
         const attempt = this.state.execution.attempt
         if (!unattended) await this.ensureContextBudget(systemContent, signal)
         if (signal.aborted) break
-        const requestMessages = await this.buildRequestMessages(systemContent)
+        const requestSystem = outputCorrections > 0 && flow.outputCorrection ? systemContent + String.fromCharCode(10, 10) + flow.outputCorrection : systemContent
+        const requestMessages = await this.buildRequestMessages(requestSystem)
         const requestTools = this.state.execution.toolsEnabled ? this.plugins.getToolDefinitions(this).filter(t => !unattended || unattended.tools.includes(t.function.name)) : []
         if (unattended) {
           const reserved = Buffer.byteLength(JSON.stringify(requestMessages), 'utf8') + Buffer.byteLength(JSON.stringify(requestTools), 'utf8') + Number(this.settings.data.maxTokens) + 1024
           if (++taskRequests > unattended.maxRequests || reserved > remainingTokens) throw new Error('TASK_BUDGET_EXCEEDED: request/token budget')
           remainingTokens -= reserved
+        }
+        // Decoder state is local to this request/channel; the turn's correction
+        // budget is not reset by reconnects or successful tool steps.
+        const outputStates = { content: null, thinking: null }
+        const inspectOutput = (channel, text) => {
+          if (typeof flow.observeOutput !== 'function') return
+          const checked = flow.observeOutput(outputStates[channel], text)
+          outputStates[channel] = checked.state
+          if (checked.reason) {
+            const error = new Error('MODEL_OUTPUT_LOOP: 模型反复描述要执行，却未产生有效进展；已中断本次输出。')
+            error.code = 'MODEL_OUTPUT_LOOP'
+            throw error
+          }
         }
         try {
           this.record(EVENTS.REQUEST, {})
@@ -150,6 +170,7 @@ async function run(userText, history, images, memory, uiActionId) {
                 if (taskOutputBytes > unattended.outputBytes) throw new Error('TASK_OUTPUT_LIMIT')
               }
               if (delta.type === 'content') {
+                inspectOutput('content', delta.text)
                 streamedContent += delta.text
                 /* 流式阶段检测到 DSML 泄漏：停止转发正文增量，等完成后由 skill 清理接管 */
                 if (not(dsmlSuppressed) && capabilityNotice.hasLeakMarker(streamedContent)) {
@@ -159,6 +180,7 @@ async function run(userText, history, images, memory, uiActionId) {
                 if (not(dsmlSuppressed)) this.emit({ type: 'assistant:delta', requestId, text: delta.text })
               }
               if (delta.type === 'thinking') {
+                inspectOutput('thinking', delta.text)
                 streamedThinking += delta.text
                 this.emit({ type: 'assistant:thinking', requestId, text: delta.text })
               }
@@ -166,16 +188,17 @@ async function run(userText, history, images, memory, uiActionId) {
           })
           if (unattended && Buffer.byteLength(JSON.stringify(result), 'utf8') > unattended.outputBytes) throw new Error('TASK_OUTPUT_LIMIT')
           contracts.assertModelResult(result)
+          if (!streamedContent && result.content) inspectOutput('content', result.content)
           if (attempt > 0) this.emit({ type: 'status', text: '模型已响应，继续执行' })
           lastError = null
           break
         } catch (error) {
           result = null
           lastError = error
-          const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: error && error.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error) }), ['stop', 'without-tools', 'compact', 'reconnect'])
-          // Unattended runs retain their request/token budgets and only retry network errors.
-          let retry = unattended && proposed !== 'reconnect' ? 'stop' : proposed
-          if (unattended && retry === 'reconnect' && taskRequests >= unattended.maxRequests) {
+          const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: error && error.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error), outputCorrections, maxOutputCorrections: limits.maxOutputCorrections || 0 }), ['stop', 'without-tools', 'compact', 'reconnect', 'correct-output'])
+          // Correction retries retain the existing unattended request/token budgets.
+          let retry = unattended && !['reconnect', 'correct-output'].includes(proposed) ? 'stop' : proposed
+          if (unattended && ['reconnect', 'correct-output'].includes(retry) && taskRequests >= unattended.maxRequests) {
             lastError = new Error('TASK_BUDGET_EXCEEDED: request/token budget')
             retry = 'stop'
           }
@@ -186,9 +209,12 @@ async function run(userText, history, images, memory, uiActionId) {
           this.record(EVENTS.REQUEST_FAILED, { reason: String(error && error.message || error), decision: retry })
           /* telemetry：决策在抛错之后才算出，回填到已记录的失败请求上 */
           { const telemetry = this.plugins.get('telemetry'); if (telemetry && telemetry.collector) telemetry.collector.recordRetryDecision(String(this.sessionId || 'default'), requestId, retry) }
-          if (retry === 'stop') break
+          if (retry === 'stop') {
+            if (error && error.code === 'MODEL_OUTPUT_LOOP' && !signal.aborted) this.emit({ type: 'assistant:retry', requestId, reason: 'output-stopped', text: '已停止模型的重复输出；不会把口头承诺当作工具执行成功。请调整任务或更换模型后重试。', delayMs: 0 })
+            break
+          }
           const delayMs = retry === 'reconnect' ? ((limits.reconnectDelaysMs || [])[attempt] || 0) : 0
-          const text = retry === 'reconnect'
+          const text = retry === 'correct-output' ? '检测到模型重复描述操作，正在纠偏一次；不会重放已完成的工具步骤。' : retry === 'reconnect'
             ? '模型连接中断，' + (delayMs ? (delayMs / 1000 + ' 秒后') : '即将') + '自动重连（第 ' + (attempt + 2) + '/' + limits.maxAttempts + ' 次）；不会重放已完成的工具步骤。'
             : (retry === 'without-tools' ? '模型不支持工具调用，正在重新生成本次回复。' : '正在调整上下文并重新生成本次回复。')
           // Uncommitted output belongs to the failed request, never to the next one.
@@ -196,6 +222,10 @@ async function run(userText, history, images, memory, uiActionId) {
           streamedThinking = ''
           streamedContent = ''
           dsmlSuppressed = false
+          if (retry === 'correct-output') {
+            outputCorrections += 1
+            continue
+          }
           if (retry === 'reconnect') {
             if (not(await waitForReconnect(delayMs, signal))) break
             this.emit({ type: 'status', text: '正在重新连接模型服务（第 ' + (attempt + 2) + '/' + limits.maxAttempts + ' 次）' })
@@ -252,6 +282,7 @@ async function run(userText, history, images, memory, uiActionId) {
         return
       }
       if (action === 'complete') {
+        if (this.steering?.length && this.state.execution.step < maxIterations) continue
         const finalText = assistant.content || streamedThinking || ''
         if (not(assistant.content) && streamedThinking) {
           this.emit({ type: 'assistant:message', requestId, text: streamedThinking })
@@ -313,6 +344,7 @@ async function run(userText, history, images, memory, uiActionId) {
       const afterTools = contracts.assertDecision(flow.next({ phase: 'tools', execution: this.state.execution, calls, deniedCount: this.state.execution.deniedCount, maxDenied: limits.maxDenied, aborted: signal.aborted }), ['cancel', 'complete', 'tools', 'blocked'])
       if (afterTools === 'cancel') { flowCancelled = true; break }
       if (afterTools === 'complete') {
+        if (this.steering?.length && this.state.execution.step < maxIterations) continue
         this.record(EVENTS.COMPLETE, {})
         this.emit({ type: 'done', text: assistant.content || '' })
         return
@@ -347,6 +379,9 @@ async function run(userText, history, images, memory, uiActionId) {
       this.emit({ type: 'error', message: error && error.message ? error.message : String(error) })
     }
   } finally {
+    const deferred = this.steering
+    this.steering = null
+    for (const text of deferred || []) this.emit({ type: 'user:steer-deferred', text })
     if (deadline) clearTimeout(deadline)
     if (started) this.saveSession()
     this.abortController = null

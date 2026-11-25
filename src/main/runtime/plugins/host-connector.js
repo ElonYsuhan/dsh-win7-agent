@@ -1,13 +1,15 @@
 'use strict'
 
 const crypto = require('crypto')
-const { VERSION } = require('../../contracts/host-integration')
+const { VERSION, MAX_HOST_RESULT_BYTES } = require('../../contracts/host-integration')
 
 module.exports = {
   name: 'service/host-connector',
   inject: ['agentConfig', 'tools'],
   apply(ctx, config) {
     const repo = (config && config.repository) || ctx.agentConfig.serviceRepository
+    // hostId -> (connectionKey -> response)。标准 Host 只使用默认空 key；
+    // 直连浏览器宿主按 clientId 在同一个 hostId 下保持多条并行连接。
     const connections = new Map()
     const pending = new Map()
     const registrations = new Map()
@@ -15,11 +17,21 @@ module.exports = {
     function uncertain(id) {
       try { repo.data.calls[id].status = 'uncertain'; repo.save() } catch (_) {}
     }
-    function disconnect(hostId, connection) {
-      if (connections.get(hostId) !== connection) return
-      connections.delete(hostId)
+    function connection(hostId, connectionKey) {
+      const group = connections.get(hostId)
+      return group ? group.get(connectionKey || '') : undefined
+    }
+    function disconnect(hostId, response) {
+      const group = connections.get(hostId)
+      if (!group) return
+      let key
+      for (const [candidate, stream] of group) if (stream === response) { key = candidate; break }
+      if (key === undefined || group.get(key) !== response) return
+      group.delete(key)
+      if (!group.size) connections.delete(hostId)
+      // 只让该连接自己的在途调用失败，其他面板的连接与调用不受影响。
       for (const [id, item] of pending) {
-        if (item.hostId !== hostId) continue
+        if (item.hostId !== hostId || (item.connectionKey || '') !== key) continue
         clearTimeout(item.timer)
         pending.delete(id)
         if (item.mutating) uncertain(id)
@@ -42,7 +54,7 @@ module.exports = {
               execute: async (args, context) => {
                 const binding = context.agent && context.agent.serviceBinding
                 if (!binding || binding.hostId !== hostId) throw Error('HOST_SESSION_NOT_BOUND')
-                const result = await service.request(hostId, { method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args, deadline: Date.now() + 30000 }, { signal: context.signal })
+                const result = await service.request(hostId, { method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args, deadline: Date.now() + 30000 }, { signal: context.signal, connectionKey: binding.clientId || '' })
                 return typeof result === 'string' ? result : JSON.stringify(result)
               }
             }))
@@ -51,28 +63,36 @@ module.exports = {
         registrations.set(hostId, disposers)
         return definitions
       },
-      connect(hostId, response) {
+      connect(hostId, response, connectionKey) {
         if (closed) throw Error('HOST_CONNECTOR_CLOSED')
-        const old = connections.get(hostId)
+        const key = connectionKey || ''
+        const group = connections.get(hostId) || new Map()
+        connections.set(hostId, group)
+        const old = group.get(key)
         if (old) { disconnect(hostId, old); old.end() }
-        connections.set(hostId, response)
+        group.set(key, response)
         response.on('close', () => disconnect(hostId, response))
       },
-      online(hostId) { return connections.has(hostId) },
-      event(hostId, event) {
-        const stream = connections.get(hostId)
+      online(hostId, connectionKey) {
+        const group = connections.get(hostId)
+        if (!group) return false
+        return connectionKey === undefined ? group.size > 0 : group.has(connectionKey || '')
+      },
+      event(hostId, event, connectionKey) {
+        const stream = connection(hostId, connectionKey)
         if (!stream || stream.destroyed) return false
         if (!stream.write('data: ' + JSON.stringify({ protocolVersion: VERSION, method: 'event', event }) + '\n\n')) { disconnect(hostId, stream); stream.destroy(); return false }
         return true
       },
       async request(hostId, command, options) {
-        const stream = connections.get(hostId)
+        const key = (options && options.connectionKey) || ''
+        const stream = connection(hostId, key)
         if (!stream || stream.destroyed) throw Error('HOST_OFFLINE')
         const mutating = command.method === 'tools.call'
         const id = crypto.randomUUID()
         const data = { protocolVersion: VERSION, ...command, id }
         if (mutating) {
-          repo.data.calls[id] = { hostId, sessionId: command.sessionId, status: 'prepared', at: Date.now() }
+          repo.data.calls[id] = { hostId, sessionId: command.sessionId, status: 'prepared', at: Date.now(), ...(key ? { connectionKey: key } : {}) }
           repo.save()
           repo.audit('host.call.prepared', { hostId, sessionId: command.sessionId, userId: command.userId, callId: id, tool: command.tool })
         }
@@ -94,7 +114,7 @@ module.exports = {
           const signal = options && options.signal
           if (signal && signal.aborted) { clearTimeout(timer); reject(Error('ABORTED')); return }
           const finish = fn => value => { if (signal) signal.removeEventListener('abort', abort); fn(value) }
-          pending.set(id, { hostId, mutating, timer, resolve: finish(resolve), reject: finish(reject) })
+          pending.set(id, { hostId, connectionKey: key, mutating, timer, resolve: finish(resolve), reject: finish(reject) })
           if (signal) signal.addEventListener('abort', abort, { once: true })
           if (mutating) { repo.data.calls[id].status = 'running'; repo.save() }
           if (!stream.write('data: ' + JSON.stringify(data) + '\n\n')) {
@@ -102,13 +122,14 @@ module.exports = {
           }
         })
       },
-      result(hostId, result) {
+      result(hostId, result, connectionKey) {
+        const key = connectionKey || ''
         if (!result || result.protocolVersion !== VERSION || typeof result.id !== 'string') throw Error('HOST_RESULT_INVALID')
-        if (!['succeeded', 'failed', 'uncertain'].includes(result.status)) throw Error('HOST_RESULT_INVALID')
-        if (Buffer.byteLength(JSON.stringify(result)) > 131072) throw Error('HOST_RESULT_TOO_LARGE')
+        if (!['succeeded', 'failed', 'rejected', 'uncertain', 'partial'].includes(result.status)) throw Error('HOST_RESULT_INVALID')
+        if (Buffer.byteLength(JSON.stringify(result)) > MAX_HOST_RESULT_BYTES) throw Error('HOST_RESULT_TOO_LARGE')
         const item = pending.get(result.id)
         const call = repo.data.calls[result.id]
-        if ((item && item.hostId !== hostId) || (call && call.hostId !== hostId) || (!item && !call)) throw Error('HOST_RESULT_UNKNOWN')
+        if ((item && (item.hostId !== hostId || (item.connectionKey || '') !== key)) || (call && (call.hostId !== hostId || (call.connectionKey || '') !== key)) || (!item && !call)) throw Error('HOST_RESULT_UNKNOWN')
         if (result.resultHash !== undefined && !/^[0-9a-f]{64}$/.test(result.resultHash)) throw Error('HOST_RESULT_INVALID')
         const hasResult = Object.prototype.hasOwnProperty.call(result, 'result')
         const digest = hasResult ? require('../../service/repository').hash(result.result) : (result.resultHash || (result.status !== 'succeeded' ? require('../../service/repository').hash('') : undefined))
@@ -116,7 +137,7 @@ module.exports = {
         if (call) {
           if (result.status === 'succeeded' && !digest) throw Error('HOST_RESULT_INVALID')
           if (call.status === 'uncertain' && result.status === 'uncertain' && call.resultHash === digest) return
-          if (['succeeded', 'failed'].includes(call.status)) {
+          if (['succeeded', 'failed', 'rejected'].includes(call.status)) {
             if (call.status !== result.status || (call.resultHash || undefined) !== digest) throw Error('HOST_RESULT_CONFLICT')
             return
           }
@@ -130,14 +151,20 @@ module.exports = {
         }
         if (!item) return
         pending.delete(result.id); clearTimeout(item.timer)
+        const hostError = typeof result.error === 'string' ? result.error : (result.receipt && typeof result.receipt.error === 'string' ? result.receipt.error : '')
+        const suffix = hostError ? ': ' + hostError.slice(0, 2000) : ''
         if (result.status === 'succeeded' && hasResult) item.resolve(result.result)
-        else item.reject(Error(result.status === 'failed' ? 'HOST_CALL_FAILED' : 'HOST_RESULT_UNCERTAIN'))
+        else if (result.status === 'rejected') item.reject(Error('HOST_CALL_REJECTED' + suffix))
+        else if (result.status === 'failed') item.reject(Error('HOST_CALL_FAILED' + suffix))
+        else if (result.status === 'partial') item.reject(Error('HOST_RESULT_PARTIAL' + suffix))
+        else item.reject(Error('HOST_RESULT_UNCERTAIN'))
       }
     }
     ctx.provide('hostConnector', service)
     ctx.effect(() => async () => {
       closed = true
-      for (const [hostId, stream] of connections) { disconnect(hostId, stream); stream.end() }
+      for (const [hostId, group] of connections) for (const stream of group.values()) { disconnect(hostId, stream); stream.end() }
+      connections.clear()
       for (const disposers of registrations.values()) for (const dispose of disposers) await dispose()
       registrations.clear()
     })

@@ -127,7 +127,8 @@ class Agent {
       if (this.assetStore && String(dataUrl).indexOf('data:') === 0) {
         try {
           const meta = this.assetStore.saveDataUrl(dataUrl, { name: image && image.name, sessionDir: this.sessionDir })
-          parts.push({ type: 'image', assetId: meta.id, mime: meta.mime, name: meta.name })
+          // 保留内联副本：远程面板无法读取服务端 assetId，完成事件需要可展示的图片。
+          parts.push({ type: 'image', assetId: meta.id, mime: meta.mime, name: meta.name, dataUrl })
           continue
         } catch (error) {
           this.emit({ type: 'status', text: 'asset save failed: ' + error.message })

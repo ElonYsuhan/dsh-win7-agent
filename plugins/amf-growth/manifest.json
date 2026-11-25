@@ -4,7 +4,7 @@
   "name": "amf-growth",
   "displayName": "AMF 成长记忆",
   "description": "独立的成长记忆插件：默认成长包、AMF 导入、口令导出及系统凭据保护。",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "type": "plugin",
   "engines": {
     "extensionApi": 1,

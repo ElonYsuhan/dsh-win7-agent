@@ -9,7 +9,7 @@ module.exports = {
   apply(ctx) {
     const settings = ctx.agentConfig.settings
     if (!settings || !settings.file) throw Error('AGENT_SERVICE_HOME_UNAVAILABLE')
-    const service = new AgentService({ root: path.resolve(__dirname, '../../../..'), home: path.join(path.dirname(settings.file), 'agent-service'), settingsHome: path.dirname(settings.file) })
+    const service = new AgentService({ root: path.resolve(__dirname, '../../../..'), home: path.join(path.dirname(settings.file), 'agent-service'), settingsHome: path.dirname(settings.file), localLink: process.env.DSH_DESKTOP_LOCAL_LINK === '1' })
     let pending = Promise.resolve()
     let closed = false
     const run = action => {

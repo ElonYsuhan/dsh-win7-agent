@@ -119,6 +119,8 @@ class AgentPool {
       return worker
     }
     return {
+      settings: pool.settings,
+      isFull: () => pool.isFull(),
       acquire,
       run(id, ...args) {
         acquire(id)
@@ -265,6 +267,20 @@ class AgentPool {
     return Array.from(this.running.keys())
   }
 
+  steer(sessionId, text) {
+    const worker = this.running.get(keyOf(sessionId))?.worker
+    const message = typeof text === 'string' ? text.trim() : ''
+    if (!worker?.steering || !message || message.length > 32000 || worker.steering.length >= 8) return false
+    worker.steering.push(message)
+    return true
+  }
+
+  conversation(sessionId) {
+    const worker = this.workers.get(keyOf(sessionId))
+    if (!worker?.state?.execution?.id || worker.serviceBinding || worker.unattended || (worker.running && !worker.steering)) return null
+    return { running: worker.running, messages: worker.messages, memory: worker.memory, execution: worker.state.execution }
+  }
+
   isFull() {
     return this.running.size >= this.maxConcurrentRuns
   }
@@ -284,10 +300,15 @@ class AgentPool {
     if (!unattended && typeof workspaceRoot === 'string') worker.workspaceRoot = workspaceRoot
     if (unattended) {
       worker.unattended = true
+      if (unattended.remote) {
+        worker.serviceBinding = unattended.remote.serviceBinding
+        worker.serviceToolPolicy = unattended.remote.serviceToolPolicy
+        worker.workflowToolApproval = unattended.remote.workflowToolApproval
+      }
       const data = Object.freeze({ ...this.settings.data, ...unattended.settings, workspacePath: unattended.workspaceRoot })
       worker.settings = { data, all: () => data, update: () => { throw new Error('UNATTENDED_SETTINGS_IMMUTABLE') } }
       worker.workspaceRoot = unattended.workspaceRoot
-      worker.approve = async () => false
+      worker.approve = worker.workflowToolApproval || (async () => false)
     }
     let finishRun = null
     const ticket = {

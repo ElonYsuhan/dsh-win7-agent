@@ -93,12 +93,14 @@
           </div>
         </div>
       <div class="composer">
+        <button id="scrollToLatest" class="scroll-to-latest hidden" type="button" aria-label="回到最下方" title="回到最下方"><span class="icon" data-icon="chevron" aria-hidden="true"></span></button>
         <div id="workflowChatContext" class="workflow-chat-context hidden" role="group" aria-label="工作流引用"></div><div class="composer-card">
           <div id="composerAttachments" class="composer-attachments"></div>
           <div id="input" class="composer-input" contenteditable="true" data-placeholder="描述任务，@ 引用文件，/ 选择命令；Enter 发送"></div>
           <!-- 只在**并发池满**（再发会被 503 拒）时才露出来。别的会话在跑但池还有空位
                属于正常并发，不提示 —— 提示了反而像报错（用户 2026-09-19 问过这条是不是多余）。 -->
           <div id="composerRunHint" class="composer-run-hint hidden"></div>
+          <div class="composer-status-row"></div>
           <div class="composer-toolbar">
             <div class="toolbar-left">
               <span id="sessionAssociationLabel" class="session-association-label">普通会话</span><button id="composerMore" class="icon-button" title="更多"><span class="icon" data-icon="plus"></span></button>
@@ -116,12 +118,18 @@
               </div>
             </div>
             <div class="toolbar-right">
+              <label class="follow-up-strategy" title="运行中的后续消息处理方式。Ctrl + Enter 对本条使用另一种方式。">
+                <span>后续消息</span>
+                <select id="followUpStrategy" aria-label="后续消息处理方式">
+                  <option value="queue">排队</option>
+                  <option value="steer">引导</option>
+                </select>
+              </label>
               <div class="dropdown model-dropdown" id="composerModelDropdown">
                 <button id="composerModelTrigger" class="dropdown-trigger composer-model" title="&#20999;&#25442;&#27169;&#22411;"><span id="composerModelLabel">&#40664;&#35748;&#27169;&#22411;</span><span class="icon dropdown-chevron" data-icon="chevron"></span></button>
                 <div id="composerModelMenu" class="dropdown-menu hidden"></div>
               </div>
               <button id="send" class="send-button" title="发送"><span class="icon" data-icon="send"></span></button>
-              <button id="stop" class="send-button stop hidden" title="停止"><span class="icon" data-icon="stop"></span></button>
             </div>
           </div>
         </div>
@@ -498,6 +506,17 @@
             </div>
           </div>
           <div class="settings-row">
+            <div class="settings-row-label">
+              <div class="settings-row-title">项目外聊天文件夹</div>
+              <div class="settings-row-desc">在项目外发起的聊天，其默认工作目录。</div>
+            </div>
+            <div class="settings-inline-value">
+              <span id="defaultWorkspacePath" class="settings-inline-path"></span>
+              <button id="chooseDefaultWorkspace" class="settings-text-button" type="button">更改</button>
+              <button id="resetDefaultWorkspace" class="settings-link-button" type="button">重置</button>
+            </div>
+          </div>
+          <div class="settings-row">
             <div class="settings-row-label"><div class="settings-row-title">&#26368;&#22823;&#36718;&#27425;</div><div class="settings-row-desc">&#21333;&#27425;&#20219;&#21153;&#26368;&#22810;&#24037;&#20855;&#36718;&#27425;</div></div>
             <input id="maxIterations" type="number" min="1" max="500">
           </div>
@@ -534,17 +553,9 @@
           </div>
           <div id="approvalAllowList" class="approval-allow-list"></div>
           <div id="taskServiceSettings" class="settings-block"><summary>后台任务</summary><p id="taskHost" class="muted"></p><div id="taskDesktopOptions" hidden><p class="muted">以下设置仅作用于当前桌面应用。</p><label><input id="taskKeepRunning" type="checkbox">关闭窗口后保持托盘运行</label><label><input id="taskLaunchAtLogin" type="checkbox">开机自启</label></div></div>
-          <div class="settings-row">
-            <div class="settings-row-label"><div class="settings-row-title">服务</div><div class="settings-row-desc">启动 Agent Service，供宿主页面、AgentPanel 与本地集成连接</div></div>
-            <button id="agentServiceToggle" class="settings-value-button" type="button">启动</button>
-          </div>
           <div id="agentServicePanel" class="settings-block">
-            <p id="agentServiceState" class="muted" role="status">服务未启动</p>
-            <div class="settings-row" id="agentServiceAddressRow" hidden>
-              <div class="settings-row-label"><div class="settings-row-title">连接地址</div><div class="settings-row-desc">复制后粘贴到 HESYN 的 AI 助手设置</div></div>
-              <button id="copyAgentServiceAddress" class="settings-value-button" type="button" hidden>复制</button>
-            </div>
-            <p id="agentServiceAddress" class="muted" hidden></p>
+            <summary>Agent Service</summary>
+            <p id="agentServiceState" class="muted" role="status">正在启动</p>
           </div>
         </div>
         <div class="settings-panel hidden" data-settings-panel="model">

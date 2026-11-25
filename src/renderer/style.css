@@ -2435,15 +2435,15 @@ body.resizing {
   position: relative;
   flex: 1;
   min-height: 0;
-  width: min(var(--message-width, 800px), calc(100% - 36px));
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   display: flex;
   flex-direction: column;
 }
 
 .messages-inner {
-  width: 100%;
-  margin: 0;
+  width: min(var(--message-width, 800px), calc(100% - 36px));
+  margin: 0 auto;
   min-height: 100%;
 }
 
@@ -2487,20 +2487,19 @@ body.resizing .content-resize-handle:not(.visible) {
   opacity: 0;
 }
 
-.messages {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.messages::-webkit-scrollbar {
-  width: 0;
-  height: 0;
-  display: none;
-}
-
 .content-resize-handle {
-  width: 8px;
+  width: 12px;
   height: 96px;
+  border-radius: 0;
+  background: transparent;
+}
+
+.content-resize-handle::after {
+  content: '';
+  position: absolute;
+  inset: 0 5px;
+  background: linear-gradient(transparent, var(--scrollbar-thumb), transparent);
+  opacity: 0.65;
 }
 
 .content-resize-handle.left {
@@ -2597,20 +2596,45 @@ button.primary:hover:not(:disabled) {
 }
 
 .composer {
+  position: relative;
+  flex-shrink: 0;
+  width: min(var(--message-width, 800px), calc(100% - 36px));
+  margin: 0 auto;
   padding-left: 0;
   padding-right: 0;
 }
+
+.scroll-to-latest {
+  position: absolute;
+  right: 0;
+  top: -46px;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--panel-2);
+  color: var(--text);
+  z-index: 6;
+}
+
+.scroll-to-latest.hidden,
+.scroll-to-latest[hidden] { display: none; }
+
+.scroll-to-latest .icon svg { width: 16px; height: 16px; }
+
+.scroll-to-latest:hover:not(:disabled) { background: var(--hover-soft); }
+.scroll-to-latest:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 
 .composer-card {
   width: 100%;
 }
 
 .content-resize-handle.left {
-  left: -12px;
+  left: calc(50% - min(var(--message-width, 800px), calc(100% - 36px)) / 2 - 12px);
 }
 
 .content-resize-handle.right {
-  right: -12px;
+  right: calc(50% - min(var(--message-width, 800px), calc(100% - 36px)) / 2 - 12px);
 }
 
 .composer-input {
@@ -2977,6 +3001,61 @@ button.primary:hover:not(:disabled) {
   color: var(--text);
   font: inherit;
   cursor: pointer;
+}
+
+.settings-inline-value {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+  max-width: 58%;
+}
+
+.settings-inline-path {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+}
+
+.settings-text-button {
+  flex: none;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.settings-text-button:hover:not(:disabled) {
+  background: var(--hover-soft);
+}
+
+.settings-link-button {
+  flex: none;
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.settings-link-button:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.settings-text-button:disabled,
+.settings-link-button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .settings-field {
@@ -3598,19 +3677,33 @@ button.danger:hover:not(:disabled) {
   background-clip: content-box;
 }
 
-/* Messages list also shows its scrollbar only on hover */
+/* 原生滚动条贴聊天区右侧，常显细滑块，不与内容宽度拖动柄混用。 */
 .messages {
+  min-height: 0;
   scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .messages::-webkit-scrollbar {
-  width: 8px;
+  display: block;
+  width: 10px;
+  height: 10px;
 }
 
+.messages::-webkit-scrollbar-thumb,
 .messages:hover::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
   border: 2px solid transparent;
+  border-radius: 8px;
   background-clip: content-box;
+}
+
+.messages > .run-status:not(.timeline-status-covered),
+.messages > .task-plan,
+.messages > .connection-alert {
+  width: min(var(--message-width, 800px), calc(100% - 36px));
+  margin-left: auto;
+  margin-right: auto;
 }
 
 /* 窄窗口专用的图标窄栏（跟「折叠」是两回事：折叠 = 左边整片消失，见 #app.sidebar-collapsed）。
@@ -5191,26 +5284,59 @@ button .dropdown-chevron svg, button .dropdown-check svg { width: 14px; height: 
 
 /* Respond to the actual composer width, including file-pane resizing. */
 .composer-card { container-type: inline-size; container-name: composer; min-width: 0; }
-.composer-toolbar { min-width: 0; }
-.composer-toolbar .toolbar-left { flex: 0 1 auto; }
-.composer-toolbar .toolbar-right { flex: 1 1 auto; justify-content: flex-end; min-width: 0; }
-.composer-toolbar #composerModelDropdown { min-width: 0; flex: 0 1 auto; }
-.composer-toolbar .composer-model { max-width: 180px; min-width: 0; }
+.composer-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 2px 0 8px;
+}
+.composer-status-row:empty { display: none; }
+.composer-status-row .client-toolbar-slot { display: block; min-width: 0; max-width: 100%; }
+.composer-status-row .tm-group { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; }
+.composer-status-row .tm-pill { min-width: 0; max-width: 100%; }
+.composer-status-row .tm-pill-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.composer-status-row .tm-usage { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+.composer-toolbar { position: relative; min-width: 0; flex-wrap: wrap; }
+.composer-toolbar .toolbar-left,
+.composer-toolbar .toolbar-right { flex-wrap: wrap; max-width: 100%; }
+.composer-toolbar .toolbar-right { margin-inline-start: auto; justify-content: flex-end; }
+.composer-toolbar .session-association-label { flex: 0 1 auto; max-width: min(120px, 28cqw); }
+.composer-toolbar #composerMore,
+.composer-toolbar .permission-dropdown { flex: none; }
+.follow-up-strategy { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--muted); font-size: var(--font-size-caption); white-space: nowrap; }
+.follow-up-strategy select { width: auto; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 5px; }
+.composer-queued-message { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.composer-queued-message > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-queued-message > button { flex: none; }
+.composer-toolbar #composerModelDropdown { min-width: 0; max-width: 100%; }
+.composer-toolbar .composer-model { min-width: 0; max-width: min(180px, 52cqw); }
+.composer-toolbar .composer-model .dropdown-chevron { flex: none; }
 .composer-toolbar .send-button { flex: 0 0 32px; }
-@container composer (max-width: 480px) {
-  .composer-toolbar [data-permission-label], .composer-toolbar .permission-dropdown .dropdown-chevron { display: none; }
-  .composer-toolbar .permission-dropdown .pill-button { width: 34px; height: 34px; padding: 6px; gap: 0; }
-  .composer-toolbar .composer-model { max-width: 150px; }
+.composer-toolbar .dropdown-menu { box-sizing: border-box; }
+.composer-toolbar .dropdown-item { white-space: normal; overflow-wrap: anywhere; }
+@container composer (max-width: 420px) {
+  .composer-toolbar .toolbar-right { width: 100%; }
+  .composer-toolbar .follow-up-strategy > span { display: none; }
+  .composer-toolbar .permission-dropdown,
+  .composer-toolbar #composerModelDropdown,
+  .composer-toolbar .follow-up-strategy .select-control { position: static; }
+  .composer-toolbar .permission-dropdown .dropdown-menu,
+  .composer-toolbar #composerModelDropdown .dropdown-menu,
+  .composer-toolbar .follow-up-strategy .select-control > .dropdown-menu {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: calc(100% + 6px);
+    min-width: 0;
+  }
 }
-@container composer (max-width: 380px) {
-  .composer-toolbar .permission-dropdown { display: none; }
-  .composer-toolbar .composer-model { max-width: 130px; }
-}
-@container composer (max-width: 300px) {
-  .composer-toolbar #composerModelDropdown { display: none; }
-}
-@container composer (max-width: 150px) {
-  .composer-toolbar .toolbar-left { display: none; }
+@container composer (max-width: 190px) {
+  .composer-toolbar [data-permission-label],
+  .composer-toolbar .permission-dropdown .dropdown-chevron { display: none; }
+  .composer-toolbar .permission-dropdown .pill-button { padding: 6px; gap: 0; }
 }
 
 /* Matching explorer/tab headers; save state lives in the tab, not a second row. */
@@ -6750,6 +6876,8 @@ html.chat-hidden #app.workflows-open .main,html.chat-hidden #app.workflows-open 
 #capabilityCenter .extension-card{display:flex;flex-direction:column;gap:4px;height:var(--cap-card-height);min-height:var(--cap-card-height);min-width:0;box-sizing:border-box;padding:14px 16px;border:1px solid var(--cap-card-border);border-radius:10px;background:var(--cap-card-bg);}
 .extension-card-heading{display:flex;align-items:center;gap:8px;min-width:0;flex:0 0 22px;}
 .extension-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size: var(--font-size-base);line-height:22px;font-weight: var(--font-weight-semibold);}
+.extension-title .extension-mcp-detail-trigger{display:block;max-width:100%;padding:0;min-height:0;border:0;background:transparent;color:inherit;font:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;}
+.extension-title .extension-mcp-detail-trigger:hover{text-decoration:underline;}
 .extension-card-mcp .extension-title{font-size: var(--font-size-small);}
 .extension-actions{display:flex;align-items:center;flex:none;gap:8px;}
 .extension-actions .extension-remove{display:flex;align-items:center;justify-content:center;width:26px;height:24px;padding:3px;}
@@ -7190,7 +7318,7 @@ html.chat-hidden #app.workflows-open .main,html.chat-hidden #app.workflows-open 
 .workflow-node-evidence > summary::after {float:none;content:'＋';font-size:14px;}
 .workflow-node-evidence[open] > summary::after {content:'－';}
 .workflow-node-evidence > div {padding:0 14px 14px;min-width:0;font-size: var(--font-size-caption);}
-.workflow-node-evidence p {overflow-wrap:anywhere;}
+.workflow-node-evidence p,.workflow-node-evidence li {overflow-wrap:anywhere;}
 .workflow-node-evidence pre {max-height:220px;margin:8px 0;padding:10px;overflow:auto;border:1px solid var(--border);border-radius:7px;background:var(--panel-2);font-size: var(--font-size-small);line-height:1.6;}
 .workflow-workbench .workflow-artifacts {flex:none;min-height:0;margin:0;padding:18px 0 0;border:0;border-top:1px solid var(--border);border-radius:0;background:transparent;}
 .workflow-section-heading {display:flex;align-items:center;gap:8px;margin-bottom:12px;}
@@ -7816,3 +7944,11 @@ body.resizing-knowledge-list #knowledgeListResize::after {
 
 /* Service controls respect the native hidden state despite settings-row display rules. */
 #agentServiceToggle[hidden], #agentServiceAddressRow[hidden], #agentServiceAddress[hidden], #copyAgentServiceAddress[hidden] { display: none !important; }
+
+/* Skip offscreen history layout and paint while preserving scroll geometry. */
+#messagesInner > [data-chat-message-index],
+#messagesInner > .workflow-execution-chat,
+#messagesInner > .thinking-block:not([open]) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}

@@ -2,7 +2,7 @@
 
 // Pure orchestration policy: no Cordis, filesystem, timers, network or Agent.
 function limits(settings) {
-  return { maxSteps: Math.max(1, Math.min(500, Math.floor(Number(settings.maxIterations) || 100))), maxAttempts: 6, reconnectDelaysMs: [1000, 2000, 4000, 8000, 16000], maxDenied: settings.unattended ? 1 : 3, turnTimeoutMs: Math.max(0, Math.min(86400000, Math.floor(Number(settings.turnTimeoutMs) || 0))) }
+  return { maxSteps: Math.max(1, Math.min(500, Math.floor(Number(settings.maxIterations) || 100))), maxAttempts: 6, maxOutputCorrections: 1, reconnectDelaysMs: [1000, 2000, 4000, 8000, 16000], maxDenied: settings.unattended ? 1 : 3, turnTimeoutMs: Math.max(0, Math.min(86400000, Math.floor(Number(settings.turnTimeoutMs) || 0))) }
 }
 // Only transient transport/gateway failures are eligible: never retry credentials,
 // certificate verification, invalid configuration, policy errors or arbitrary tool IO.
@@ -19,6 +19,7 @@ function transientNetworkError(input) {
 }
 function retry(input) {
   if (input.aborted) return 'stop'
+  if (input.code === 'MODEL_OUTPUT_LOOP' || /^MODEL_OUTPUT_LOOP:/.test(String(input.error || ''))) return (input.outputCorrections || 0) < (input.maxOutputCorrections || 0) ? 'correct-output' : 'stop'
   if (input.toolsEnabled && /does not support tools?/.test(String(input.error || '').toLowerCase())) return 'without-tools'
   if (input.contextLengthError && input.attempt < 2) return 'compact'
   if (transientNetworkError(input)) return 'reconnect'
@@ -43,4 +44,4 @@ function outcome(result, aborted) {
   if (String(result).startsWith('ERROR') || /^exitCode=(-?[1-9]\d*|null)(?:\n|$)/.test(String(result))) return 'error'
   return 'success'
 }
-module.exports = { limits, retry, next, normalizeCalls, outcome, systemPrompt: require('./prompt-policy').systemPrompt }
+module.exports = { limits, retry, next, normalizeCalls, outcome, observeOutput: require('./output-guard').observe, outputCorrection: require('./output-guard').correction, systemPrompt: require('./prompt-policy').systemPrompt }

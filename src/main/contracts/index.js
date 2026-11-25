@@ -70,7 +70,7 @@ function assertEvent(event) {
   if (event.type === EVENTS.MEMORY && data.memory !== null && (!object(data.memory) || typeof data.memory.text !== 'string')) fail('memory')
   if (event.type === EVENTS.START && (typeof data.id !== 'string' || !data.id || !Number.isInteger(data.maxSteps) || data.maxSteps < 1)) fail('turn.started')
   if ([EVENTS.TOOL_START, EVENTS.TOOL_END].includes(event.type) && (typeof data.id !== 'string' || typeof data.name !== 'string')) fail('tool identity')
-  if (event.type === EVENTS.REQUEST_FAILED && (typeof data.reason !== 'string' || !['stop', 'compact', 'without-tools', 'reconnect'].includes(data.decision))) fail('request.failed')
+  if (event.type === EVENTS.REQUEST_FAILED && (typeof data.reason !== 'string' || !['stop', 'compact', 'without-tools', 'reconnect', 'correct-output'].includes(data.decision))) fail('request.failed')
   if (event.type === EVENTS.TOOL_END && !['success', 'denied', 'disabled', 'error', 'cancelled'].includes(data.outcome)) fail('tool outcome')
   if (event.type === EVENTS.MESSAGE && data.message.role === 'assistant' && Array.isArray(data.message.tool_calls)) {
     const ids = new Set()
@@ -136,6 +136,7 @@ function assertLimits(limits) {
     if (!Number.isInteger(limits[name]) || limits[name] < min || limits[name] > max) fail('flow limits.' + name)
   }
   if (limits.reconnectDelaysMs !== undefined && (!Array.isArray(limits.reconnectDelaysMs) || limits.reconnectDelaysMs.length > 63 || limits.reconnectDelaysMs.some((delay) => !Number.isInteger(delay) || delay < 0 || delay > 30000))) fail('flow limits.reconnectDelaysMs')
+  if (limits.maxOutputCorrections !== undefined && (!Number.isInteger(limits.maxOutputCorrections) || limits.maxOutputCorrections < 0 || limits.maxOutputCorrections > 1)) fail('flow limits.maxOutputCorrections')
   return limits
 }
 function assertService(name, service) {

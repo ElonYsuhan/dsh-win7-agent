@@ -68,16 +68,21 @@
 .workflow-node-text-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;}
 .workflow-node-text-layer span{position:absolute;white-space:pre;pointer-events:none;}
 .workflow-node-text-layer span[hidden]{display:none;}
+.workflow-node-contract{margin-bottom:12px;padding:10px;border:1px solid var(--border);border-radius:8px;}
+.workflow-node-contract[hidden]{display:none;}
+.workflow-node-contract h3,.workflow-node-contract dl{margin:0;}
+.workflow-node-contract dt{margin-top:8px;color:var(--muted);}
+.workflow-node-contract dd{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;}
 .workflow-editor-mode .workflow-editor-body{position:relative;gap:var(--workflow-panel-gap,8px);grid-template-columns:minmax(0,1fr) var(--workflow-properties-width,270px);}
 .workflow-panel-resizer{position:absolute;right:var(--workflow-properties-width,270px);top:0;bottom:0;width:var(--workflow-panel-gap,8px);padding:0;border:0;background:transparent;cursor:col-resize;touch-action:none;z-index:4;}
-.workflow-panel-resizer:hover,.workflow-panel-resizer:focus-visible{background:var(--selection-bg);}
+.workflow-panel-resizer:hover,.workflow-panel-resizer:focus-visible,.workflow-panel-resizer.is-dragging{background:var(--selection-bg);}
 .workflow-panel-dragbar{display:flex;align-items:center;gap:8px;flex:none;padding:8px 12px;border-bottom:1px solid var(--border);cursor:move;touch-action:none;user-select:none;}
 .workflow-panel-dragbar>span{flex:1;font-size: var(--font-size-caption);color:var(--muted);}
 .workflow-panel-dragbar button{display:flex;align-items:center;justify-content:center;width:30px;height:30px;min-height:30px;padding:0;}
 .workflow-panel-float-close{display:none!important;}
 .workflow-parameters.is-floating{position:fixed;z-index:180;box-shadow:0 8px 28px rgba(0,0,0,.18);max-width:calc(100vw - 16px);max-height:calc(100vh - 64px);}
 .workflow-parameters.is-floating .workflow-panel-float-close{display:flex!important;}
-.workflow-editor-body:has(.workflow-parameters.is-floating){grid-template-columns:minmax(0,1fr) 0;}
+.workflow-editor-body:not(.is-detaching-panel):has(.workflow-parameters.is-floating){grid-template-columns:minmax(0,1fr) 0;}
 .workflow-panel-grip{display:none;}
 .workflow-parameters.is-floating .workflow-panel-grip{display:block;position:absolute;right:0;bottom:0;width:18px;height:18px;padding:0;border:0;border-bottom-right-radius:8px;background:linear-gradient(135deg,transparent 0 50%,var(--border) 50% 100%);cursor:nwse-resize;touch-action:none;z-index:2;}
 body:has(.workflow-parameters.is-floating) .workflow-panel-resizer{display:none;}

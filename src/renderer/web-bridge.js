@@ -199,6 +199,8 @@
     generativeUiRead: (payload) => request('POST', '/api/generative-ui/read', payload),
     generativeUiChange: (payload) => request('POST', '/api/generative-ui/change', payload),
     generativeUiAction: (payload, capabilities) => waitForEvents().then(() => request('POST', '/api/generative-ui/action', { ...payload, capabilities })),
+    readConversation: (sessionId) => request('POST', '/api/chat/conversation', { sessionId }),
+    steer: (sessionId, text) => request('POST', '/api/chat/steer', { sessionId, text }).then(result => result.accepted),
     stop: (sessionId) => request('POST', '/api/stop', { sessionId }),
     resetChat: (sessionId) => request('POST', '/api/reset', { sessionId }),
     clearChat: (sessionId) => request('POST', '/api/clear', { sessionId }),

@@ -298,6 +298,56 @@ let uiStoreRemoteCurrentSessionId = '' /* 服务端记录的「当前会话」�
 let uiPrefsFromServer = null /* 服务端 prefs（sectionCollapsed/sidebarCollapsed/messageWidth/sentHistory） */
 const uiStorePush = { inFlight: false, dirty: false, full: false, retryTimer: null, retryDelay: 1000 }
 let composerObserver = null
+const composerDrafts = new Map()
+const liveReplies = new Map()
+const pendingDispatches = new Set()
+let conversationSelection = 0
+
+function rememberVisibleReply(sessionId) {
+  const body = state.currentAssistant
+  if (sessionId && body?.dataset.raw) {
+    liveReplies.set(sessionId, { requestId: body.dataset.requestId || '', text: body.dataset.raw })
+  }
+}
+
+function composerMessage() {
+  const input = byId('input'), attachments = byId('composerAttachments')
+  return {
+    text: String(input?.innerText || '').trim(),
+    images: attachments ? Array.from(attachments.querySelectorAll('img'), image => image.src).filter(Boolean) : []
+  }
+}
+
+function restoreComposer(message) {
+  const input = byId('input')
+  if (!input) return
+  input.innerText = message?.text || ''
+  clearComposerAttachments()
+  for (const image of message?.images || []) addComposerAttachment(image)
+  autoResizeComposer()
+}
+
+async function restoreConversation(session) {
+  const token = ++conversationSelection
+  const messages = session.messages
+  try {
+    const snapshot = await window.dsh.readConversation?.(session.id)
+    if (!snapshot || token !== conversationSelection || state.currentSessionId !== session.id ||
+      session.messages !== messages || (pendingDispatches.has(session.id) && !snapshot.running) ||
+      !Array.isArray(snapshot.messages) || !snapshot.messages.length) return
+    if (snapshot.running) addRun(session.id)
+    else removeRun(session.id)
+    if (snapshot.running) {
+      rememberVisibleReply(session.id)
+      session.messages = snapshot.messages
+      if (snapshot.memory) session.memory = snapshot.memory
+    } else {
+      updateSessionMessages(session.id, snapshot.messages, snapshot.memory)
+    }
+    renderMessages(session)
+    applyRunState()
+  } catch (error) { /* Keep the local history when the host is unavailable. */ }
+}
 
 function uiStoreApi() {
   return window.dsh && typeof window.dsh.uiStoreGet === 'function' && typeof window.dsh.uiStorePut === 'function'
@@ -339,7 +389,7 @@ function scheduleUiStorePush(options) {
   try {
     localStorage.setItem('dsh-ui-store-stamp', String(Date.now()))
   } catch (error) {}
-  if (uiStorePush.inFlight) return
+  if (uiStorePush.inFlight || uiStorePush.retryTimer) return
   flushUiStorePush()
 }
 
@@ -347,16 +397,23 @@ async function flushUiStorePush() {
   const api = uiStoreApi()
   if (not(api) || uiStorePush.inFlight) return
   uiStorePush.inFlight = true
+  let full = false
   try {
     /* while：写盘的那几百毫秒里可能又保存了几次，补发到干净为止 */
     while (uiStorePush.dirty) {
       uiStorePush.dirty = false
-      const full = uiStorePush.full
+      full = uiStorePush.full
       uiStorePush.full = false
       await api.uiStorePut(buildUiStorePayload({ light: !full }))
     }
     uiStorePush.retryDelay = 1000
   } catch (error) {
+    uiStorePush.full = uiStorePush.full || full
+    if (/STORE_TOO_LARGE|BODY_TOO_LARGE/.test(String(error && error.message))) {
+      uiStorePush.dirty = false
+      setStatus('会话存储已达到容量上限，新增记录无法同步。')
+      return
+    }
     uiStorePush.dirty = true
     if (not(uiStorePush.retryTimer)) {
       const delay = uiStorePush.retryDelay
@@ -451,11 +508,19 @@ function migrateSessionStore() {
   saveSessionStore()
 }
 
-function saveSessionStore() {
+let sessionStoreSaveTimer = null
+function flushSessionStore() {
+  if (sessionStoreSaveTimer === null) return
+  clearTimeout(sessionStoreSaveTimer)
+  sessionStoreSaveTimer = null
   try {
     localStorage.setItem('dsh-sessions-v1', JSON.stringify(sessionStore))
   } catch (error) {}
   scheduleUiStorePush()
+}
+
+function saveSessionStore() {
+  if (sessionStoreSaveTimer === null) sessionStoreSaveTimer = setTimeout(flushSessionStore, 300)
 }
 
 function saveCurrentSessionId(sessionId) {
@@ -898,6 +963,9 @@ function updateSessionMessages(sessionId, messages, memory) {
   if (renderedConversation && renderedConversation.id === sessionId) renderedConversation = null
   const session = findSessionById(sessionId)
   if (not(session) || not(Array.isArray(messages))) return
+  // The authoritative snapshot supersedes the live tool-result projection.
+  // Drop positional plan facts before history compaction can make their anchors stale.
+  for (const entry of session.processTimeline || []) delete entry.planResult
   session.messages = messages
   if (memory === null) delete session.memory
   else if (memory && typeof memory === 'object' && memory.text) session.memory = memory
@@ -976,6 +1044,17 @@ function recordProcessTimeline(sessionId, event) {
     }
     return
   }
+  // Record the reported tool fact for both foreground and background sessions.
+  // Live messages are not reconciled until finished; do not mutate Agent history
+  // or introduce a separate progress store just to restore the plan card.
+  if (event.type === 'tool:result' && typeof event.result === 'string' && event.result.startsWith('[agent-plan:v1]')) {
+    if (not(entry) || entry.beforeText) {
+      entry = { html: '', beforeText: '', afterMessage: Array.isArray(session.messages) ? session.messages.length : 0 }
+      entries.push(entry)
+    }
+    entry.planResult = event.result
+    saveSessionStore()
+  }
   /* 内容由前台/后台共用的保存入口写入，避免重复记录同一增量。 */
 }
 
@@ -1008,7 +1087,25 @@ let historyJob = null
 
 /* 渲染上下文：把「画到第几条了」以及过程队列的状态收进一个对象，
    这样同一段逻辑既能同步画首屏，也能分片画历史（分片之间必须能续上状态）。 */
-function createRenderContext(session, list, runningHere, staticProcessHtml, start) {
+/* afterMessage 是记录时的消息下界：运行中 messages 尚未收到 finished，
+   同一轮多段过程会共用这个值。先按回复顺序定位，再按页面范围取用，
+   不把这个下界当成分页位置，也不把后续页的过程在回填时提前 flush。 */
+function locateProcessTimeline(entries, list) {
+  const pending = entries.slice(), located = []
+  for (let index = 0; index < list.length; index += 1) {
+    const message = list[index]
+    if (message.role !== 'assistant' || not(message.content)) continue
+    const text = Array.isArray(message.content) ? extractUserContent(message.content).text : message.content
+    const match = pending.findIndex((entry) => entry.beforeText === text && index >= (entry.afterMessage || 0))
+    if (match === -1) continue
+    // Missing reply anchors travel with the next matched reply, preserving order.
+    for (const entry of pending.splice(0, match + 1)) located.push(Object.assign({}, entry, { beforeMessage: index }))
+  }
+  // Unfinished/orphaned records belong only to the end of the conversation.
+  for (const entry of pending) located.push(Object.assign({}, entry, { beforeMessage: list.length }))
+  return located
+}
+function createRenderContext(session, list, runningHere, staticProcessHtml, start, end) {
   const timeline = Boolean(session && Array.isArray(session.processTimeline))
   const toolNames = new Map()
   for (const message of list || []) for (const call of message.tool_calls || []) toolNames.set(call.id, call.function.name)
@@ -1019,31 +1116,23 @@ function createRenderContext(session, list, runningHere, staticProcessHtml, star
     runningHere: Boolean(runningHere),
     staticProcessHtml: staticProcessHtml || '',
     start: start || 0,
+    end: typeof end === 'number' ? end : (list || []).length,
     timeline,
-    remaining: timeline ? session.processTimeline.slice() : null,
+    remaining: timeline ? locateProcessTimeline(session.processTimeline, list || []) : null,
     processRendered: false,
     toolThinking: null,
     legacyCount: session ? (session.legacyMessageCount || 0) : 0,
     activeHtml: ''
   }
-  if (ctx.start > 0) advanceToWindow(ctx, ctx.start)
+  if (ctx.timeline || ctx.start > 0) advanceToWindow(ctx, ctx.start)
   return ctx
 }
 
-/* 窗口之前那段不建 DOM，只把状态推到窗口起点：过程条目按 beforeText 顺序匹配掉，
-   否则它们会被当成本窗口消息的过程块错插到末尾。纯字符串比较，三百条也就一两毫秒。 */
+/* 窗口外不建 DOM。时间线按已定位的回复索引筛选，旧会话仍按助手消息推进。 */
 function advanceToWindow(ctx, start) {
   if (ctx.timeline) {
-    const remaining = ctx.remaining
-    for (let index = 0; index < start; index += 1) {
-      const message = ctx.list[index]
-      if (message.role !== 'assistant' || not(message.content)) continue
-      const text = Array.isArray(message.content) ? extractUserContent(message.content).text : message.content
-      const match = remaining.findIndex((entry) => entry.beforeText === text && index >= (entry.afterMessage || 0))
-      if (match !== -1) remaining.splice(0, match + 1)
-    }
-    /* beforeText 为空的条目是「还在跑、尚未定位到回复」的过程，留着给尾部去接。 */
-    ctx.remaining = remaining.filter((entry) => not(entry.beforeText) || (entry.afterMessage || 0) >= start)
+    ctx.remaining = ctx.remaining.filter((entry) => entry.beforeMessage >= start
+      && (entry.beforeMessage < ctx.end || ctx.end === ctx.list.length))
     return
   }
   for (let index = 0; index < start; index += 1) {
@@ -1068,6 +1157,16 @@ function renderToolCard(name, value) {
 }
 
 function renderOneMessage(ctx, index) {
+  const host = renderHost()
+  const count = host.childNodes.length
+  renderMessageContent(ctx, index)
+  for (let i = count; i < host.childNodes.length; i++) {
+    const child = host.childNodes[i]
+    if (child.dataset) child.dataset.chatMessageIndex = String(index)
+  }
+}
+
+function renderMessageContent(ctx, index) {
   const message = ctx.list[index]
   if (not(message)) return
   const toolName = message.name || ctx.toolNames.get(message.tool_call_id)
@@ -1081,12 +1180,9 @@ function renderOneMessage(ctx, index) {
     }
     if (message.role !== 'assistant' || not(message.content)) return
     const text = Array.isArray(message.content) ? extractUserContent(message.content).text : message.content
-    const match = ctx.remaining.findIndex((entry) => entry.beforeText === text && index >= (entry.afterMessage || 0))
-    if (match !== -1) {
-      /* 压缩/断线造成定位回复缺失时，仍保留之前未匹配的过程。 */
-      for (const entry of ctx.remaining.splice(0, match + 1)) {
-        if (entry.html) addThinkingBlock(entry.html)
-      }
+    while (ctx.remaining.length && ctx.remaining[0].beforeMessage === index) {
+      const entry = ctx.remaining.shift()
+      if (entry.html) addThinkingBlock(entry.html)
     }
     if (text || hasUiBlocks(message)) renderAssistantMessage(ctx, index, text)
     return
@@ -1194,7 +1290,7 @@ function renderMessages(session) {
   clearWaitingTimer()
   const list = session && Array.isArray(session.messages) ? session.messages : []
   const processHtml = session && session.processHtml ? session.processHtml : ''
-  if (window.agentUI) window.agentUI.planFromMessages(list)
+  if (window.agentUI) window.agentUI.planFromMessages(list, session && session.processTimeline)
   if (list.length === 0 && !(window.workflowChat && window.workflowChat.hasRuns(session)) && not(currentRunning()) && window.agentUI) window.agentUI.empty(messagesContent())
   if (session && session.memory && session.memory.text) {
     const memoryDetails = document.createElement('details')
@@ -1234,13 +1330,20 @@ function renderMessages(session) {
     /* 之前的游离累积区已经同步进 processHtml，接着画就够，别再单独记一份 */
     dropProcessRecord(session.id)
     resumeThinking(ctx.timeline ? ctx.activeHtml : seedHtml)
+    const reply = liveReplies.get(session.id)
+    if (reply?.text) {
+      const body = beginAssistant()
+      body.dataset.requestId = reply.requestId
+      body.dataset.raw = reply.text
+      scheduleStreamPaint(body)
+    }
     scheduleWaitingHint()
   }
   if (window.workflowChat) window.workflowChat.mountRun(session, messagesContent())
   if (window.agentUI && window.agentUI.positionPlan) window.agentUI.positionPlan()
   /* 先把「载入更早」入口插好再滚到底：两件事都要读布局，反过来的话就是两次强制布局。 */
   syncHistoryMore()
-  scrollToBottom()
+  scrollToBottom(true)
   if (session && !currentRunning() && !ctx.timeline) renderedConversation = { id: session.id, session, messages: session.messages, memory: session.memory, processTimeline: session.processTimeline, processHtml: session.processHtml, updatedAt: session.updatedAt }
 }
 
@@ -1286,7 +1389,7 @@ function loadEarlierMessages() {
   if (start <= 0) { syncHistoryMore(); return }
   const from = Math.max(0, start - HISTORY_PAGE)
   const staticHtml = from === 0 ? (session.processHtml || '') : ''
-  const ctx = createRenderContext(session, list, false, staticHtml, from)
+  const ctx = createRenderContext(session, list, false, staticHtml, from, start)
   /* from 为 0 说明历史从头补起，会话级过程 HTML 该画在这批的最前面。 */
   if (from === 0 && not(ctx.timeline)) ctx.processRendered = false
   historyJob = {
@@ -1339,9 +1442,10 @@ function commitEarlier(job) {
   const head = (host && (host.querySelector('.memory-block') || host.querySelector('.history-more'))) || null
   const before = head ? head.nextSibling : (host ? host.firstChild : null)
   if (host) host.insertBefore(job.frag, before)
-  if (scroller) scroller.scrollTop = scroller.scrollHeight - distanceToBottom
   historyStarts.set(job.session.id, job.from)
   historyJob = null
+  if (window.workflowChat) window.workflowChat.mountRun(job.session, host)
+  if (scroller) scroller.scrollTop = scroller.scrollHeight - distanceToBottom
   syncHistoryMore()
 }
 
@@ -1369,14 +1473,19 @@ function bindHistoryAutoLoad() {
 
 /* 切项目上下文 = 写设置 + 刷状态，两趟服务端往返 + 一堆设置面板重绘。
    调用方一律不等它：先把这一屏消息画出来，别的随后再说。 */
-function switchProjectContext(project) {
+let projectContextSwitch = Promise.resolve()
+function switchProjectContext(project, sessionId) {
   if (not(project)) return Promise.resolve()
-  return (async () => {
+  projectContextSwitch = projectContextSwitch.then(async () => {
+    if (state.currentSessionId !== sessionId) return
+    const workspacePath = (project.folders || [])[0] || state.workspacePath
+    if ((state.settings?.currentProjectId || '') === project.id && state.settings?.workspacePath === workspacePath) return
     try {
-      state.settings = await window.dsh.saveSettings({ currentProjectId: project.id, workspacePath: (project.folders || [])[0] || state.workspacePath })
-      await refreshState()
+      state.settings = await window.dsh.saveSettings({ currentProjectId: project.id, workspacePath })
+      if (state.currentSessionId === sessionId) await refreshState()
     } catch (error) {}
-  })()
+  })
+  return projectContextSwitch
 }
 
 async function selectSession(sessionId) {
@@ -1396,17 +1505,12 @@ async function selectSession(sessionId) {
   if (session.scope === 'recent') {
     state.activeProjectId = ''
     state.workspacePath = session.knowledgeBaseId ? session.workspacePath || '' : recentWorkspaceFor()
-    if (!session.knowledgeBaseId && state.workspacePath && (settings.currentProjectId || settings.workspacePath !== state.workspacePath)) {
+    if (!session.knowledgeBaseId && state.workspacePath) {
       pendingProjectSwitch = { id: '', folders: [state.workspacePath] }
     }
   } else {
     state.activeProjectId = session.projectId
-    if (settings.currentProjectId !== session.projectId) {
-      const project = (settings.projects || []).find((item) => item.id === session.projectId)
-      /* 切项目要走两趟服务端（saveSettings + refreshState）。它以前挡在 renderMessages
-         前面 —— 点一下得等完两趟网络才看见内容。先记下来，这一屏画完再去切。 */
-      if (project) pendingProjectSwitch = project
-    }
+    pendingProjectSwitch = (settings.projects || []).find((item) => item.id === session.projectId)
   }
   const shown=renderedConversation
   if(state.currentSessionId===sessionId&&shown&&shown.id===sessionId&&shown.session===session&&shown.messages===session.messages&&shown.memory===session.memory&&shown.processTimeline===session.processTimeline&&shown.processHtml===session.processHtml&&shown.updatedAt===session.updatedAt&&!currentRunning()&&!state.liveRun&&!pendingProcessSaves.has(sessionId)){
@@ -1416,8 +1520,15 @@ async function selectSession(sessionId) {
     if(state.pendingMessages.length>0)scheduleQueueFlush()
     applyRunState()
     markSessionRead(sessionId)
-    switchProjectContext(pendingProjectSwitch)
+    switchProjectContext(pendingProjectSwitch, sessionId)
     return
+  }
+  if (state.currentSessionId !== sessionId) {
+    if (state.currentSessionId) {
+      rememberVisibleReply(state.currentSessionId)
+      composerDrafts.set(state.currentSessionId, composerMessage())
+    }
+    restoreComposer(composerDrafts.get(sessionId))
   }
   state.currentSessionId = sessionId
   saveCurrentSessionId(sessionId)
@@ -1431,6 +1542,7 @@ async function selectSession(sessionId) {
   state.liveRun = false
   const fresh = findSessionById(sessionId)
   renderMessages(fresh)
+  if (fresh) restoreConversation(fresh)
   renderWorkspaceList()
   markSessionRead(sessionId)
   /* 换会话时必须跟宿主对一次表：上一个会话跑完但事件没到（断线/错过 finished）时，
@@ -1442,7 +1554,7 @@ async function selectSession(sessionId) {
   applyRunState()
   setStatus('\u4f1a\u8bdd\u5df2\u5207\u6362')
   /* 首屏已经画完，这时候再去切项目上下文，网络多慢都不影响用户看到内容。 */
-  switchProjectContext(pendingProjectSwitch)
+  switchProjectContext(pendingProjectSwitch, sessionId)
 }
 
 async function renameSession(session) {
@@ -2509,9 +2621,42 @@ function clearMessages() {
   })
 }
 
-function scrollToBottom() {
+let followLatestMessage = true
+
+function updateScrollToLatest() {
   const messages = byId('messages')
-  messages.scrollTop = messages.scrollHeight
+  const button = byId('scrollToLatest')
+  if (not(messages) || not(button)) return
+  const atBottom = messages.scrollHeight - messages.clientHeight - messages.scrollTop <= 24
+  button.classList.toggle('hidden', atBottom)
+  button.hidden = atBottom
+}
+
+function scrollToBottom(force) {
+  const messages = byId('messages')
+  if (force === true) followLatestMessage = true
+  if (followLatestMessage) messages.scrollTop = messages.scrollHeight
+  updateScrollToLatest()
+}
+
+function setupMessageScroll() {
+  const messages = byId('messages')
+  const button = byId('scrollToLatest')
+  if (not(messages) || not(button)) return
+  messages.addEventListener('scroll', () => {
+    followLatestMessage = messages.scrollHeight - messages.clientHeight - messages.scrollTop <= 24
+    updateScrollToLatest()
+  }, { passive: true })
+  button.addEventListener('click', () => scrollToBottom(true))
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => {
+      if (followLatestMessage) scrollToBottom()
+      else updateScrollToLatest()
+    })
+    observer.observe(messages)
+    observer.observe(byId('messagesInner'))
+  }
+  updateScrollToLatest()
 }
 
 /* ---- 流式 Markdown 渲染 ----
@@ -2785,6 +2930,9 @@ function attachBubbleActions(wrapper, role, body) {
           const messageText = role === 'assistant' ? (typeof message.content === 'string' ? message.content : extractUserContent(message.content).text) : extractUserContent(message.content).text
           if (messageText === text) {
             session.messages.splice(index, 1)
+            for (const ref of session.workflowRuns || []) {
+              if (Number.isInteger(ref.afterMessages) && ref.afterMessages > index) ref.afterMessages -= 1
+            }
             break
           }
         }
@@ -2907,6 +3055,7 @@ function addToolResult(name, result) {
 function formatError(message) {
   const value = String(message || '\u672a\u77e5\u9519\u8bef')
   if (value === 'BUSY' || value.includes('BUSY')) return 'Agent \u6b63\u5728\u5904\u7406\u4e0a\u4e00\u6761\u4efb\u52a1\uff0c\u8bf7\u70b9\u51fb\u505c\u6b62\u6216\u7a0d\u540e\u91cd\u8bd5'
+  if (value.startsWith('MODEL_OUTPUT_LOOP:')) return '模型陷入重复叙述、未产生有效进展，已停止。可调整任务或更换模型后重试；请以工具结果确认已完成的操作。'
   if (value.startsWith('MODEL_RECONNECT_EXHAUSTED:')) return '模型连接多次中断，自动重连已停止。已完成的工具结果已保留，请检查网络后在当前会话继续。'
   if (value.startsWith('LLM_TOOL_CALL_INCOMPLETE:')) return '模型输出达到长度限制，工具调用未完成，因此没有执行。请调整模型输出上限后在当前会话继续。'
   if (value.startsWith('LLM_TIMEOUT')) return '\u6a21\u578b\u8bf7\u6c42\u8d85\u65f6\uff0c\u8bf7\u68c0\u67e5\u670d\u52a1\u5730\u5740\u548c\u6a21\u578b\u662f\u5426\u6b63\u5e38\u52a0\u8f7d'
@@ -3559,6 +3708,7 @@ function scheduleWaitingHint() {
 function settleRun(sessionId, event) {
   const targetId = sessionId || state.currentSessionId
   if (not(targetId)) return
+  liveReplies.delete(targetId)
   /* finished 里带的是服务器手里的权威消息：断线期间丢掉的增量靠它一次补齐。
      注意别用空数组覆盖 —— 没有 messages 字段（比如 reset）就只摘运行标记。 */
   if (Array.isArray(event.messages)) updateSessionMessages(targetId, event.messages, event.memory)
@@ -3592,10 +3742,27 @@ async function handleEvent(event) {
   if (event.type.startsWith('workflows:')) {if(window.workflowUI)window.workflowUI.refresh();return}
   if (event.type.startsWith('knowledge:')) { if (window.knowledgeUI) window.knowledgeUI.refresh(true); return }
   if (event.type.startsWith('tasks:')) { if (window.scheduledTasks) window.scheduledTasks.onEvent(event); return }
+  if (event.type === 'plugin:client-event') { if (window.clientPlugins) window.clientPlugins.clientEvent(event.plugin, event.payload); return }
   if (event.type === 'connection') { if (window.agentUI) window.agentUI.connection(event.connected, event.message); if (event.connected && window.workflowChat) window.workflowChat.syncRuns().catch(error => setStatus(error.message)); return }
   if (event.type === 'user') return
   const eventSessionId = event.sessionId ? String(event.sessionId) : ''
   const isCurrent = eventSessionId === '' || eventSessionId === state.currentSessionId
+  const targetId = eventSessionId || state.currentSessionId
+  if (event.type === 'user:steer-deferred') {
+    queueMessage(event.text, [], null, targetId)
+    return
+  }
+  if (event.type === 'user:steered') {
+    if (isCurrent) addUserBubble(event.text)
+    return
+  }
+  if (targetId && !isCurrent && event.type === 'assistant:delta') {
+    const requestId = event.requestId || ''
+    const prior = liveReplies.get(targetId)
+    const text = (prior?.requestId === requestId ? prior.text : '') + (event.text || '')
+    liveReplies.set(targetId, { requestId, text })
+  }
+  if (event.type === 'assistant:retry' || event.type === 'assistant:message' || event.type === 'tool:start' || event.type === 'error') liveReplies.delete(targetId)
   if (isCurrent && window.agentUI && event.type === 'tool:result') window.agentUI.planResult(event.result || '')
   if(window.workflowChat&&event.type==='tool:result')window.workflowChat.recordDraft(eventSessionId||state.currentSessionId,event.name,event.result)
   recordProcessTimeline(eventSessionId || state.currentSessionId, event)
@@ -3774,16 +3941,17 @@ function buildUserContent(text, images) {
 
 /* 队列是**按会话**的：消息排在哪条会话上，就只在那条会话里被冲出去。
    不然 A 会话排队的消息会在 B 会话（或用户切走之后）被冲掉，还会把用户正打的字顶掉。 */
-function queueMessage(text, images, bubble) {
+function queueMessage(text, images, bubble, sessionId = state.currentSessionId) {
   const item = {
-    sessionId: state.currentSessionId,
+    sessionId,
     text: String(text || ''),
     images: Array.isArray(images) ? images.slice() : [],
     bubble: bubble || null
   }
-  if (item.text === '' && item.images.length === 0) return
+  if (!item.sessionId || (item.text === '' && item.images.length === 0)) return
   state.pendingMessages.push(item)
-  setStatus('queued')
+  if (sessionId === state.currentSessionId) setStatus('queued')
+  updateComposerRunHint()
   scheduleQueueFlush()
 }
 
@@ -3795,42 +3963,72 @@ function pendingCountForCurrent() {
   return count
 }
 
+const steeringRestarts = new Set()
+
+function removeQueuedMessage(item) {
+  const index = state.pendingMessages.indexOf(item)
+  if (index < 0) return
+  state.pendingMessages.splice(index, 1)
+  item.bubble?.remove()
+  updateComposerRunHint()
+}
+
+async function restartWithGuidance(item, queued, clearDraft = () => {}) {
+  const { sessionId } = item
+  if (steeringRestarts.has(sessionId) || (queued && !state.pendingMessages.includes(item))) return
+  steeringRestarts.add(sessionId)
+  updateComposerRunHint()
+  try {
+    await window.dsh.stop(sessionId)
+    const deadline = Date.now() + 15000
+    while (true) {
+      const snapshot = await window.dsh.getState()
+      const running = Array.isArray(snapshot.runningSessions)
+        ? snapshot.runningSessions.includes(sessionId) : snapshot.running
+      if (!running && !pendingDispatches.has(sessionId)) break
+      if (Date.now() >= deadline) throw Error('当前回复尚未停止，请重试')
+      await new Promise(resolve => setTimeout(resolve, 120))
+    }
+    const session = findSessionById(sessionId)
+    if (!session) throw Error('会话已关闭')
+    const conversation = await window.dsh.readConversation?.(sessionId)
+    if (conversation?.messages?.length) {
+      session.messages = conversation.messages
+      if (conversation.memory) session.memory = conversation.memory
+      saveSessionStore()
+    }
+    removeRun(sessionId)
+    if (queued) removeQueuedMessage(item)
+    clearDraft()
+    await sendMessage({ queued: item, restart: true })
+  } catch (error) {
+    if (state.currentSessionId === sessionId) setStatus('引导失败：' + error.message)
+  } finally {
+    steeringRestarts.delete(sessionId)
+    applyRunState()
+  }
+}
+
 function scheduleQueueFlush() {
   if (state.queueTimer) clearTimeout(state.queueTimer)
   state.queueTimer = setTimeout(async () => {
     state.queueTimer = null
     if (state.pendingMessages.length === 0) return
     await syncRunningState()
-    /* 本会话还在跑就继续等；别的会话的队列不归这条定时器管（切回去时冲） */
-    if (currentRunning()) {
-      scheduleQueueFlush()
-      return
-    }
     flushPendingMessage()
+    if (state.pendingMessages.length) scheduleQueueFlush()
   }, 2000)
 }
 
 function flushPendingMessage() {
-  if (currentRunning()) return
-  let index = -1
-  for (let cursor = 0; cursor < state.pendingMessages.length; cursor += 1) {
-    if (state.pendingMessages[cursor].sessionId === state.currentSessionId) {
-      index = cursor
-      break
-    }
-  }
+  if (state.runLimit > 0 && runningTotal() >= state.runLimit) return
+  const index = state.pendingMessages.findIndex(item =>
+    findSessionById(item.sessionId) && !steeringRestarts.has(item.sessionId) && !isSessionRunning(item.sessionId) && !pendingDispatches.has(item.sessionId))
   if (index < 0) return
   const next = state.pendingMessages.splice(index, 1)[0]
   if (next.bubble && typeof next.bubble.remove === 'function') next.bubble.remove()
-  const input = byId('input')
-  if (not(input)) return
-  input.innerText = next.text || ''
-  clearComposerAttachments()
-  for (const url of (next.images || [])) addComposerAttachment(url)
-  autoResizeComposer()
-  sendMessage()
-  /* 队列里还有（一次冲不完 / 冲出去又被打回队列）就继续盯着，别让它们在数组里睡死 */
-  if (pendingCountForCurrent() > 0) scheduleQueueFlush()
+  sendMessage({ queued: next })
+  updateComposerRunHint()
 }
 
 /* 与宿主对表，把「哪几条会话在跑」整份换成宿主说的样子。
@@ -3905,30 +4103,40 @@ function updateComposerRunHint() {
   const hint = byId('composerRunHint')
   if (not(hint)) return
   const total = runningTotal()
+  const queued = pendingCountForCurrent()
   const full = state.runLimit > 0 && total >= state.runLimit && not(currentRunning())
-  hint.classList.toggle('hidden', not(full))
-  if (full) {
+  hint.classList.toggle('hidden', !full && !queued)
+  if (queued) {
+    hint.textContent = queued + ' 条后续消息排队中，将按顺序发送'
+    for (const item of state.pendingMessages.filter(item => item.sessionId === state.currentSessionId)) {
+      const row = document.createElement('div')
+      row.className = 'composer-queued-message'
+      const preview = document.createElement('span')
+      preview.textContent = [item.text, item.images.length && item.images.length + ' 张图片'].filter(Boolean).join(' · ')
+      preview.title = preview.textContent
+      row.appendChild(preview)
+      for (const [label, action] of [['立即引导', () => restartWithGuidance(item, true)], ['删除', () => removeQueuedMessage(item)]]) {
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.textContent = label
+        button.disabled = steeringRestarts.has(item.sessionId)
+        button.addEventListener('click', action)
+        row.appendChild(button)
+      }
+      hint.appendChild(row)
+    }
+  } else if (full) {
     hint.textContent = '\u5e76\u53d1\u5df2\u6ee1\uff08' + total + '/' + state.runLimit +
       '\uff09\uff0c\u518d\u53d1\u4f1a\u88ab\u62d2 \u2014\u2014 \u7b49\u4e00\u6761\u8dd1\u5b8c\uff0c\u6216\u5230\u8bbe\u7f6e\u91cc\u8c03\u5927\u4e0a\u9650'
   }
 }
 
-/* 发送 / 停止按钮只看「当前这条会话」：
-   本会话在跑 → 藏发送、露停止；本会话空闲 → 反过来（哪怕别的会话在跑也照样能发）。 */
+/* 发送按钮支持后续消息，停止只作用于当前会话。 */
 function applyRunState() {
   const running = currentRunning()
   if (window.agentUI) { window.agentUI.runState(running) }
   if (not(running)) endThinking()
-  const send = byId('send')
-  const stop = byId('stop')
-  if (send) {
-    send.classList.toggle('hidden', running)
-    send.disabled = false
-  }
-  if (stop) {
-    stop.disabled = not(running)
-    stop.classList.toggle('hidden', not(running))
-  }
+  updateComposerAction()
   const input = byId('input')
   if (input) {
     input.contentEditable = 'true'
@@ -3938,6 +4146,24 @@ function applyRunState() {
   /* 本会话在跑就把底部状态行挂上（含 500ms 刷新耗时），不跑就收掉。 */
   if (running) startRunStatus()
   else stopRunStatus()
+}
+
+function updateComposerAction() {
+  const send = byId('send')
+  if (!send) return
+  const hasDraft = Boolean(byId('input')?.textContent.trim() || byId('composerAttachments')?.querySelector('img'))
+  const running = currentRunning()
+  const stopping = !hasDraft && running
+  const icon = stopping ? 'stop' : 'send'
+  const mark = send.querySelector('[data-icon]')
+  if (mark && mark.getAttribute('data-icon') !== icon) {
+    mark.setAttribute('data-icon', icon)
+    if (window.renderIcon) mark.innerHTML = window.renderIcon(icon)
+  }
+  send.classList.toggle('stop', stopping)
+  send.disabled = !hasDraft && !running
+  send.title = stopping ? '停止回复' : running ? (followUpStrategy() === 'steer' ? '立即引导' : '排队发送') : '发送'
+  send.setAttribute('aria-label', send.title)
 }
 
 const PERMISSION_LABELS = {
@@ -4268,8 +4494,84 @@ function readSettingsForm() {
   }
 }
 
+function shortenPath(value, max) {
+  const text = String(value || '')
+  const limit = max || 46
+  if (text.length <= limit) return text
+  const keep = Math.floor((limit - 3) / 2)
+  return text.slice(0, keep) + '...' + text.slice(text.length - keep)
+}
+
+function renderDefaultWorkspace() {
+  const element = byId('defaultWorkspacePath')
+  if (not(element)) return
+  const actual = (state.settings && state.settings.recentWorkspacePath) || ''
+  element.textContent = shortenPath(actual)
+  element.title = actual
+}
+
+async function saveDefaultWorkspace(chosen) {
+  if (not(chosen)) return
+  const button = byId('chooseDefaultWorkspace')
+  button.disabled = true
+  try {
+    state.settings = await window.dsh.saveSettings({ recentWorkspacePath: chosen })
+    renderDefaultWorkspace()
+    const normalize = (value) => {
+      const text = String(value).replace(/\\/g, '/').replace(/\/+$/, '')
+      return /^[a-z]:/i.test(text) ? text.toLowerCase() : text
+    }
+    if (normalize(state.settings.recentWorkspacePath) !== normalize(chosen)) setStatus('所选目录不可用，已改用默认目录')
+    else setStatus('已保存，下次发送生效')
+  } catch (error) {
+    await alertDialog(formatError(error && error.message ? error.message : String(error)))
+  } finally {
+    button.disabled = false
+  }
+}
+
+async function resetDefaultWorkspace() {
+  const button = byId('resetDefaultWorkspace')
+  button.disabled = true
+  try {
+    state.settings = await window.dsh.saveSettings({ recentWorkspacePath: '' })
+    renderDefaultWorkspace()
+    setStatus('已恢复默认目录')
+  } catch (error) {
+    await alertDialog(formatError(error && error.message ? error.message : String(error)))
+  } finally {
+    button.disabled = false
+  }
+}
+
+async function chooseDefaultWorkspace() {
+  const button = byId('chooseDefaultWorkspace')
+  button.disabled = true
+  try {
+    if (window.dsh.isDesktop) {
+      await saveDefaultWorkspace(await window.dsh.pickFolder())
+      return
+    }
+    if (typeof window.dsh.pickNativeFolder === 'function') {
+      let result
+      try { result = await window.dsh.pickNativeFolder() } catch (error) { /* 使用服务端目录浏览器回退。 */ }
+      if (result && result.canceled) return
+      if (result && result.path) {
+        await saveDefaultWorkspace(result.path)
+        return
+      }
+    }
+    await openDirBrowser((state.settings && state.settings.recentWorkspacePath) || '', saveDefaultWorkspace)
+  } catch (error) {
+    await alertDialog(formatError(error && error.message ? error.message : String(error)))
+  } finally {
+    button.disabled = false
+  }
+}
+
 function fillSettingsForm() {
   const settings = state.settings || {}
+  renderDefaultWorkspace()
   byId('maxIterations').value = settings.maxIterations || 100
   byId('maxConcurrentRuns').value = settings.maxConcurrentRuns || 8
   byId('maxTokens').value = settings.maxTokens === undefined ? 32768 : settings.maxTokens
@@ -4301,51 +4603,16 @@ function closeSettings() {
   byId('settingsModal').classList.add('hidden')
 }
 
-/* ---------------- Agent Service：启动、停止与地址展示 ---------------- */
-let agentServiceState = null
-function cleanIpcError(error) {
-  return String((error && error.message) || error).replace(/^Error invoking remote method '[^']*':\s*(?:Error:\s*)?/, '')
-}
+/* Agent Service 随桌面启动。界面只显示状态。 */
 async function refreshAgentService(showError) {
-  if (not(window.dsh) || not(window.dsh.serviceRequest)) return
-  try { agentServiceState = await window.dsh.serviceRequest('status'); renderAgentService() }
-  catch (error) { if (showError) { agentServiceState = { running: false, error: cleanIpcError(error) }; renderAgentService() } }
-}
-function renderAgentService() {
-  const stateValue = agentServiceState || { running: false }
-  const running = Boolean(stateValue.running)
-  const address = running && (stateValue.connectUrl || stateValue.address) ? (stateValue.connectUrl || stateValue.address) : ''
-  byId('agentServiceToggle').textContent = running ? '停止' : '启动'
-  byId('agentServiceState').textContent = (running ? '服务运行中' : '服务未启动') + (stateValue.error ? '：' + stateValue.error : '')
-  byId('agentServiceAddressRow').hidden = not(address)
-  byId('agentServiceAddress').hidden = not(address)
-  byId('agentServiceAddress').textContent = address ? '连接地址：' + address : ''
-  byId('copyAgentServiceAddress').hidden = not(address)
-  if (not(address)) byId('copyAgentServiceAddress').textContent = '复制'
-}
-async function setupAgentService() {
-  if (not(window.dsh) || not(window.dsh.serviceRequest)) { byId('agentServiceToggle').hidden = true; return }
-  byId('agentServiceToggle').addEventListener('click', async () => {
-    const button = byId('agentServiceToggle')
-    const wasRunning = Boolean(agentServiceState && agentServiceState.running)
-    button.disabled = true
-    byId('agentServiceState').textContent = wasRunning ? '正在停止…' : '正在启动…'
-    try { agentServiceState = await window.dsh.serviceRequest(wasRunning ? 'stop' : 'start') }
-    catch (error) { agentServiceState = { running: false, error: cleanIpcError(error) } }
-    button.disabled = false
-    renderAgentService()
-  })
-  byId('copyAgentServiceAddress').addEventListener('click', async () => {
-    const address = agentServiceState && (agentServiceState.connectUrl || agentServiceState.address)
-    if (not(address)) return
-    const button = byId('copyAgentServiceAddress')
-    try {
-      if (!await copyToClipboard(address)) throw Error('剪贴板不可用')
-      button.textContent = '已复制'
-      setTimeout(() => { button.textContent = '复制' }, 1200)
-    } catch (error) { byId('agentServiceState').textContent = '复制失败：' + cleanIpcError(error) }
-  })
-  await refreshAgentService(true)
+  if (!window.dsh?.serviceRequest || !byId('agentServiceState')) return
+  try {
+    const status = await window.dsh.serviceRequest('status')
+    byId('agentServiceState').textContent = status.running ? '服务运行中 · 本机自动连接' :
+      status.error ? '服务启动失败：' + status.error : '正在等待 Agent Service 启动'
+  } catch (error) {
+    if (showError) byId('agentServiceState').textContent = '无法读取 Agent Service 状态'
+  }
 }
 
 let settingsSaveTimer = null
@@ -4395,6 +4662,7 @@ function clearComposerAttachments() {
 function autoResizeComposer() {
   const input = byId('input')
   if (not(input)) return
+  updateComposerAction()
   /* 空输入框直接把内联高度撤掉、回落到 CSS（min-height 52）——
      任何路径留下的脏内联高度（发完消息/编辑填入/恢复会话）到这里一律归零。
      用户两次报「重启后输入框又变高了」，与其追每条路径不如空了就归位。 */
@@ -4423,28 +4691,46 @@ function sessionWorkspacePath(session) {
   const project = ((state.settings && state.settings.projects) || []).find(item => item.id === projectId)
   return (project && project.folders && project.folders[0]) || (session && session.workspacePath) || state.workspacePath || ''
 }
-async function sendMessage() {
-  const input = byId('input')
-  const text = String(input.innerText || '').trim()
-  const attachments = byId('composerAttachments')
-  const images = attachments ? Array.from(attachments.querySelectorAll('img')).map((image) => image.src).filter((src) => Boolean(src)) : []
+function followUpStrategy() {
+  const control = byId('followUpStrategy')
+  return control?.value === 'steer' ? 'steer' : 'queue'
+}
+
+async function sendMessage(options = {}) {
+  const queued = options.queued
+  const targetId = queued?.sessionId || state.currentSessionId
+  const { text, images } = queued || composerMessage()
+  const visible = () => state.currentSessionId === targetId
+  const clearSentDraft = () => {
+    if (queued) return
+    const draft = visible() ? composerMessage() : composerDrafts.get(targetId)
+    if (draft?.text !== text || JSON.stringify(draft.images) !== JSON.stringify(images)) return
+    if (visible()) restoreComposer(null)
+    else composerDrafts.delete(targetId)
+  }
   if (text === '' && images.length === 0) return
   /* 本地账本只是记忆，可能是遗留的假状态（事件流断线 / 错过 finished）。
      直接排队会让用户看到「已加入队列，等待上一条完成」却永远等不到 —— 先跟宿主对一次表，
      宿主说这条会话没在跑就往下走正常发送。
      注意只关心**当前这条会话**：别的会话在跑完全不影响这里（多实例池）。 */
-  if (currentRunning()) {
+  if (!options.restart && steeringRestarts.has(targetId)) return
+  if (!queued && isSessionRunning(targetId)) {
     await syncRunningState()
   }
-  if (currentRunning()) {
-    const queuedBubble = addUserBubble(buildUserContent(text, images))
-    queueMessage(text, images, queuedBubble)
-    input.innerHTML = ''
-    clearComposerAttachments()
-    autoResizeComposer()
+  if (!options.restart && steeringRestarts.has(targetId)) return
+  if (isSessionRunning(targetId) || pendingDispatches.has(targetId)) {
+    const selected = followUpStrategy()
+    const strategy = options.reverse ? (selected === 'queue' ? 'steer' : 'queue') : selected
+    if (!queued && strategy === 'steer') {
+      return restartWithGuidance({ sessionId: targetId, text, images }, false, clearSentDraft)
+    }
+    queueMessage(text, images, null, targetId)
+    clearSentDraft()
     return
   }
-  if (not(sessionWorkspacePath(currentSession())) && !(currentSession() && currentSession().knowledgeBaseId)) {
+  let session = targetId ? findSessionById(targetId) : currentSession()
+  if (targetId && !session) return
+  if (not(sessionWorkspacePath(session)) && !session?.knowledgeBaseId) {
     addBubble('error', '\u8bf7\u5148\u9009\u62e9\u6216\u65b0\u5efa\u672c\u5730\u5de5\u4f5c\u533a\u76ee\u5f55')
     return
   }
@@ -4455,7 +4741,6 @@ async function sendMessage() {
     showSettingsTab('model')
     return
   }
-  let session = currentSession()
   if (not(session)) {
     /* 首页直接发送与「新建会话」一样生成最近会话；选中空项目后发送，
        则归入该项目。独立工作区不一定已经建项目，也必须有自己的会话 id。 */
@@ -4469,10 +4754,13 @@ async function sendMessage() {
     saveCurrentSessionId(session.id)
   }
   const sessionId = session ? session.id : ''
+  pendingDispatches.add(sessionId)
+  try {
   const history = session && Array.isArray(session.messages) ? session.messages.slice() : []
   const memory = session && session.memory ? session.memory : undefined
   let workflowText=text
-  try{if(window.workflowChat)workflowText=await window.workflowChat.textFor(session,text)}catch(error){addBubble('error','流程引用读取失败：'+error.message);return}
+  try{if(window.workflowChat)workflowText=await window.workflowChat.textFor(session,text)}catch(error){if(state.currentSessionId===sessionId)addBubble('error','流程引用读取失败：'+error.message);return}
+  if (options.restart) workflowText = '上一轮已被用户中断。请结合会话上下文，按本次引导重新考虑当前问题和未完成事项。\n\n' + workflowText
   const chatPayload = JSON.stringify({ text:workflowText, history, images, memory })
   const chatBytes = typeof Blob === 'function' ? new Blob([chatPayload]).size : chatPayload.length
   if (chatBytes > 32 * 1024 * 1024) {
@@ -4484,7 +4772,7 @@ async function sendMessage() {
        但过程本身必须留着 —— 它已经累积在 session.processHtml 里。
        这里以前写的是 session.processHtml = ''，等于每发一条消息就把整条会话的思考过程
        全清掉，用户 2026-09-23 报的「思考过程还是会丢失」主因就是它（攒了多少轮都白攒）。 */
-    endThinking()
+    if (state.currentSessionId === sessionId) endThinking()
     session.messages = session.messages.concat([{ role: 'user', content: userContent }])
     maybeAutoTitle(session, text || (images.length > 0 ? '\u56fe\u7247' : ''))
     rememberSentMessage(text)
@@ -4492,16 +4780,18 @@ async function sendMessage() {
     saveSessionStore()
     renderWorkspaceList()
   }
-  const userBubble = addUserBubble(userContent)
-  input.innerHTML = ''
-  clearComposerAttachments()
-  autoResizeComposer()
-  if (window.agentUI) window.agentUI.clearPlan()
+  const here = () => state.currentSessionId === sessionId
+  const userBubble = here() ? addUserBubble(userContent) : null
+  if (!targetId && here()) restoreComposer(null)
+  else clearSentDraft()
+  if (here() && window.agentUI) window.agentUI.clearPlan()
   addRun(sessionId)
-  state.liveRun = true
+  if (here()) state.liveRun = true
   applyRunState()
-  beginThinking('\u6b63\u5728\u601d\u8003...')
-  scheduleWaitingHint()
+  if (here()) {
+    beginThinking('\u6b63\u5728\u601d\u8003...')
+    scheduleWaitingHint()
+  }
   /* SESSION_BUSY：这条会话自己还在跑 → 排队等它（原有行为）。
      POOL_BUSY：整个池满了（设置里的并发上限）→ 不排队，排队也等不到，
      直接告诉用户把上限调大或稍后再发。 */
@@ -4514,7 +4804,7 @@ async function sendMessage() {
     const message = error && error.message ? String(error.message) : String(error)
     const isPoolBusy = message.indexOf('POOL_BUSY') !== -1
     isBusy = not(isPoolBusy) && message.indexOf('BUSY') !== -1
-    endThinking()
+    if (here()) endThinking()
     if (isBusy || isPoolBusy) {
       /* 这条没跑起来：把乐观写进去的用户消息回滚，避免历史里留下重复的一条 */
       if (session) {
@@ -4525,14 +4815,14 @@ async function sendMessage() {
       }
       if (userBubble && typeof userBubble.remove === 'function') userBubble.remove()
     }
-    if (isBusy) {
-      const queuedBubble = addUserBubble(buildUserContent(text, images))
-      queueMessage(text, images, queuedBubble)
+    if (isBusy || (isPoolBusy && queued)) {
+      if (queued) state.pendingMessages.unshift(queued)
+      else queueMessage(text, images, null, sessionId)
     } else if (isPoolBusy) {
       addBubble('error', '\u5e76\u53d1\u4f1a\u8bdd\u5df2\u8fbe\u4e0a\u9650\uff08' +
         (state.runLimit > 0 ? state.runLimit : '设置里配置的') +
         ' \u6761\uff09\uff0c\u8bf7\u7b49\u4e00\u6761\u8dd1\u5b8c\uff0c\u6216\u5230\u8bbe\u7f6e\u91cc\u8c03\u5927\u4e0a\u9650')
-    } else {
+    } else if (here()) {
       addBubble('error', formatError(message))
     }
   } finally {
@@ -4540,6 +4830,10 @@ async function sendMessage() {
     if (not(isBusy)) removeRun(sessionId)
     else addRun(sessionId)
     applyRunState()
+  }
+  } finally {
+    pendingDispatches.delete(sessionId)
+    if (state.pendingMessages.length) scheduleQueueFlush()
   }
 }
 
@@ -4755,11 +5049,11 @@ async function saveProjectFromModal() {
   setStatus('\u5de5\u4f5c\u533a\u5df2\u521b\u5efa')
 }
 
-async function openDirBrowser(startPath) {
-  state.dirSelectCallback = (path) => {
+async function openDirBrowser(startPath, onSelect) {
+  state.dirSelectCallback = onSelect || ((path) => {
     state.projectFolders.push(path)
     renderProjectFolders()
-  }
+  })
   byId('dirBrowserModal').classList.remove('hidden')
   await loadDirBrowser(startPath)
 }
@@ -4975,7 +5269,8 @@ function setupMessageResize() {
   }
   frame.addEventListener('mousemove', (event) => {
     const rect = frame.getBoundingClientRect()
-    const x = event.clientX - rect.left
+    const contentRect = byId('messagesInner').getBoundingClientRect()
+    const x = event.clientX - contentRect.left
     const y = event.clientY - rect.top
     if (resizingSide) {
       const handle = resizingSide === 'left' ? left : right
@@ -4985,13 +5280,13 @@ function setupMessageResize() {
       else left.classList.remove('visible')
       return
     }
-    if (x <= 18) {
+    if (x >= -18 && x <= 18) {
       moveHandle(left, y, rect.height)
       left.classList.add('visible')
     } else {
       left.classList.remove('visible')
     }
-    if (rect.width - x <= 18) {
+    if (Math.abs(contentRect.width - x) <= 18) {
       moveHandle(right, y, rect.height)
       right.classList.add('visible')
     } else {
@@ -5008,12 +5303,12 @@ function setupMessageResize() {
     resizingSide = side
     handle.classList.add('visible')
     const startX = event.clientX
-    const startWidth = frame.getBoundingClientRect().width
+    const startWidth = byId('messagesInner').getBoundingClientRect().width
     document.body.classList.add('resizing')
     const onMove = (moveEvent) => {
       const delta = side === 'right' ? moveEvent.clientX - startX : startX - moveEvent.clientX
-      const maxWidth = Math.min(window.innerWidth - 40, 1400)
-      const nextWidth = Math.max(480, Math.min(maxWidth, startWidth + delta))
+      const maxWidth = Math.min(frame.getBoundingClientRect().width - 36, 1400)
+      const nextWidth = Math.max(Math.min(480, maxWidth), Math.min(maxWidth, startWidth + delta * 2))
       document.documentElement.style.setProperty('--message-width', nextWidth + 'px')
     }
     const onUp = () => {
@@ -5021,7 +5316,7 @@ function setupMessageResize() {
       document.body.classList.remove('resizing')
       document.removeEventListener('mousemove', onMove)
       document.removeEventListener('mouseup', onUp)
-      const width = Math.round(frame.getBoundingClientRect().width)
+      const width = Math.round(byId('messagesInner').getBoundingClientRect().width)
       localStorage.setItem('dsh-message-width', String(width))
       scheduleUiStorePush()
     }
@@ -5091,6 +5386,7 @@ function setupComposer() {
 async function init() {
   if (window.applyIcons) window.applyIcons(document)
   setupMessageResize()
+  setupMessageScroll()
   bindHistoryAutoLoad()
   setupSidebarToggle()
   setupTitlebar()
@@ -5314,12 +5610,22 @@ async function init() {
     applyTheme(nextTheme)
     setStatus('theme changed')
   })
-  byId('send').addEventListener('click', sendMessage)
+  const followUp = byId('followUpStrategy')
+  if (followUp) {
+    followUp.value = localStorage.getItem('dsh-follow-up-strategy') === 'steer' ? 'steer' : 'queue'
+    followUp.addEventListener('change', () => {
+      localStorage.setItem('dsh-follow-up-strategy', followUpStrategy())
+      applyRunState()
+    })
+  }
   /* 顶栏那两枚页面操作：刷新整页 / 转发（复制链接 + 用系统默认浏览器打开） */
   byId('pageRefresh').addEventListener('click', reloadPage)
   byId('pageShare').addEventListener('click', sharePageLink)
   /* 停止只停**当前这条会话**：别的并行会话不该被一起掀掉 */
-  byId('stop').addEventListener('click', async () => {
+  byId('send').addEventListener('click', async () => {
+    const draft = composerMessage()
+    if (draft.text || draft.images.length) return sendMessage()
+    if (!currentRunning() || steeringRestarts.has(state.currentSessionId)) return
     const sessionId = state.currentSessionId
     try {
       await window.dsh.stop(sessionId)
@@ -5354,9 +5660,11 @@ async function init() {
   })
   setupTitleAlignment()
   setupCapabilityCenter()
-  setupAgentService()
+  refreshAgentService(true)
   byId('openSettings').addEventListener('click', openSettings)
   byId('closeSettings').addEventListener('click', closeSettings)
+  byId('chooseDefaultWorkspace').addEventListener('click', chooseDefaultWorkspace)
+  byId('resetDefaultWorkspace').addEventListener('click', resetDefaultWorkspace)
   const settingsAutoSaveIds = ['maxIterations', 'maxConcurrentRuns', 'maxTokens', 'contextWindowTokens', 'keepRecentMessages', 'requestTimeoutSeconds', 'contextAutoCompress']
   for (const id of settingsAutoSaveIds) {
     const element = byId(id)
@@ -5387,7 +5695,8 @@ async function init() {
     if (event.key === 'Enter') {
       event.preventDefault()
       /* Enter 发送；Ctrl/⌘/Shift + Enter 另起一行，且不带上面继承下来的样式 */
-      if (event.shiftKey || event.ctrlKey || event.metaKey) insertPlainLineBreak()
+      if (!event.shiftKey && (event.ctrlKey || event.metaKey) && currentRunning()) sendMessage({ reverse: true })
+      else if (event.shiftKey || event.ctrlKey || event.metaKey) insertPlainLineBreak()
       else sendMessage()
     }
   })
@@ -5405,6 +5714,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
 window.addEventListener('beforeunload', () => {
   flushProcessSaves()
+  flushSessionStore()
   beaconUiStore()
   if (composerObserver) composerObserver.disconnect()
   composerObserver = null
@@ -5493,7 +5803,7 @@ function renderMcp(data) {
   if (not(list)) return
   list.textContent = ''
   const tab = byId('capTabConnectors')
-  if (tab) tab.textContent = '连接器 ' + (mcpServerState.available || mcpServerState.connected || 0)
+  if (tab) tab.textContent = '连接器 ' + (mcpServerState.servers?.length || 0)
   if (mcpServerState.error) {
     const error = document.createElement('p')
     error.className = 'mcp-error'
@@ -5522,7 +5832,7 @@ function renderMcp(data) {
     title.textContent = server.name || server.id
     const meta = document.createElement('span')
     meta.className = 'mcp-server-meta'
-    meta.textContent = (server.builtin ? '内置' : server.transport === 'http' ? 'HTTP' : 'stdio') + ' · ' + ((server.status === 'connected' || server.status === 'available') ? (server.builtin ? '离线可用' : '已连接') : server.status === 'error' ? '连接失败' : server.status === 'disabled' ? '已停用' : '未连接') + ' · ' + server.tools.length + ' 个工具'
+    meta.textContent = (server.builtin ? '内置' : server.transport === 'http' ? 'HTTP' : 'stdio') + ' · ' + ((server.status === 'connected' || server.status === 'available') ? (server.builtin ? '离线可用' : '已连接') : server.status === 'partial' ? '部分服务已连接' : server.status === 'error' ? '连接失败' : server.status === 'disabled' ? '已停用' : '未连接') + ' · ' + server.tools.length + ' 个工具'
     info.append(title, meta)
     const spacer = document.createElement('span')
     spacer.className = 'mcp-spacer'
@@ -5558,8 +5868,8 @@ function renderMcp(data) {
       } finally { toggle.disabled = false }
     })
     head.append(dot, info, spacer)
-    if (!server.builtin) head.append(edit, remove)
-    head.appendChild(toggle)
+    if (!server.builtin && !server.managed) head.append(edit, remove)
+    if (!server.managed) head.appendChild(toggle)
     card.appendChild(head)
     /* 整张卡片就是详情入口：点卡片任意空白处打开弹窗；卡内的编辑/删除/开关各管各的点击。 */
     card.tabIndex = 0
@@ -5595,7 +5905,7 @@ function openMcpDetail(server, trigger) {
   byId('mcpDetailTitle').textContent = server.name || server.id || '连接器详情'
   body.textContent = ''
   const online = server.status === 'connected' || server.status === 'available'
-  const statusText = online ? (server.builtin ? '离线可用' : '已连接') : server.status === 'error' ? '连接失败' : server.status === 'disabled' ? '已停用' : '未连接'
+  const statusText = online ? (server.builtin ? '离线可用' : '已连接') : server.status === 'partial' ? '部分服务已连接' : server.status === 'error' ? '连接失败' : server.status === 'disabled' ? '已停用' : '未连接'
   const rows = [
     ['类型', server.builtin ? '内置服务' : server.transport === 'http' ? 'HTTP 服务' : 'stdio 服务'],
     ['状态', statusText],
@@ -5604,9 +5914,13 @@ function openMcpDetail(server, trigger) {
   ]
   const info = server.serverInfo ? [server.serverInfo.name, server.serverInfo.version].filter(Boolean).join(' ') : ''
   if (info) rows.push(['服务端', info])
+  if (server.packageId) rows.push(['扩展包', [server.packageId, server.packageVersion].filter(Boolean).join(' · ')])
+  if (server.permission) rows.push(['工具权限', server.permission === 'read' ? '只读' : server.permission])
   const config = server.config || {}
   if (!server.builtin) {
-    if (server.transport === 'http') rows.push(['地址', String(config.url || '') || '未填写'])
+    if (server.managed) {
+      for (const service of server.services || []) rows.push([service.name, service.url + ' · ' + (service.status === 'connected' ? '已连接' : '未连接')])
+    } else if (server.transport === 'http') rows.push(['地址', String(config.url || '') || '未填写'])
     else rows.push(['命令', [config.command].concat(Array.isArray(config.args) ? config.args : []).filter(Boolean).join(' ') || '未填写'])
     const keys = Object.keys(config.env || {}).concat(Object.keys(config.headers || {}))
     if (keys.length) rows.push(['凭据', keys.length + ' 项（不在界面显示明文）'])
@@ -5641,6 +5955,13 @@ function openMcpDetail(server, trigger) {
       line.append(label, code); item.appendChild(line)
       const desc = document.createElement('p'); desc.textContent = tool.description || '未提供说明'
       item.appendChild(desc)
+      if (tool.inputSchema) {
+        const details = document.createElement('details')
+        const summary = document.createElement('summary'); summary.textContent = '输入参数定义'
+        const schema = document.createElement('pre'); schema.textContent = JSON.stringify(tool.inputSchema, null, 2)
+        schema.style.whiteSpace = 'pre-wrap'; schema.style.overflowWrap = 'anywhere'
+        details.append(summary, schema); item.appendChild(details)
+      }
       grid.appendChild(item)
     }
     body.appendChild(grid)
@@ -5787,6 +6108,7 @@ async function refreshMcp() {
   try {
     const data = await window.dsh.mcpRequest('list')
     renderMcp(data)
+    if (window.extensionUI) await window.extensionUI.refresh()
   } catch (error) {
     byId('mcpNotice').textContent = formatError(error && error.message ? error.message : String(error))
   } finally { mcpRefreshPending = false }

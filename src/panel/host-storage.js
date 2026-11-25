@@ -76,14 +76,15 @@ export function createHostStorage(options) {
 
       return {
         read: () => transaction(state => state),
-        reserve: (text, id, expected) => transaction(state => {
+        reserve: (text, id, expected, images) => transaction(state => {
           if (state.cursor !== expected) throw new Error('其他页面已更新会话，请重新发送。')
           if (state.gap || state.epoch !== currentEpoch) throw new Error('事件历史存在缺口或服务代次已变化，无法安全发送。')
+          const list = Array.isArray(images) ? images.filter(item => typeof item === 'string' && item.indexOf('data:image/') === 0) : []
           if (state.pending) {
-            if (state.pending.text !== text) throw new Error('上一条消息的结果尚未确认，只能重试原消息。')
+            if (state.pending.text !== text || JSON.stringify(state.pending.images || []) !== JSON.stringify(list)) throw new Error('上一条消息的结果尚未确认，只能重试原消息。')
             return state.pending
           }
-          state.pending = { text, requestId: id, history: state.messages.filter(item => item.role !== 'system'), memory: state.memory, after: state.cursor }
+          state.pending = { text, requestId: id, images: list, history: state.messages.filter(item => item.role !== 'system'), memory: state.memory, after: state.cursor }
           state.updatedAt = Date.now()
           return state.pending
         }),

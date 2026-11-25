@@ -211,7 +211,8 @@ class SettingsStore {
       next.workspacePath = workspace
       next.recentWorkspaces = [workspace].concat(next.recentWorkspaces || []).filter((value, index, list) => list.indexOf(value) === index).slice(0, 10)
     }
-    if (patch.recentWorkspacePath) next.recentWorkspacePath = path.resolve(patch.recentWorkspacePath)
+    /* 空字符串表示恢复默认目录，交由 resolveRecentWorkspace 解析。 */
+    if (patch.recentWorkspacePath !== undefined) next.recentWorkspacePath = patch.recentWorkspacePath ? path.resolve(patch.recentWorkspacePath) : ''
     const normalized = normalize(next)
     normalized.recentWorkspacePath = resolveRecentWorkspace(normalized, this.home)
     fs.mkdirSync(normalized.recentWorkspacePath, { recursive: true })

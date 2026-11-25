@@ -125,7 +125,7 @@ class ToolRegistry {
     if (decision === 'deny') {
       return 'DENIED: ' + name + ' is blocked by read-only permission'
     }
-    if (decision === 'ask' && settings.unattended) return 'DENIED: unattended ' + name + ' requires human approval'
+    if (decision === 'ask' && settings.unattended && !context?.agent?.workflowToolApproval) return 'DENIED: unattended ' + name + ' requires human approval'
     if (decision === 'ask') {
       if (not(context) || typeof context.approve !== 'function') {
         return 'DENIED: ' + name + ' requires approval but no approver is available'
@@ -136,7 +136,7 @@ class ToolRegistry {
         context.signal.addEventListener('abort', abort, { once: true })
         // 同一措辞面向普通用户：说明将要发生的业务动作，技术参数仅在折叠详情中展示。
         const request = this.policy.buildApprovalRequest(permission, args || {}, name)
-        Promise.resolve().then(() => context.approve(request)).then(resolve, reject)
+        Promise.resolve().then(() => context.approve(request, context.signal)).then(resolve, reject)
           .finally(() => context.signal.removeEventListener('abort', abort))
       })
       if (not(approved)) return 'DENIED: ' + name + ' was not approved'

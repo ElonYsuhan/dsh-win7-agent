@@ -131,6 +131,7 @@ function normalize(data) {
   next.brandName = typeof next.brandName === 'string' ? next.brandName.trim().slice(0, 40) : 'Agent'
   next.brandIcon = typeof next.brandIcon === 'string' && next.brandIcon.length <= 200000 && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(next.brandIcon) ? next.brandIcon : ''
   for (const key of ['showBrandName', 'showBrandIcon', 'showPlatformBadge']) next[key] = next[key] !== false
+  delete next.agentServiceLan
   if (not(next.theme)) next.theme = 'dark'
   next.replyLanguage = next.replyLanguage === 'en' ? 'en' : 'zh'
   next.disabledSkills = Array.isArray(next.disabledSkills) ? Array.from(new Set(next.disabledSkills.filter((id) => typeof id === 'string' && id.length <= 1024))) : []
@@ -226,7 +227,8 @@ class Settings {
       next.workspacePath = workspace
       next.recentWorkspaces = [workspace].concat(next.recentWorkspaces || []).filter((value, index, list) => list.indexOf(value) === index).slice(0, 10)
     }
-    if (patch.recentWorkspacePath) next.recentWorkspacePath = path.resolve(patch.recentWorkspacePath)
+    /* 空字符串表示恢复默认目录，交由 resolveRecentWorkspace 解析。 */
+    if (patch.recentWorkspacePath !== undefined) next.recentWorkspacePath = patch.recentWorkspacePath ? path.resolve(patch.recentWorkspacePath) : ''
     const normalized = normalize(next)
     normalized.recentWorkspacePath = resolveRecentWorkspace(normalized, this.home)
     fs.mkdirSync(normalized.recentWorkspacePath, { recursive: true })

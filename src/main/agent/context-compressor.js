@@ -238,10 +238,14 @@ async function resolveMessage(message, options) {
       }
       if (part.type === 'image' || part.type === 'input_image') {
         let url = ''
-        try {
-          if (typeof options.resolveImage === 'function') url = await options.resolveImage(part)
-        } catch (error) {
-          url = ''
+        // 面板历史里的图片只有内联 dataUrl（没有 assetId），直接复用，保证多轮对话仍能看到历史图片。
+        if (typeof part.dataUrl === 'string' && part.dataUrl.indexOf('data:image/') === 0) url = part.dataUrl
+        else {
+          try {
+            if (typeof options.resolveImage === 'function') url = await options.resolveImage(part)
+          } catch (error) {
+            url = ''
+          }
         }
         if (url) parts.push({ type: 'image_url', image_url: { url } })
         else parts.push({ type: 'text', text: '[image omitted]' })

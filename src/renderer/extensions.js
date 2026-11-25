@@ -13,6 +13,21 @@
     const heading=document.createElement('div'),info=document.createElement('div'),title=document.createElement('strong'),meta=document.createElement('p'),description=document.createElement('p');heading.className='extension-card-heading';info.className='extension-card-body';title.className='extension-title'
     title.textContent=item.name;meta.className='muted';meta.textContent=item.id+' · v'+item.version+' · '+(item.active?'已启用':item.enabled?'启用异常':'已停用');description.textContent=item.description;description.title=item.description;description.className='extension-description';info.append(meta,description)
     const actions=document.createElement('div');actions.className='extension-actions'
+    if(type==='mcp'){
+     const details=button(item.name,async()=>{
+      try{
+       const state=await window.dsh.mcpRequest('list')
+       const server=state.servers.find(entry=>entry.packageId===item.id)
+       openMcpDetail({...server,name:item.name,packageId:item.id,packageVersion:item.version,status:server?.status||(item.enabled?'error':'disabled'),error:server?.error||item.error},details)
+      }catch(error){notice(error.message)}
+     })
+     details.className='extension-mcp-detail-trigger'
+     details.setAttribute('aria-label','查看 MCP 详情：'+item.name)
+     title.replaceChildren(details)
+     card.addEventListener('click',event=>{
+      if(!event.target.closest('button'))details.click()
+     })
+    }
     const toggle=button(item.enabled?'停用':'启用',()=>operate(()=>window.dsh.extensionRequest('enable',{id:item.id,enabled:!item.enabled}),'已'+(item.enabled?'停用':'启用')+'：'+item.name));toggle.className='plugin-switch'+(item.enabled?' on':'');toggle.textContent='';toggle.setAttribute('role','switch');toggle.setAttribute('aria-checked',String(item.enabled));toggle.title=item.enabled?'停用':'启用';const knob=document.createElement('span');knob.className='plugin-switch-knob';knob.setAttribute('aria-hidden','true');toggle.append(knob);toggle.disabled=busy;toggle.setAttribute('aria-label',(item.enabled?'停用':'启用')+names[type]+' '+item.name)
     const remove=button('卸载',async()=>{if(await window.appDialogs.confirm('卸载「'+item.name+'」？历史会话与工作流记录将保留。'))await operate(()=>window.dsh.extensionRequest('remove',{id:item.id}),'已卸载：'+item.name)});remove.className='mcp-icon-button extension-remove';remove.textContent='';remove.setAttribute('aria-label','卸载'+names[type]+' '+item.name);const icon=document.createElement('span');icon.className='icon';icon.setAttribute('aria-hidden','true');icon.innerHTML=window.renderIcon('trash');remove.append(icon);remove.disabled=busy||item.enabled;remove.title=item.enabled?'请先停用再卸载':'卸载扩展包';actions.append(remove,toggle);heading.append(title,actions);card.append(heading,info)
     const clientError=window.clientPlugins&&window.clientPlugins.status(item.id);if(item.error||clientError&&clientError!=='active'){const error=document.createElement('p');error.className='extension-error';error.textContent=item.error||clientError;card.append(error)}

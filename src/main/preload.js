@@ -225,6 +225,8 @@ contextBridge.exposeInMainWorld('dsh', {
   generativeUiRead: (request) => ipcRenderer.invoke('generative-ui:read', request),
   generativeUiChange: (request) => ipcRenderer.invoke('generative-ui:change', request),
   generativeUiAction: (request, capabilities) => ipcRenderer.invoke('generative-ui:action', request, capabilities),
+  readConversation: (sessionId) => ipcRenderer.invoke('chat:conversation', sessionId),
+  steer: (sessionId, text) => ipcRenderer.invoke('chat:steer', { sessionId, text }),
   stop: (sessionId) => ipcRenderer.invoke('chat:stop', sessionId),
   resetChat: (sessionId) => ipcRenderer.invoke('chat:reset', sessionId),
   clearChat: (sessionId) => ipcRenderer.invoke('chat:clear', sessionId),

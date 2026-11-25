@@ -11,7 +11,7 @@
     const item = opened; opened = null
     item.menu.classList.add('hidden'); item.wrapper.classList.remove('open')
     item.trigger.setAttribute('aria-expanded', 'false')
-    if (restore) item.trigger.focus()
+    if (restore) item.trigger.focus({ preventScroll: true })
   }
   function refresh(select) {
     const item = controls.get(select)
@@ -41,7 +41,6 @@
     item.wrapper.classList.add('open'); item.menu.classList.remove('hidden'); item.trigger.setAttribute('aria-expanded', 'true'); opened = item
     const available = Array.from(item.menu.children).filter(b => !b.disabled)
     const chosen = available.find(b => b.getAttribute('aria-selected') === 'true') || available[0]
-    if (chosen) chosen.focus()
     const box = item.menu.getBoundingClientRect(), triggerBox = item.trigger.getBoundingClientRect()
     let top = 8, bottom = window.innerHeight - 8
     for (let parent = item.wrapper.parentElement; parent; parent = parent.parentElement) {
@@ -50,6 +49,7 @@
     const below = bottom - triggerBox.bottom - 4, above = triggerBox.top - top - 4, up = below < box.height && above > below
     item.wrapper.classList.toggle('select-open-up', up)
     item.menu.style.maxHeight = Math.max(40, Math.min(220, up ? above : below)) + 'px'
+    if (chosen) chosen.focus({ preventScroll: true })
   }
   function enhance(select) {
     if (controls.has(select) || select.multiple || select.size > 1) return
@@ -71,7 +71,7 @@
     select.addEventListener('change', () => refresh(select))
     select.addEventListener('invalid', event => { event.preventDefault(); trigger.focus(); trigger.setAttribute('aria-invalid', 'true') })
     trigger.addEventListener('click', () => opened === item ? close(false) : open(item))
-    trigger.addEventListener('keydown', event => { if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { event.preventDefault(); open(item); if (event.key === 'End' || event.key === 'ArrowUp') { const buttons = Array.from(menu.children).filter(b => !b.disabled); if (buttons.length) buttons[buttons.length - 1].focus() } } })
+    trigger.addEventListener('keydown', event => { if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { event.preventDefault(); open(item); if (event.key === 'End' || event.key === 'ArrowUp') { const buttons = Array.from(menu.children).filter(b => !b.disabled); if (buttons.length) buttons[buttons.length - 1].focus({ preventScroll: true }) } } })
     menu.addEventListener('keydown', event => {
       const buttons = Array.from(menu.children).filter(b => !b.disabled), index = buttons.indexOf(document.activeElement)
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true) }
