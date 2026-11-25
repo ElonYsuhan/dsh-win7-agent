@@ -15,6 +15,7 @@ const { handleFileApi } = require('./file-api')
 const { handleTerminalApi, teardownAll } = require('./terminal-api')
 const { UiStore } = require('./ui-store')
 const { writeEvent } = require('./event-stream')
+const chatAttachments = require('../src/main/service/chat-attachments')
 
 const not = (value) => value ? false : true
 const HOST = process.env.HOST || '0.0.0.0'
@@ -30,6 +31,7 @@ try {
 let currentPort = PORT
 const localDesktopLink = HOST === '127.0.0.1' && process.env.DSH_DESKTOP_LOCAL_LINK === '1'
 const AGENT_HOME = process.env.AGENT_HOME || path.resolve(process.cwd(), 'data')
+const CHAT_ATTACHMENTS = path.join(AGENT_HOME, 'chat-attachments')
 const RENDERER_DIR = path.resolve(__dirname, '..', 'src', 'renderer')
 const UI_BUILD = require('../src/main/agent/ui-build').uiBuild(RENDERER_DIR)
 const MIME = {
@@ -177,6 +179,8 @@ async function shutdown() {
 }
 
 function broadcast(event) {
+  if (Array.isArray(event.messages)) event = { ...event, messages: chatAttachments.displayMessages(event.messages) }
+  if (event.type === 'user') event = { ...event, text: chatAttachments.displayText(event.text) }
   const payload = 'data: ' + JSON.stringify(event) + '\n\n'
   for (const client of sseClients) {
     if (!writeEvent(client, payload)) sseClients.delete(client)
@@ -508,13 +512,39 @@ async function handleApi(request, response, url) {
     } catch (error) { json(response, /CONFLICT|BUSY|REUSED/.test(error.message) ? 409 : 400, { error: error.message }) }
     return true
   }
+  if (url.pathname === '/api/chat/attachments' && request.method === 'POST') {
+    if (!isLoopbackAddress(request.socket.remoteAddress)) { json(response, 403, { error: 'FORBIDDEN' }); return true }
+    try {
+      const bytes = await chatAttachments.readUpload(request)
+      json(response, 201, await chatAttachments.upload(CHAT_ATTACHMENTS, 'desktop', url.searchParams.get('name'), bytes))
+    } catch (error) { json(response, error.status || 500, { error: error.status ? error.message : 'ATTACHMENT_UPLOAD_FAILED' }) }
+    return true
+  }
+  const download = /^\/api\/chat\/attachments\/([0-9a-f-]{36})$/.exec(url.pathname)
+  if (download && request.method === 'GET') {
+    if (!isLoopbackAddress(request.socket.remoteAddress)) { json(response, 403, { error: 'FORBIDDEN' }); return true }
+    try {
+      const attachment = await chatAttachments.file(CHAT_ATTACHMENTS, 'desktop', download[1])
+      if (url.searchParams.get('native') === '1') {
+        json(response, 200, { path: attachment.path })
+        return true
+      }
+      const stat = await fs.promises.stat(attachment.path)
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': stat.size, 'cache-control': 'no-store', 'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(attachment.name) })
+      const input = fs.createReadStream(attachment.path)
+      input.on('error', () => response.destroy())
+      response.on('close', () => input.destroy())
+      input.pipe(response)
+    } catch (error) { json(response, error.status || 500, { error: error.status ? error.message : 'ATTACHMENT_DOWNLOAD_FAILED' }) }
+    return true
+  }
   if (request.method === 'POST' && ['/api/chat/conversation', '/api/chat/steer'].includes(url.pathname)) {
     const body = await readBodyLimit(request, 128 * 1024)
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
     const value = url.pathname.endsWith('/steer')
       ? { accepted: Boolean(sessionId) && pool.steer(sessionId, body.text) }
       : sessionId ? pool.conversation(sessionId) : null
-    json(response, 200, value)
+    json(response, 200, value && Array.isArray(value.messages) ? { ...value, messages: chatAttachments.displayMessages(value.messages) } : value)
     return true
   }
   if (url.pathname === '/api/chat' && request.method === 'POST') {
@@ -555,7 +585,10 @@ async function handleApi(request, response, url) {
         workspacePath = resolved
       }
     }
-    pool.run(sessionId, text, history, images.length > 0 ? images : undefined, memory, undefined, undefined, undefined, uiCapabilities, workspacePath)
+    let modelText
+    try { modelText = await chatAttachments.modelText(CHAT_ATTACHMENTS, 'desktop', text) }
+    catch (error) { json(response, error.status || 500, { error: error.status ? error.message : 'ATTACHMENT_READ_FAILED' }); return true }
+    pool.run(sessionId, modelText, history, images.length > 0 ? images : undefined, memory, undefined, undefined, undefined, uiCapabilities, workspacePath)
       .catch((error) => broadcast(pool.tag(sessionId, { type: 'error', message: error.message })))
     json(response, 202, { ok: true, sessionId: sessionId })
     return true

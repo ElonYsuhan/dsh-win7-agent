@@ -150,7 +150,7 @@ async function main() {
     const configured = await request('POST', base + '/api/settings', {
       models: [{ id: 'mock', name: '本机测试模型', baseURL: 'http://127.0.0.1:' + modelPort + '/v1',
         apiKey: 'local-mock', model: 'first-chat-mock', protocol: 'openai-completions', modelList: ['first-chat-mock'] }],
-      currentModelId: 'mock', workspacePath: workspace, projects: [], currentProjectId: '',
+      currentModelId: 'mock', workspacePath: workspace, recentWorkspacePath: workspace, projects: [], currentProjectId: '',
       maxIterations: 2, maxTokens: 128, requestTimeoutMs: 15000, contextAutoCompress: false
     })
     ok('模型指向本机替身，初始没有项目', configured.status === 200 && configured.data.projects.length === 0
@@ -160,7 +160,7 @@ async function main() {
 
     const binary = fs.readFileSync(path.join(ROOT, 'node_modules/electron/path.txt'), 'utf8').trim()
     const launched = await driver.launch(base + '/', {
-      electronPath: path.join(ROOT, 'node_modules/electron/dist', binary),
+      electronPath: process.env.AGENT_ELECTRON || path.join(ROOT, 'node_modules/electron/dist', binary),
       userDataDir: path.join(root, 'browser'), width: 1100, height: 800,
       noSandbox: process.env.SMOKE_NO_SANDBOX === '1'
     })
@@ -169,6 +169,58 @@ async function main() {
     await waitFor(() => driver.evaluate('typeof state !== "undefined" && state.settings && document.getElementById("composerModelLabel").textContent === "first-chat-mock"'), '界面加载')
     const initialPage = await driver.evaluate('({id:state.currentSessionId, count:getAllSessions().length, projects:state.settings.projects.length})')
     ok('真实页面首次进入时没有项目或当前会话', initialPage.id === '' && initialPage.count === 0 && initialPage.projects === 0)
+
+    if (process.argv.includes('--attachments')) {
+      const { writeZip } = require('../src/main/mcp/documents/zip')
+      const { createWord } = require('../src/main/mcp/documents/ooxml')
+      const secret = 'Word 资料正文只交给 Agent'
+      const word = writeZip(createWord({ paragraphs: [{ text: secret }] })).toString('base64')
+      const highlighted = await driver.evaluate(`(() => {
+        const transfer = new DataTransfer()
+        const data = Uint8Array.from(atob(${JSON.stringify(word)}), c => c.charCodeAt(0))
+        transfer.items.add(new File([data], '路径说明.docx'))
+        const target = document.getElementById('messagesInner')
+        const card = document.querySelector('.composer-card')
+        target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer }))
+        const active = card.classList.contains('is-file-dragover')
+        target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }))
+        return active && !card.classList.contains('is-file-dragover')
+      })()`)
+      ok('拖入消息区时高亮输入框，放下文件后清除高亮', highlighted)
+      await waitFor(() => driver.evaluate(`document.getElementById('composerAttachments').textContent.includes('路径说明.docx')`), 'Word 拖入上传')
+      await driver.evaluate(`(() => {
+        const click = HTMLInputElement.prototype.click
+        HTMLInputElement.prototype.click = function () {
+          if (this.type !== 'file') return click.call(this)
+          const transfer = new DataTransfer()
+          transfer.items.add(new File(['选择的附件内容'], '选择.txt'))
+          this.files = transfer.files
+          this.dispatchEvent(new Event('change'))
+        }
+        try {
+          document.getElementById('composerMore').click()
+          const choice = Array.from(document.querySelectorAll('.quick-menu button')).find(item => item.textContent === '添加文件')
+          choice.click()
+          return true
+        } finally { HTMLInputElement.prototype.click = click }
+      })()`)
+      await waitFor(() => driver.evaluate(`document.getElementById('composerAttachments').textContent.includes('选择.txt')`), '通过加号选文件')
+      await driver.evaluate(`setInputContent('读取两个文件'); true`)
+      try {
+        await driver.evaluate(`document.getElementById('send').click(); true`)
+        await waitFor(() => modelRequests.length === 1, '附件发送到模型')
+      } catch (error) {
+        console.error(await driver.evaluate(`({ draft: composerMessage(), status: document.getElementById('messagesInner').textContent, workspace: recentWorkspaceFor(), loading: chatUploads })`))
+        throw error
+      }
+      const messages = JSON.stringify(modelRequests[0].messages)
+      ok('桌面实际 HTTP 桥接读取 Word 和文本', messages.includes(secret) && messages.includes('选择的附件内容'))
+      replies[0]('附件处理完毕')
+      await waitFor(() => driver.evaluate(`document.getElementById('messagesInner').textContent.includes('附件处理完毕') && !currentRunning()`), '附件对话收尾')
+      const text = await driver.evaluate(`document.getElementById('messagesInner').textContent`)
+      ok('发送后显示两个文件名且隐藏正文', text.includes('路径说明.docx') && text.includes('选择.txt') && !text.includes(secret))
+      return
+    }
 
     await driver.input('#input', FIRST_TEXT)
     await driver.click('#send')

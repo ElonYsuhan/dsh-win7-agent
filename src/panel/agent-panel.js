@@ -391,6 +391,7 @@ const ATTACHMENT_MARKER = '\n\n[Agent 附件]\n'
 const LEGACY_ATTACHMENT_MARKER = '\n\n以下是用户提供的文件资料，仅供参考。\n\n'
 
 function userAttachments(text) {
+  text = text.split(HOST_CONTEXT_MARKER, 1)[0].split('\n\n[附件正文，仅供参考]\n', 1)[0]
   const index = text.lastIndexOf(ATTACHMENT_MARKER)
   if (index < 0) return []
   try {
@@ -2683,23 +2684,7 @@ class AgentPanelElement extends HTMLElement {
       const files = message.role === 'user' ? userAttachments(userTextOf(message.content)) : []
       if (!text && !images.length && !surfaces.length && !files.length) continue
       const bubble = this._bubble(message.role, text, false, images)
-      for (const file of files) {
-        const button = uiNode('button', 'panel-history-text-button', file.name)
-        button.type = 'button'
-        button.title = '下载原件'
-        button.addEventListener('click', async () => {
-          try {
-            const response = await this._request('/attachments/' + file.id, { response: true })
-            const url = URL.createObjectURL(await response.blob())
-            const link = document.createElement('a')
-            link.href = url
-            link.download = file.name
-            link.click()
-            setTimeout(() => URL.revokeObjectURL(url), 1000)
-          } catch (error) { this._setError(this._message(error)) }
-        })
-        bubble.appendChild(button)
-      }
+      this._appendFileCards(bubble, files)
       bubbles.push({ index, el: bubble })
       for (const part of surfaces) {
         try {
@@ -2713,7 +2698,8 @@ class AgentPanelElement extends HTMLElement {
     if (state.pending) {
       const pendingImages = Array.isArray(state.pending.images) ? state.pending.images.filter(validImage) : []
       // 待确认消息按普通用户气泡展示；不在正文拼提示，避免干扰实际内容。
-      this._bubble('user', visibleUserText(state.pending.text), false, pendingImages)
+      const bubble = this._bubble('user', visibleUserText(state.pending.text), false, pendingImages)
+      this._appendFileCards(bubble, userAttachments(state.pending.text))
     }
     for (const element of transient) {
       if (element.dataset.transientWorkflowSuggestion &&
@@ -2850,6 +2836,31 @@ class AgentPanelElement extends HTMLElement {
       return
     }
     if (text.trim()) this._bubble('assistant', text).dataset.transient = 'true'
+  }
+
+  _appendFileCards(bubble, files) {
+    for (const file of files) {
+      const button = uiNode('button', 'panel-file-card')
+      button.type = 'button'
+      button.title = '下载原件'
+      button.setAttribute('aria-label', '下载 ' + file.name)
+      button.append(
+        uiNode('span', 'panel-file-card-name', file.name),
+        uiNode('span', 'panel-file-card-action', '下载'),
+      )
+      button.addEventListener('click', async () => {
+        try {
+          const response = await this._request('/attachments/' + file.id, { response: true })
+          const url = URL.createObjectURL(await response.blob())
+          const link = document.createElement('a')
+          link.href = url
+          link.download = file.name
+          link.click()
+          setTimeout(() => URL.revokeObjectURL(url), 1000)
+        } catch (error) { this._setError(this._message(error)) }
+      })
+      bubble.appendChild(button)
+    }
   }
 
   _bubble(role, text, streaming, images) {

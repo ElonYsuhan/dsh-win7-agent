@@ -5445,8 +5445,18 @@ function setupComposer() {
   if (not(input)) return
   input.addEventListener('input', autoResizeComposer)
   const fileDrag = event => Array.from(event.dataTransfer?.types || []).includes('Files')
-  document.addEventListener('dragover', event => { if (fileDrag(event)) event.preventDefault() })
+  const composer = input.closest('.composer-card')
+  const highlightDrop = active => composer?.classList.toggle('is-file-dragover', active)
+  document.addEventListener('dragover', event => {
+    if (!fileDrag(event)) return
+    event.preventDefault()
+    highlightDrop(true)
+  })
+  document.addEventListener('dragleave', event => {
+    if (!event.relatedTarget) highlightDrop(false)
+  })
   document.addEventListener('drop', event => {
+    highlightDrop(false)
     if (!fileDrag(event) || event.defaultPrevented) return
     event.preventDefault()
     void addComposerFiles(Array.from(event.dataTransfer.files || []))

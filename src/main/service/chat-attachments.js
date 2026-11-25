@@ -18,6 +18,17 @@ function scopeDir(root, scope) {
   return path.join(root, crypto.createHash('sha256').update(scope).digest('hex'))
 }
 
+async function readUpload(request) {
+  const chunks = []
+  let length = 0
+  for await (const chunk of request) {
+    length += chunk.length
+    if (length <= LIMIT) chunks.push(chunk)
+  }
+  if (length > LIMIT) throw attachError(413, 'ATTACHMENT_TOO_LARGE')
+  return Buffer.concat(chunks)
+}
+
 function refs(text) {
   const index = text.lastIndexOf(MARKER)
   if (index === -1) return []
@@ -96,4 +107,4 @@ function displayMessages(messages) {
   })
 }
 
-module.exports = { LIMIT, upload, file, modelText, displayText, displayMessages }
+module.exports = { LIMIT, upload, file, readUpload, refs, modelText, displayText, displayMessages }

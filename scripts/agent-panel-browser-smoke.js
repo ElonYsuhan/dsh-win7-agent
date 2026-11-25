@@ -355,6 +355,7 @@ async function main() {
       })()`)
       await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-text-attachment')?.textContent.includes('说明.docx')`), 'Word drop outside the composer')
       await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-send').click(); true`)
+      await wait(() => browser.evaluate(`window.__panel.running && Boolean(window.__panel.shadowRoot.querySelector('.panel-bubble.user .panel-file-card'))`), 'file card before completion')
       await wait(() => browser.evaluate(`Boolean(window.__panel.shadowRoot.querySelector('.panel-bubble.assistant.streaming'))`), 'live assistant reply')
       await browser.evaluate(`window.__panel._wakeStream.abort(); true`)
       await wait(() => browser.evaluate(`!window.__panel.running && Boolean(window.__panel.shadowRoot.querySelector('.panel-bubble.user button[title="下载原件"]'))`), 'polling reconnect settles the attachment turn')
@@ -740,7 +741,7 @@ async function main() {
     assert.ok(fileText.includes('table.csv') && !fileText.includes('second,data'))
     assert.ok(!fileText.includes('draft.md'))
     await wait(() => browser.evaluate(`!window.__panel.running && !window.__panel.shadowRoot.querySelectorAll('.panel-text-attachment').length`), 'files cleared after send')
-    assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-bubble.user button[title="下载原件"]')?.textContent`), 'notes.txt')
+    assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-bubble.user .panel-file-card-name')?.textContent`), 'notes.txt')
     await browser.evaluate('window.fetch = window.__realFetch; true')
     console.log('PASS 多文件附件：同批选择、单项移除与实际消息发送')
 

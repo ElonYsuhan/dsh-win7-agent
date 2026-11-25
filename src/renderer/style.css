@@ -1413,6 +1413,10 @@ button.danger:hover:not(:disabled) {
 .composer-card:focus-within {
   box-shadow: none;
 }
+.composer-card.is-file-dragover {
+  outline: 2px dashed var(--focus-ring, var(--accent, currentColor));
+  outline-offset: 2px;
+}
 
 .composer-card textarea {
   width: 100%;

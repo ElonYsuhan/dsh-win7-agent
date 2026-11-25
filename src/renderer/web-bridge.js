@@ -100,6 +100,25 @@
       return state.workspacePath
     },
     saveAsset: (payload) => request('POST', '/api/assets', payload),
+    uploadChatAttachment: async (name, bytes) => {
+      const response = await fetch('/api/chat/attachments?name=' + encodeURIComponent(name), {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: bytes
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'ATTACHMENT_UPLOAD_FAILED')
+      return result
+    },
+    openChatAttachment: async id => {
+      const href = '/api/chat/attachments/' + encodeURIComponent(id)
+      if (nativeShell) {
+        const attachment = await request('GET', href + '?native=1')
+        return nativeShell.openPath(attachment.path)
+      }
+      const link = document.createElement('a')
+      link.href = href
+      link.download = ''
+      link.click()
+    },
     listModels: (payload) => request('POST', '/api/models', payload),
     /* ---- 右侧文件面板（见 server/file-api.js）----
        fsRawUrl 是给 <img> / <iframe> / fetch 直接用的**相对地址**，

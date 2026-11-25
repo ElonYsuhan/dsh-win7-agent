@@ -33,7 +33,7 @@ function withServiceTools(tools, pluginHost) {
   return next
 }
 function problem(code, message) { const error = Error(message); error.status = code; return error }
-function body(req, limit = 131072, raw = false) {
+function body(req, limit = 131072) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0, exceeded = false
     req.on('data', chunk => {
@@ -49,7 +49,6 @@ function body(req, limit = 131072, raw = false) {
     })
     req.on('end', () => {
       if (exceeded) return
-      if (raw) { resolve(Buffer.concat(chunks)); return }
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) }
       catch (_) { reject(problem(400, 'INVALID_JSON')) }
     })
@@ -190,17 +189,20 @@ async function createService(options) {
         // 模型只收到按上下文窗口裁剪后的历史；回传宿主的完成事件必须拼回完整本地历史。
         const index = safe.messages.findIndex(message => message && message.role === 'user' && contentText(message.content) === run.userText)
         const newPart = index >= 0 ? safe.messages.slice(index) : safe.messages.slice(run.trimmedCount || 0)
-        if (index >= 0 && run.displayText !== undefined) {
-          const entry = newPart[0]
+        const userIndex = newPart.findIndex(message => message.role === 'user')
+        if (userIndex >= 0 && run.displayText !== undefined) {
+          const entry = newPart[userIndex]
           const content = Array.isArray(entry.content)
-            ? entry.content.map(part => part.type === 'text' ? { ...part, text: run.displayText } : part)
+            ? entry.content.map(part => part.type === 'text' || part.type === 'input_text' ? { ...part, text: run.displayText } : part)
             : run.displayText
-          newPart[0] = { ...entry, content }
+          newPart[userIndex] = { ...entry, content }
+        } else if (run.displayText && attachments.refs(run.displayText).length) {
+          newPart.unshift({ role: 'user', content: run.displayText })
         }
         safe.messages = run.fullHistory.concat(newPart).filter(item => item.role !== 'system')
       }
       if (safe.failureMessage) {
-        safe.messages = (Array.isArray(safe.messages) ? safe.messages : run.fullHistory.concat({ role: 'user', content: run.userText })).concat({ role: 'assistant', content: safe.failureMessage })
+        safe.messages = (Array.isArray(safe.messages) ? safe.messages : run.fullHistory.concat({ role: 'user', content: run.displayText })).concat({ role: 'assistant', content: safe.failureMessage })
         delete safe.failureMessage
       }
       if (safe.type === 'finished' && safe.execution?.status === 'exhausted' && Array.isArray(safe.messages)) {
@@ -867,7 +869,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       }
       const binding = bindingFor(req, id)
       if (action === '/attachments' && req.method === 'POST') {
-        const uploaded = await attachments.upload(attachmentRoot, id, url.searchParams.get('name'), await body(req, attachments.LIMIT, true))
+        const uploaded = await attachments.upload(attachmentRoot, id, url.searchParams.get('name'), await attachments.readUpload(req))
         json(res, 201, uploaded); return
       }
       const download = /^\/attachments\/([0-9a-f-]{36})$/.exec(action)

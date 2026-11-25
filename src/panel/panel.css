@@ -803,3 +803,21 @@
 
 .panel-text-attachment { display: flex; align-items: center; max-width: 180px; width: auto; padding: 6px 24px 6px 8px; }
 .panel-text-attachment span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel-file-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--ap-field-border);
+  border-radius: 9px;
+  background: var(--ap-panel-2);
+  color: var(--ap-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.panel-file-card:hover { border-color: var(--ap-focus); }
+.panel-file-card-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel-file-card-action { flex-shrink: 0; color: var(--ap-muted); font-size: 12px; }
