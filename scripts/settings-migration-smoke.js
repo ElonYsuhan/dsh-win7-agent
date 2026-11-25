@@ -71,6 +71,8 @@ try {
     const personal = path.join(home, 'personal')
     store.update({ recentWorkspacePath: personal })
     assert(new Store(home).data.recentWorkspacePath === personal, Store.name + ': preserve an explicit non-project workspace')
+    store.update({ recentWorkspacePath: '' })
+    assert(new Store(home).data.recentWorkspacePath === path.join(home, 'chat-workspace'), Store.name + ': empty value resets to the default candidate')
   }
   console.log('settings migration smoke passed, node ' + process.version)
 } finally {

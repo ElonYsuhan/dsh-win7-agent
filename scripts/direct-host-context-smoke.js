@@ -1,0 +1,483 @@
+'use strict'
+// Real loopback direct-host API and model; no user data or business effects.
+const assert = require('assert')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const http = require('http')
+const crypto = require('crypto')
+const { createService } = require('../service')
+function request(port, method, route, token, body) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? '' : JSON.stringify(body)
+    const req = http.request({ hostname: '127.0.0.1', port, path: route, method, agent: false, headers: { origin: 'http://127.0.0.1:8080', authorization: 'Bearer ' + token, ...(data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {}) } }, res => {
+      let text = ''; res.on('data', chunk => { text += chunk }); res.on('end', () => { try { resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }) } catch (error) { reject(error) } })
+    })
+    req.on('error', reject); req.setTimeout(5000, () => req.destroy(Error('FIXTURE_HTTP_TIMEOUT'))); req.end(data)
+  })
+}
+async function main() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-direct-context-'))
+  const key = 'direct-fixture-key-0123456789'
+  let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0
+  const modelBodies = [], hostCalls = [], mcpCalls = [], clients = new Map()
+  const model = http.createServer((req, res) => {
+    let raw = ''; req.on('data', chunk => { raw += chunk }); req.on('end', () => {
+      const body = JSON.parse(raw)
+      if (req.url === '/fixture-mcp') {
+        if (body.id === undefined) { res.writeHead(202); res.end(); return }
+        const result = body.method === 'initialize'
+          ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'workflow-fixture', version: '1.0.0' } }
+          : body.method === 'tools/list' ? { tools: [{ name: 'echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] }
+            : { content: [{ type: 'text', text: 'mcp:' + body.params.arguments.text }] }
+        if (body.method === 'tools/call') mcpCalls.push(body.params)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }))
+        return
+      }
+      modelBodies.push(body)
+      const headless = body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE'))
+      const delta = scenario === 'capabilities' && capabilityCalls++ === 0
+        ? { tool_calls: [{ index: 0, id: 'capability-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_capabilities', arguments: '{}' } }] }
+        : headless ? (body.messages.some(message => message.role === 'tool')
+          ? { content: '{"outcome":"completed","result":"headless-ok"}' }
+          : { tool_calls: [{ index: 0, id: 'headless-host-probe', type: 'function', function: { name: 'host__hesyn__entity_list', arguments: '{}' } }] })
+          : { content: scenario === 'capabilities' ? '当前有 3 项能力。' : '普通回答正常。' }
+      res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n')
+    })
+  })
+  const port = () => service.server.address().port
+  // 模拟一个 HESYN 面板：一条 SSE、自己的上下文、自己的工具结果回传。
+  function connect(id) {
+    return new Promise((resolve, reject) => {
+      const client = { id, stream: null, commands: [], events: [], contextRequests: 0, autoReply: true }
+      const req = http.get({ hostname: '127.0.0.1', port: port(), path: '/api/v1/direct/stream?clientId=' + id, headers: { authorization: 'Bearer ' + key }, agent: false }, res => {
+        if (res.statusCode !== 200) { res.resume(); reject(Error('DIRECT_STREAM_' + res.statusCode)); return }
+        client.stream = req
+        let buffer = ''
+        res.on('error', () => {})
+        res.on('data', chunk => {
+          buffer += chunk
+          let index
+          while ((index = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, index); buffer = buffer.slice(index + 2)
+            const line = frame.split('\n').find(row => row.startsWith('data: ')); if (!line) continue
+            const command = JSON.parse(line.slice(6))
+            client.commands.push(command)
+            if (command.method === 'event') { client.events.push(command.event); continue }
+            // 浏览器宿主只上报上下文，不实现 Node 宿主的 context.get RPC。
+            if (command.method === 'context.get') { client.contextRequests++; continue }
+            if (command.method === 'tools.call') {
+              hostCalls.push({ clientId: id, command })
+              if (!client.autoReply) continue
+              const result = command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
+              request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
+            }
+          }
+        })
+        clients.set(id, client); resolve(client)
+      })
+      req.on('error', reject)
+    })
+  }
+  async function closeClient(client) {
+    client.stream.destroy()
+    clients.delete(client.id)
+    const expected = clients.size
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      const info = await request(port(), 'GET', '/api/v1/direct/info', key)
+      if (info.body && info.body.clients === expected) {
+        assert.strictEqual(service.plugins.requireService('hostConnector').online('hesyn'), expected > 0)
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    throw Error('CLIENT_CLOSE_TIMEOUT')
+  }
+  async function waitFor(check, message, timeout = 4000) {
+    const deadline = Date.now() + timeout
+    while (Date.now() < deadline) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 20)) }
+    throw Error('TIMEOUT: ' + message)
+  }
+  async function send(route, token, id, text = '现在有多少个能力', images, history, capabilities) {
+    const response = await request(port(), 'POST', route + '/messages', token, { text, requestId: id, ...(images ? { images } : {}), ...(history ? { history } : {}), ...(capabilities ? { rendererCapabilities: capabilities } : {}) })
+    assert.strictEqual(response.status, 202, JSON.stringify(response.body))
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      const result = await request(port(), 'GET', route + '/events?after=0', token)
+      const finished = result.body.events.map(row => row.event).find(event => event.type === 'finished' && event.requestId === id)
+      if (finished) return finished
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    throw Error('DIRECT_MESSAGE_STALLED: model requests=' + modelBodies.length)
+  }
+  async function openSession(projectId) {
+    const created = await request(port(), 'POST', '/api/v1/direct/session', key, projectId ? { projectId } : {})
+    assert.strictEqual(created.status, 201, JSON.stringify(created.body))
+    const route = '/api/v1/sessions/' + created.body.sessionId
+    const launched = await request(port(), 'POST', route + '/panel-token', key, { credential: created.body.credential })
+    assert.strictEqual(launched.status, 200, JSON.stringify(launched.body))
+    return { sessionId: created.body.sessionId, route, token: launched.body.token }
+  }
+  let panelA, clientA, panelB, clientB
+  try {
+    await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
+    service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key } })
+    service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4 })
+    async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, marker }) }
+
+    clientA = await connect(clientId)
+    assert.strictEqual((await context('project-a', 'first-context')).status, 200)
+    panelA = await openSession('project-a')
+    let first = await send(panelA.route, panelA.token, 'direct_context_first')
+    assert.notStrictEqual(first.failed, true); assert(first.messages.some(m => m.role === 'assistant' && m.content === '普通回答正常。'))
+    assert.strictEqual(clientA.contextRequests, 0); assert.strictEqual(modelBodies.length, 1)
+    assert(modelBodies[0].messages.some(m => m.role === 'user' && m.content.includes('first-context')))
+    console.log('PASS published direct context permits ordinary answers without a context.get RPC')
+
+    const before = modelBodies.length
+    await request(port(), 'POST', '/api/v1/direct/context', key, { clientId, active: false })
+    const missing = await send(panelA.route, panelA.token, 'direct_context_missing')
+    assert.strictEqual(missing.failed, true); assert(missing.messages.some(m => String(m.content).includes('HOST_CONTEXT_UNAVAILABLE'))); assert.strictEqual(modelBodies.length, before)
+    assert.strictEqual((await context('project-b', 'wrong-project')).status, 200)
+    const mismatch = await send(panelA.route, panelA.token, 'direct_context_mismatch')
+    assert.strictEqual(mismatch.failed, true); assert(mismatch.messages.some(m => String(m.content).includes('HOST_SESSION_PROJECT_MISMATCH'))); assert.strictEqual(modelBodies.length, before)
+    console.log('PASS missing context and project mismatch fail closed immediately, without model or tool effects')
+
+    assert.strictEqual((await context('project-a', 'fresh-context')).status, 200)
+    scenario = 'capabilities'
+    const capability = await send(panelA.route, panelA.token, 'direct_context_capabilities')
+    assert.notStrictEqual(capability.failed, true); assert(capability.messages.some(m => m.role === 'assistant' && m.content === '当前有 3 项能力。'))
+    assert.strictEqual(hostCalls.length, 1); assert.strictEqual(hostCalls[0].command.tool, 'hesyn_capabilities'); assert.strictEqual(clientA.contextRequests, 0)
+    assert(modelBodies[before].messages.some(m => m.role === 'user' && m.content.includes('fresh-context')))
+    console.log('PASS refreshed context and real direct SSE capability call produce a normal final answer')
+
+    const oldOwner = clientId
+    await closeClient(clientA)
+    clientId = crypto.randomUUID(); clientA = await connect(clientId); scenario = 'plain'
+    const reconnectBefore = modelBodies.length
+    const stale = await send(panelA.route, panelA.token, 'direct_context_reconnect')
+    assert.strictEqual(stale.failed, true); assert(stale.messages.some(m => String(m.content).includes('HOST_CONTEXT_UNAVAILABLE'))); assert.strictEqual(modelBodies.length, reconnectBefore)
+    assert.strictEqual((await context('project-a', 'stale-owner', oldOwner)).status, 409)
+    assert.strictEqual((await context('project-a', 'reconnected-context')).status, 200)
+    assert.notStrictEqual((await send(panelA.route, panelA.token, 'direct_context_recovered')).failed, true)
+    assert(modelBodies[reconnectBefore].messages.some(m => m.role === 'user' && m.content.includes('reconnected-context')))
+    console.log('PASS reconnect clears old context; stale owners are rejected and fresh context restores the session')
+
+    // 图片：data URL 作为 vision 输入转发，完成事件保留图片段；非法图片和超量图片明确拒绝。
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+    const imageMark = modelBodies.length
+    const withImage = await send(panelA.route, panelA.token, 'direct_image_message', '看这张图', [png])
+    assert.notStrictEqual(withImage.failed, true)
+    const hasImagePart = content => Array.isArray(content) && content.some(part => part && ((part.type === 'image_url' && part.image_url && part.image_url.url === png) || (part.type === 'image' && part.dataUrl === png)))
+    assert(withImage.messages.some(m => m.role === 'user' && hasImagePart(m.content)))
+    assert(modelBodies[imageMark].messages.some(m => hasImagePart(m.content) && m.content.some(part => part && part.type === 'image_url')))
+    const imageOnly = await send(panelA.route, panelA.token, 'direct_image_only', '', [png])
+    assert.notStrictEqual(imageOnly.failed, true)
+    assert(imageOnly.messages.some(m => m.role === 'user' && hasImagePart(m.content)))
+    const historyMark = modelBodies.length
+    assert.notStrictEqual((await send(panelA.route, panelA.token, 'direct_image_history', '继续', undefined, imageOnly.messages)).failed, true)
+    assert(modelBodies[historyMark].messages.some(m => hasImagePart(m.content) && m.content.some(part => part && part.type === 'image_url')), 'history images must stay visible to the model')
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/messages', panelA.token, { text: 'x', requestId: 'direct_image_invalid', images: ['data:text/plain;base64,eA=='] })).status, 400)
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/messages', panelA.token, { text: 'x', requestId: 'direct_image_many', images: [png, png, png, png, png] })).status, 400)
+    console.log('PASS image data URLs reach the model, survive the finished event and invalid images are rejected')
+
+    // 生成式 UI：面板声明渲染能力后 Agent 获得 render_ui；非法能力与越权 UI 请求被拒。
+    const capabilities = require('../src/main/contracts/generative-ui').capabilities()
+    const bindingTools = service.repo.data.sessions[panelA.sessionId] && service.repo.data.sessions[panelA.sessionId].tools
+    assert(bindingTools && bindingTools.render_ui, 'service session must allow render_ui')
+    assert(bindingTools && bindingTools.workflow_run, 'service session must allow workflow_run')
+    // 独立 Service 默认不加载 memory-store；共享宿主（桌面内置 Service）下才会暴露成长包工具。
+    if (service.plugins.tools.get('memory_search')) assert(bindingTools && bindingTools.memory_search && bindingTools.memory_remember, 'service session must allow growth-package memory tools')
+    const uiMark = modelBodies.length
+    assert.notStrictEqual((await send(panelA.route, panelA.token, 'direct_ui_capabilities', '画一张图', undefined, undefined, capabilities)).failed, true)
+    assert(modelBodies[uiMark].messages.some(m => m.role === 'system' && String(m.content).includes('render_ui')))
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/messages', panelA.token, { text: 'x', requestId: 'direct_ui_invalid', rendererCapabilities: 'nope' })).status, 400)
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/ui', panelA.token, { action: 'read', request: { sessionId: 'other' } })).status, 400)
+    const workflowList = await request(port(), 'GET', panelA.route + '/workflows', panelA.token)
+    assert.strictEqual(workflowList.status, 200, JSON.stringify(workflowList.body))
+    assert(Array.isArray(workflowList.body.workflows) && Array.isArray(workflowList.body.runs))
+    // 宿主能力网关：hostApi 随上下文下发，会话级接口直接发现并调用能力。
+    const hostApiCalls = []
+    let hostApiOperation = null, rejectOperation = null
+    const hostServer = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'GET' && url.pathname === '/api/v1/host/capabilities') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ capabilities: [{ id: 'scene.read', hostName: 'scene_read' }] }))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/api/v1/host/sessions/host-session/operations') {
+        let raw = ''
+        req.on('data', chunk => { raw += chunk })
+        req.on('end', () => {
+          const parsed = JSON.parse(raw)
+          hostApiCalls.push(parsed)
+          hostApiOperation = parsed.operationId
+          if (parsed.capabilityId === 'scene.reject') rejectOperation = parsed.operationId
+          res.writeHead(202, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ operationId: parsed.operationId, status: 'running' }))
+        })
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/api/v1/host/operations/' + hostApiOperation) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(hostApiOperation === rejectOperation
+          ? { operationId: hostApiOperation, status: 'rejected', receipt: { error: '参数校验失败' } }
+          : { operationId: hostApiOperation, status: 'succeeded', receipt: { revision: 2 } }))
+        return
+      }
+      res.writeHead(404); res.end('{}')
+    })
+    await new Promise(resolve => hostServer.listen(0, '127.0.0.1', resolve))
+    const hostBase = 'http://127.0.0.1:' + hostServer.address().port
+    const hostApi = { baseUrl: hostBase, sessionId: 'host-session', projectId: 'host-project', token: 'token-12345678' }
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, { clientId, sceneId: 'project-a', hostApi: { baseUrl: 'ftp://x' } })).status, 400)
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, { clientId, sceneId: 'project-a', hostApi })).status, 200)
+    const hostCapabilities = await request(port(), 'GET', panelA.route + '/host/capabilities', panelA.token)
+    assert.strictEqual(hostCapabilities.status, 200, JSON.stringify(hostCapabilities.body))
+    assert.strictEqual(hostCapabilities.body.capabilities[0].hostName, 'scene_read')
+    const hostCall = await request(port(), 'POST', panelA.route + '/host/call', panelA.token, { capabilityId: 'scene.read', input: { limit: 1 }, confirmed: true })
+    assert.strictEqual(hostCall.status, 200, JSON.stringify(hostCall.body))
+    assert.strictEqual(hostCall.body.status, 'succeeded')
+    assert.strictEqual(hostApiCalls.length, 1)
+    assert.strictEqual(hostApiCalls[0].capabilityId, 'scene.read')
+    // 流程节点/Agent 工具走同一网关：tool 执行使用会话绑定的 hostApi。
+    const hostTool = service.plugins.tools.get('hesyn_host_call')
+    assert(hostTool, 'service host-api tool must be registered')
+    const toolOutput = JSON.parse(await hostTool.execute({ capabilityId: 'scene.read', input: { limit: 2 }, confirmed: true }, { agent: { serviceBinding: { id: panelA.sessionId } } }))
+    assert.strictEqual(toolOutput.status, 'succeeded')
+    assert.strictEqual(hostApiCalls.length, 2)
+    assert.strictEqual(hostApiCalls[1].capabilityId, 'scene.read')
+    await assert.rejects(hostTool.execute({ capabilityId: 'scene.reject' }, { agent: { serviceBinding: { id: panelA.sessionId } } }), /HOST_API_CALL_REJECTED: 参数校验失败/)
+    // 全流程：真实工作流引擎的 tool 节点经 hostApi 网关完成场景能力调用。
+    const httpWorkflows = service.plugins.get('workflows')
+    const httpGraph = httpWorkflows.save({
+      name: '能力网关搭建',
+      nodes: [
+        { id: 'start', type: 'start', title: '开始', pos: [40, 120] },
+        { id: 'build', type: 'tool', title: '调用能力', pos: [200, 120], tool: { name: 'hesyn_host_call', permission: 'workspace', arguments: { capabilityId: 'scene.entity.create', input: { name: '测试实体' }, confirmed: true } }, agent: { timeoutMs: 60000 } },
+        { id: 'end', type: 'end', title: '结束', pos: [360, 120] }
+      ],
+      edges: [{ from: 'start', to: 'build' }, { from: 'build', to: 'end' }]
+    })
+    const httpRun = httpWorkflows.runForSession({ id: httpGraph.id, confirmed: true }, service.repo.data.sessions[panelA.sessionId])
+    await waitFor(() => ['succeeded', 'failed', 'cancelled'].includes(httpWorkflows.detail({ id: httpRun.id }).status), 'workflow http capability run', 15000)
+    const httpDetail = httpWorkflows.detail({ id: httpRun.id })
+    assert.strictEqual(httpDetail.status, 'succeeded', httpDetail.error || JSON.stringify(httpDetail.steps))
+    assert.strictEqual(hostApiCalls.length, 4)
+    assert.strictEqual(hostApiCalls[3].capabilityId, 'scene.entity.create')
+    console.log('PASS workflow tool node invokes HESYN capability gateway over HTTP with session hostApi')
+    await new Promise(resolve => hostServer.close(resolve))
+    console.log('PASS hostApi from direct context drives capability discovery and operation polling')
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: 'demo' })).status, 400)
+    console.log('PASS renderer capabilities reach the agent, render_ui is allowed and invalid UI requests are rejected')
+    console.log('PASS workflow list is exposed to the panel and starting a run requires explicit confirmation')
+
+    // ---- 多面板同时在线：各自连接、上下文与项目隔离 ----
+    const clientBId = crypto.randomUUID()
+    clientB = await connect(clientBId)
+    const info = await request(port(), 'GET', '/api/v1/direct/info', key)
+    assert.strictEqual(info.status, 200); assert.strictEqual(info.body.clients, 2); assert.strictEqual(info.body.online, true)
+    assert.strictEqual((await context('project-b', 'client-b-context', clientBId)).status, 200)
+    panelB = await openSession('project-b')
+    const workflowService = service.plugins.requireService('workflows')
+    const workflow = workflowService.save({ name: '会话隔离验证', version: 2,
+      nodes: [{ id: 'start', type: 'start' }, { id: 'human', type: 'human' }, { id: 'end', type: 'end' }],
+      edges: [{ from: 'start', to: 'human' }, { from: 'human', to: 'end' }] })
+    const startedRun = await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: workflow.id, confirmed: true })
+    assert.strictEqual(startedRun.status, 201, JSON.stringify(startedRun.body))
+    const workflowRoute = '/workflows/runs/' + startedRun.body.runId
+    const workflowSnapshot = await request(port(), 'GET', panelA.route, panelA.token)
+    assert.strictEqual(workflowSnapshot.body.workflowRun.runId, startedRun.body.runId)
+    assert.strictEqual((await request(port(), 'GET', panelB.route, panelB.token)).body.workflowRun, null)
+    assert.strictEqual((await request(port(), 'GET', panelB.route + workflowRoute, panelB.token)).status, 404)
+    assert.strictEqual((await request(port(), 'POST', panelB.route + workflowRoute + '/stop', panelB.token, {})).status, 404)
+    assert.strictEqual((await request(port(), 'POST', panelB.route + workflowRoute + '/submit', panelB.token, {})).status, 404)
+    assert.strictEqual((await request(port(), 'GET', panelB.route + workflowRoute + '/artifact?id=end', panelB.token)).status, 404)
+    assert.strictEqual((await request(port(), 'GET', panelA.route + workflowRoute, panelA.token)).status, 200)
+    const fixtureUrl = 'http://127.0.0.1:' + model.address().port
+    service.plugins.options.settings.update({ mcpServers: [{ name: 'workflow_fixture', transport: 'http', url: fixtureUrl + '/fixture-mcp', permission: 'read' }] })
+    await service.plugins.requireService('mcp').reload()
+    const toolName = 'host__hesyn__entity_list', mcpName = 'mcp__workflow_fixture__echo'
+    const capabilityCatalog = (await request(port(), 'GET', panelA.route + '/workflows', panelA.token)).body.capabilities
+    assert(capabilityCatalog.tools.some(tool => tool.name === toolName))
+    assert(capabilityCatalog.tools.some(tool => tool.name === mcpName), JSON.stringify(service.plugins.requireService('mcp').status()))
+    const skill = '01-app-builtin/workflow-process-designer'
+    assert(capabilityCatalog.skills.some(item => item.id === skill))
+    const nodes = [
+      { id: 'start', type: 'start' },
+      { id: 'fixed', type: 'tool', pos: [340, 120], tool: { name: toolName, arguments: {}, permission: 'readonly' } },
+      { id: 'agent', type: 'agent', text: 'HEADLESS_WORKFLOW_FIXTURE', skills: [skill], agent: { tools: [toolName] } },
+      { id: 'mcp', type: 'tool', tool: { name: mcpName, arguments: { text: 'workflow-output' }, permission: 'readonly' } },
+      { id: 'end', type: 'end', deliverable: { format: 'text', name: '验证结论' } }
+    ]
+    const draftRoute = panelA.route + '/workflows/drafts'
+    const createdDraft = await request(port(), 'POST', draftRoute, panelA.token, { name: '宿主节点验证', version: 2, nodes,
+      edges: nodes.slice(1).map((node, index) => ({ from: nodes[index].id, to: node.id })) })
+    assert.strictEqual(createdDraft.status, 201, JSON.stringify(createdDraft.body))
+    const definition = createdDraft.body.definition
+    const draftId = definition.id
+    assert.strictEqual((await request(port(), 'GET', panelB.route + '/workflows/drafts/' + draftId, panelB.token)).status, 404)
+    assert(!(await request(port(), 'GET', panelB.route + '/workflows', panelB.token)).body.workflows.some(item => item.id === draftId))
+    const edited = { ...definition, description: '修订时保留原有布局', nodes: definition.nodes.map(({ pos, ...node }) => node) }
+    const savedDraft = await request(port(), 'PUT', draftRoute + '/' + draftId, panelA.token, edited)
+    assert.strictEqual(savedDraft.status, 200, JSON.stringify(savedDraft.body))
+    assert.deepStrictEqual(savedDraft.body.definition.nodes[1].pos, [340, 120])
+    assert.strictEqual((await request(port(), 'PUT', draftRoute + '/' + draftId, panelA.token, edited)).status, 409)
+    const workflowBefore = hostCalls.length
+    const remoteRun = await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: draftId, confirmed: true })
+    assert.strictEqual(remoteRun.status, 201, JSON.stringify(remoteRun.body))
+    const id = remoteRun.body.runId
+    await waitFor(() => ['succeeded', 'failed', 'waiting'].includes(workflowService.detail({ id }).status), 'remote Tool, Agent and MCP nodes', 12000)
+    const detail = workflowService.detail({ id })
+    assert.strictEqual(detail.status, 'succeeded', JSON.stringify(detail.steps.map(({ id, status, error, waitReason }) => ({ id, status, error, waitReason }))))
+    const routed = hostCalls.slice(workflowBefore)
+    assert.strictEqual(routed.length, 2)
+    assert(routed.every(call => call.clientId === clientId && call.command.sessionId === panelA.sessionId && call.command.tool === 'entity_list'))
+    assert(modelBodies.some(body => body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE') && message.content.includes('workflow-process-designer'))))
+    assert.strictEqual(mcpCalls.length, 1)
+    const delivered = detail.deliverables.find(item => item.status === 'delivered')
+    assert(delivered)
+    const content = await request(port(), 'GET', panelA.route + '/workflows/runs/' + id + '/artifact?id=' + delivered.id, panelA.token)
+    assert(Buffer.from(content.body.bytes, 'base64').toString('utf8').includes('mcp:workflow-output'))
+    assert.strictEqual((await context('project-b', 'changed-project')).status, 200)
+    const callsBeforeMismatch = hostCalls.length
+    const wrongProject = await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: draftId, confirmed: true })
+    assert.strictEqual(wrongProject.status, 400)
+    assert.strictEqual(hostCalls.length, callsBeforeMismatch)
+    assert.strictEqual((await context('project-a', 'reconnected-context')).status, 200)
+    const writeNodes = [
+      { id: 'start', type: 'start' },
+      { id: 'create', type: 'tool', tool: { name: 'host__hesyn__entity_create', permission: 'workspace', arguments: { resourceId: 'isolated-fixture', point: {} } } },
+      { id: 'capability', type: 'tool', tool: { name: 'host__hesyn__hesyn_call', permission: 'workspace', arguments: { capabilityId: 'fixture.write', input: {} } } },
+      { id: 'end', type: 'end' }
+    ]
+    const writeDraft = await request(port(), 'POST', draftRoute, panelA.token, { name: '宿主写入审批', version: 2, nodes: writeNodes,
+      edges: writeNodes.slice(1).map((node, index) => ({ from: writeNodes[index].id, to: node.id })) })
+    assert.strictEqual(writeDraft.status, 201, JSON.stringify(writeDraft.body))
+    const writesBefore = hostCalls.length
+    const writeRun = await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: writeDraft.body.definition.id, confirmed: true })
+    assert.strictEqual(writeRun.status, 201, JSON.stringify(writeRun.body))
+    const approvalsRoute = panelA.route + '/approvals'
+    async function pendingWorkflowApproval() {
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline) {
+        const result = await request(port(), 'GET', approvalsRoute, panelA.token)
+        const approval = result.body.approvals.find(item => item.workflow)
+        if (approval) return approval
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      throw Error('Workflow write approval did not reach the session')
+    }
+    for (let step = 0; step < 2; step++) {
+      const approval = await pendingWorkflowApproval()
+      assert.strictEqual(hostCalls.length, writesBefore + step, 'the host must not receive any call before explicit approval')
+      const decision = await request(port(), 'POST', approvalsRoute + '/' + approval.id, panelA.token, { approved: true, remember: 'session' })
+      assert.strictEqual(decision.status, 200)
+      assert.strictEqual(decision.body.remember, undefined, 'workflow approval must never grant the whole session')
+    }
+    await waitFor(() => workflowService.detail({ id: writeRun.body.runId }).status === 'succeeded', 'approved remote writes')
+    assert.deepStrictEqual(hostCalls.slice(writesBefore).map(call => [call.clientId, call.command.tool]), [
+      [clientId, 'entity_create'], [clientId, 'hesyn_call']
+    ])
+    console.log('PASS remote Host writes and generic Host capability calls require and receive individual approvals')
+    console.log('PASS scoped draft revisions, real SSE tool/Agent calls, bound skill, MCP, delivery and project switch rejection')
+    // 各自消息只带自己的上下文，不串用另一个面板的项目快照。
+    let mark = modelBodies.length
+    await send(panelA.route, panelA.token, 'multi_message_a')
+    assert(modelBodies[mark].messages.some(m => m.role === 'user' && m.content.includes('reconnected-context')))
+    assert(!modelBodies[mark].messages.some(m => m.role === 'user' && m.content.includes('client-b-context')))
+    mark = modelBodies.length
+    await send(panelB.route, panelB.token, 'multi_message_b')
+    assert(modelBodies[mark].messages.some(m => m.role === 'user' && m.content.includes('client-b-context')))
+    assert(!modelBodies[mark].messages.some(m => m.role === 'user' && m.content.includes('reconnected-context')))
+    console.log('PASS two panels stay connected with isolated project context')
+
+    // 宿主取票前会刷新本页上下文：会话必须绑定刚上报上下文的面板，而不是最后打开的页面。
+    assert.strictEqual((await context('project-a', 'panel-a-refresh-before-ticket')).status, 200)
+    const latestSession = await request(port(), 'POST', '/api/v1/direct/session', key, {})
+    assert.strictEqual(latestSession.status, 201, JSON.stringify(latestSession.body))
+    const latestRoute = '/api/v1/sessions/' + latestSession.body.sessionId
+    const latestToken = (await request(port(), 'POST', latestRoute + '/panel-token', key, { credential: latestSession.body.credential })).body.token
+    const latestReply = await send(latestRoute, latestToken, 'multi_newest_session')
+    assert.notStrictEqual(latestReply.failed, true)
+    assert(modelBodies[modelBodies.length - 1].messages.some(m => m.role === 'user' && m.content.includes('panel-a-refresh-before-ticket')))
+    console.log('PASS session creation follows the panel that just refreshed its context, so each page binds independently')
+
+    // 工具调用只下发到会话所属面板；其他面板不能代答结果，也收不到该会话的事件。
+    capabilityCalls = 0; scenario = 'capabilities'; clientA.autoReply = false
+    const firstPendingCall = hostCalls.length
+    let toolRun = null
+    try {
+      toolRun = send(panelA.route, panelA.token, 'multi_tool_a')
+      await waitFor(() => hostCalls.slice(firstPendingCall).some(item => item.clientId === clientId && item.command.sessionId === panelA.sessionId), 'tool call routed to owning panel')
+      const call = hostCalls.filter(item => item.command.sessionId === panelA.sessionId).pop().command
+      assert(!hostCalls.some(item => item.clientId === clientBId && item.command.id === call.id))
+      const forged = await request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: clientBId, protocolVersion: 1, id: call.id, status: 'succeeded', result: { capabilities: [] } })
+      assert.strictEqual(forged.status, 409); assert.strictEqual(forged.body.error, 'HOST_RESULT_UNKNOWN')
+      const envelope = { clientId, protocolVersion: 1, id: call.id, status: 'succeeded' }
+      const oversized = await request(port(), 'POST', '/api/v1/direct/tool-result', key, {
+        ...envelope, result: { file: { base64: 'A'.repeat(8 * 1024 * 1024) } }
+      })
+      assert.strictEqual(oversized.status, 413)
+      assert.strictEqual(oversized.body.error, 'BODY_TOO_LARGE')
+      const accepted = await request(port(), 'POST', '/api/v1/direct/tool-result', key, {
+        ...envelope,
+        result: {
+          capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }],
+          file: { name: 'scene.jpg', mimeType: 'image/jpeg', base64: 'A'.repeat(150000) }
+        }
+      })
+      assert.strictEqual(accepted.status, 200, JSON.stringify(accepted.body))
+      assert.notStrictEqual((await toolRun).failed, true)
+    } finally {
+      clientA.autoReply = true
+      if (toolRun) await toolRun.catch(() => {})
+    }
+    assert(clientA.events.some(event => event.sessionId === panelA.sessionId))
+    assert(!clientB.events.some(event => event.sessionId === panelA.sessionId))
+    console.log('PASS tool calls and tool events stay on the owning panel')
+
+    // 面板断开只影响自己的会话；另一个面板的项目不受牵连。
+    clientA.autoReply = false
+    const beforeDisconnect = hostCalls.length
+    const interrupted = await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: draftId, confirmed: true })
+    assert.strictEqual(interrupted.status, 201)
+    await waitFor(() => hostCalls.length === beforeDisconnect + 1, 'workflow tool call pending in disconnected client')
+    await closeClient(clientA)
+    await waitFor(() => workflowService.detail({ id: interrupted.body.runId }).status === 'failed', 'disconnected workflow stops without replay')
+    const interruptedDetail = workflowService.detail({ id: interrupted.body.runId })
+    assert(interruptedDetail.steps.find(step => step.id === 'fixed').error.includes('HOST_RESULT_UNCERTAIN'))
+    assert.strictEqual(hostCalls.length, beforeDisconnect + 1)
+    assert.strictEqual(workflowService.detail({ id: interrupted.body.runId }).steps.find(step => step.id === 'agent').status, 'skipped')
+    const orphan = await send(panelA.route, panelA.token, 'multi_message_orphan')
+    assert.strictEqual(orphan.failed, true); assert(orphan.messages.some(m => String(m.content).includes('HOST_CONTEXT_UNAVAILABLE')))
+    assert.notStrictEqual((await send(panelB.route, panelB.token, 'multi_message_b_after_a')).failed, true)
+    const one = await request(port(), 'GET', '/api/v1/direct/info', key)
+    assert.strictEqual(one.body.clients, 1)
+    console.log('PASS disconnecting one panel leaves the other panel working')
+
+    // 面板换新 clientId 重连后，同一项目回来自动接回原会话；其他项目仍是另一个面板。
+    clientId = crypto.randomUUID(); clientA = await connect(clientId)
+    assert.strictEqual((await context('project-a', 'panel-a-reconnected')).status, 200)
+    const resumed = await send(panelA.route, panelA.token, 'multi_message_resumed')
+    assert.notStrictEqual(resumed.failed, true)
+    assert(modelBodies[modelBodies.length - 1].messages.some(m => m.role === 'user' && m.content.includes('panel-a-reconnected')))
+    assert.notStrictEqual((await send(panelB.route, panelB.token, 'multi_message_b_after_reconnect')).failed, true)
+    // 第三个面板可以继续加入，不会被前两个挡住。
+    const clientCId = crypto.randomUUID(); const clientC = await connect(clientCId)
+    const three = await request(port(), 'GET', '/api/v1/direct/info', key)
+    assert.strictEqual(three.body.clients, 3)
+    await closeClient(clientC)
+    console.log('PASS reconnected panel resumes its project and further panels can join')
+  } finally {
+    if (clientA) clientA.stream.destroy()
+    if (clientB) clientB.stream.destroy()
+    if (service) await service.close()
+    await new Promise(resolve => model.close(resolve))
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1 })

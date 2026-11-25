@@ -272,6 +272,27 @@ async function main() {
         await launcher.stop()
         assert(!host.closed && !host.get('hostConnector'))
       }
+      // 默认面向局域网：有私有 IPv4 时监听全网卡并用局域网地址生成连接地址。
+      const lanIps = Object.values(os.networkInterfaces()).flat()
+        .filter(info => info && info.family === 'IPv4' && !info.internal)
+        .map(info => info.address)
+        .filter(ip => /^192\.168\./.test(ip) || /^10\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip))
+        .sort((left, right) => (left.startsWith('192.168.') ? 0 : left.startsWith('10.') ? 1 : 2) - (right.startsWith('192.168.') ? 0 : right.startsWith('10.') ? 1 : 2) || left.localeCompare(right))
+      const lanLauncher = new AgentService({ root: path.resolve(__dirname, '..'), home: path.join(home, 'lan-launcher'), settingsHome: desktopHome, plugins: host, pool: sharedPool })
+      const lanConfig = lanLauncher.ensureConfig(18099)
+      assert.equal(lanConfig.host, lanIps.length ? '0.0.0.0' : '127.0.0.1')
+      assert.equal(lanConfig.allowInsecureLan, lanIps.length ? true : undefined)
+      if (lanIps.length) {
+        assert.equal(lanConfig.publicOrigin, 'http://' + lanIps[0] + ':18099')
+        lanLauncher.state = { running: true, address: '0.0.0.0:18099', port: 18099, startedAt: 0, error: '' }
+        const lanStatus = lanLauncher.status()
+        assert.equal(lanStatus.address, 'http://' + lanIps[0] + ':18099')
+        assert(lanStatus.connectUrl.indexOf('http://' + lanIps[0] + ':18099/?key=') === 0)
+        lanLauncher.state = { running: false, address: '', port: 0, startedAt: 0, error: '' }
+      }
+      await assert.rejects(createService({ home: path.join(home, 'lan-rejected'), config: { publicOrigin: 'http://192.168.50.10:8080', host: '0.0.0.0', port: 0, users: [], hosts: [], directKey: 'lan-fixture-key-0123456789' } }), /SERVICE_HTTPS_REQUIRED/)
+      const lanService = await createService({ home: path.join(home, 'lan-service'), config: { publicOrigin: 'http://192.168.50.10:8080', host: '0.0.0.0', port: 0, users: [], hosts: [], directKey: 'lan-fixture-key-0123456789', allowInsecureLan: true } })
+      try { assert.equal((await request(lanService.server.address().port, 'GET', '/api/v1/direct/info', 'lan-fixture-key-0123456789')).status, 200) } finally { await lanService.close() }
     } finally {
       if (connector) { await connector.close(); connector = null }
       if (service) { await service.close(); service = null }

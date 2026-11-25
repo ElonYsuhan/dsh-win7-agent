@@ -27,7 +27,7 @@ async function main(){
  try{
   if(bundle){const device=await require('../src/main/licensing/device').deviceIdentity(),license=require('./license-authority/issuer').issue({requestText:JSON.stringify({version:1,product:'dsh-agent',deviceDigest:device.deviceDigest,platform:device.platform,arch:device.arch,name:device.name}),customer:'运行监控插件隔离验收',days:1});fs.mkdirSync(path.join(home,'licensing'));fs.writeFileSync(path.join(home,'licensing/state.json'),JSON.stringify({version:1,lastSeenAt:Date.now(),trial:null,license:license.text,sequences:{[license.claims.licenseId]:license.claims.sequence}}))}
   fs.writeFileSync(path.join(home,'settings.json'),JSON.stringify({workspacePath:home}));pack(path.join(root,'plugins/runtime-telemetry'),pkg)
-  await start();await browser.launch(base,{electronPath:binary,userDataDir:path.join(home,'browser'),hidden:process.platform==='win32',width:1200,height:900})
+  await start();await browser.launch(base,{electronPath:binary,userDataDir:path.join(home,'browser'),hidden:process.platform==='win32',width:1200,height:900,noSandbox:process.env.SMOKE_NO_SANDBOX==='1'})
   await wait(()=>evaluate('!!window.clientPlugins&&!!window.extensionUI&&!!state.settings'),'renderer ready');await confirmReady()
   assert(!await evaluate('!!document.getElementById("telemetryGroup")'),'host no longer renders telemetry UI itself')
   assert(!await evaluate('!!document.getElementById("contextUsage")'),'host context chip removed')
@@ -39,11 +39,42 @@ async function main(){
   await wait(()=>evaluate('!!document.getElementById("telemetryGroup")'),'pills rendered by plugin')
   assert.deepStrictEqual(await evaluate('Array.from(document.querySelectorAll("#telemetryGroup .tm-pill-label")).map(n=>n.textContent)'),['Token','TPS','Context'])
   assert(await evaluate('document.querySelector("#telemetryGroup .tm-pill-token .tm-pill-value").textContent==="\u2014"'))
-  assert(await evaluate('!!document.querySelector(".composer-toolbar .toolbar-right .client-toolbar-slot #telemetryGroup")'),'mounted in composer toolbar slot')
+  assert(await evaluate('!!document.querySelector(".composer-status-row .client-toolbar-slot #telemetryGroup")'),'mounted in its own status row')
   await browser.click('#closeCapabilities');await wait(()=>evaluate('document.getElementById("capabilityCenter").classList.contains("hidden")'),'capability center closed')
   await evaluate("state.sessions=[{id:'telemetry-smoke',projectId:state.settings.currentProjectId||'',messages:[{id:'m1',role:'user',content:'你好世界'}],createdAt:Date.now(),updatedAt:Date.now()}];state.currentSessionId='telemetry-smoke';true")
   await wait(()=>evaluate('!document.querySelector(".tm-usage").hidden&&document.querySelector(".tm-usage").textContent.startsWith("\u2248")'),'session estimate chip')
   {const text=await evaluate('document.querySelector(".tm-usage").textContent');assert(text.startsWith('≈')&&text.includes('k'),'estimate chip format')}
+  const layoutIssues = await evaluate(`(() => {
+    const card = document.querySelector('.composer-card')
+    const label = document.querySelector('#composerModelLabel')
+    const previousLabel = label.textContent
+    label.textContent = 'qwen3.8-flash-next-with-a-long-model-name'
+    const issues = []
+    const controls = [...card.querySelectorAll('#composerMore, .permission-dropdown > button, .follow-up-strategy .select-trigger, #composerModelTrigger, #send, .tm-pill, .tm-usage')]
+    for (const width of [180, 280, 420, 640]) {
+      card.style.maxWidth = width + 'px'
+      const bounds = card.getBoundingClientRect()
+      const boxes = controls.map(control => control.getBoundingClientRect())
+      for (const [index, box] of boxes.entries()) {
+        if (!box.width || box.left < bounds.left - 1 || box.right > bounds.right + 1) issues.push([width, index, 'overflow'])
+        for (const other of boxes.slice(0, index)) {
+          if (Math.min(box.right, other.right) - Math.max(box.left, other.left) > 1 &&
+              Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top) > 1) issues.push([width, index, 'overlap'])
+        }
+      }
+      for (const menu of card.querySelectorAll('.permission-dropdown .dropdown-menu, #composerModelMenu')) {
+        const wasHidden = menu.classList.contains('hidden')
+        menu.classList.remove('hidden')
+        const box = menu.getBoundingClientRect()
+        menu.classList.toggle('hidden', wasHidden)
+        if (box.left < bounds.left - 1 || box.right > bounds.right + 1) issues.push([width, menu.id || 'permission', 'menu overflow'])
+      }
+    }
+    card.style.removeProperty('max-width')
+    label.textContent = previousLabel
+    return issues
+  })()`)
+  assert.deepStrictEqual(layoutIssues, [], 'status and composer controls fit without overlap')
   await browser.click('#telemetryGroup .tm-pill-context')
   await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));true');await sleep(60)
   await evaluate('document.querySelector("#telemetryGroup .tm-pill-context").click();true')

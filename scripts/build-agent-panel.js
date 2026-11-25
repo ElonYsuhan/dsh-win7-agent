@@ -31,6 +31,19 @@ function bundle() {
   const highlight = fs.readFileSync(path.join(ROOT, 'src/renderer/highlight.js'), 'utf8')
   const css = fs.readFileSync(path.join(SRC, 'panel.css'), 'utf8')
   const panel = fs.readFileSync(path.join(SRC, 'agent-panel.js'), 'utf8')
+  // 长消息的 Markdown 解析放到 Blob Worker；同源 Blob 不依赖服务地址，CSP 禁止时面板自动退回同步渲染。
+  const workerSource = [
+    '(function () {',
+    '  const window = {}',
+    markdown,
+    '  const renderMarkdown = window.renderMarkdown',
+    highlight,
+    '  self.onmessage = function (event) {',
+    '    const data = event.data || {}',
+    '    try { self.postMessage({ id: data.id, html: renderMarkdown(String(data.text || "")) }) } catch (error) { self.postMessage({ id: data.id, error: String((error && error.message) || error) }) }',
+    '  }',
+    '})()'
+  ].join('\n')
   const header = [
     '/* AgentPanel ' + version + ' — 由 scripts/build-agent-panel.js 生成，请勿手改。 */',
     'const __agentPanelRenderers = (function () {',
@@ -41,6 +54,7 @@ function bundle() {
     'const { renderMarkdown, highlightAll } = __agentPanelRenderers',
     'const VERSION = ' + JSON.stringify(version),
     'const PANEL_CSS = ' + JSON.stringify(css),
+    'const PANEL_WORKER_SOURCE = ' + JSON.stringify(workerSource),
     ''
   ].join('\n')
   const footer = [

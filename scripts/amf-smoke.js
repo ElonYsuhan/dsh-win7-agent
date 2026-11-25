@@ -42,6 +42,30 @@ async function main(){
   const recheck=await api.inspect({data:fs.readFileSync(file).toString('base64')});await api.install({token:recheck.token});await api.enable({id:'agent.amf-growth',enabled:true});assert((await invoke(api,'list')).packages.some(p=>p.id===id&&p.isDefault))
   await api.enable({id:'agent.amf-growth',enabled:false});await host.dispose();api=await start(true);await assert.rejects(api.enable({id:'agent.amf-growth',enabled:true}),/未激活|SYSTEM_CREDENTIALS/);assert.strictEqual(sha(fs.readFileSync(index)),encrypted)
   await host.dispose();api=await start();await api.enable({id:'agent.amf-growth',enabled:true});assert((await invoke(api,'list')).packages.find(p=>p.isDefault).count===3)
+  const remember = (input, settings) => host.executeTool('amf_remember',input,{settings})
+  const search = query => host.executeTool('amf_search',{query})
+  const growth = host.get('amfGrowth')
+  const topic = 'reply length'
+  const previous = { topic, kind: 'preference', content: 'Prefer long answers.' }
+  const correction = { ...previous, topic: ' Reply  Length ', content: 'Prefer concise answers.' }
+  assert.match(await remember(previous,{permissionMode:'readonly'}),/^DENIED:/)
+  assert.deepStrictEqual(JSON.parse(await remember(previous)),{ok:true})
+  const beforeCorrection = await codec.decode(Buffer.from((await invoke(api,'export',{id,password:'growth-passphrase'})).data,'base64'),'growth-passphrase')
+  await remember(correction)
+  const currentRevision = (await growth.list()).revision
+  await remember(correction)
+  assert.strictEqual((await growth.list()).revision,currentRevision)
+  await importData(api,beforeCorrection)
+  assert.strictEqual((await growth.list()).revision,currentRevision)
+  assert.deepStrictEqual(JSON.parse(await search(topic)).items.map(item=>item.content),[correction.content])
+  assert.strictEqual((await growth.search('long answers')).items.length,0)
+  const withHistory = await codec.decode(Buffer.from((await invoke(api,'export',{id,password:'growth-passphrase'})).data,'base64'),'growth-passphrase')
+  assert(withHistory.memories.some(memory=>memory.content===previous.content))
+  assert(withHistory.memories.some(memory=>memory.content===correction.content))
+  await host.dispose()
+  api=await start()
+  await api.enable({id:'agent.amf-growth',enabled:true})
+  assert.deepStrictEqual((await host.get('amfGrowth').search(topic)).items.map(item=>item.content),[correction.content])
   const {Repository}=require('../plugins/amf-growth/repository.cjs');const locked=new Repository(home,fallback);await assert.rejects(locked.open(),/LOCKED/)
   // Verify failure atomicity on a separate store; the simulated wrapper is only a test fixture.
   const repo=new Repository(path.join(home,'atomic'),fallback);await repo.open();const atomicIndex=path.join(repo.root,'index.agm'),old=sha(fs.readFileSync(atomicIndex)),atomic=repo.atomic;repo.atomic=()=>{throw Error('SIMULATED_WRITE_FAILURE')};await assert.rejects(repo.remember({content:'故障写入不可见'}),/WRITE_FAILURE/);assert.strictEqual(sha(fs.readFileSync(atomicIndex)),old);assert.strictEqual(repo.list().packages.find(p=>p.isDefault).count,0);repo.atomic=atomic;await repo.close()
@@ -50,7 +74,7 @@ async function main(){
   assert(!fs.existsSync(keyFile));assert.strictEqual(sha(fs.readFileSync(atomicIndex)),old);fs.writeFileSync(keyFile,wrapped)
   const recovered=new Repository(path.join(home,'atomic'),fallback);await recovered.open();assert.strictEqual(recovered.list().packages.find(p=>p.isDefault).count,0);await recovered.close()
 
-  console.log('AMF passed: strict plain/encrypted protocol; real Cordis .plugin.pgk install/enable/restart; default protection; metadata-only client without memory content or client writes; import/upgrade/toggle/search; portable export; own default safe/idempotent restore, conflict/overflow atomicity and other-owner encrypted roundtrip; no plaintext store; write-failure atomicity; uninstall preservation; credentials-unavailable refusal; '+(process.platform==='win32'?'actual current-user DPAPI':'test-only protection fixture')+'. Node '+process.versions.node)
+  console.log('AMF passed: strict plain/encrypted protocol; real Cordis .plugin.pgk install/enable/restart; default protection; metadata-only client without memory content or client writes; import/upgrade/toggle/search; topic correction/deduplication/backup/restart; portable export; own default safe/idempotent restore, conflict/overflow atomicity and other-owner encrypted roundtrip; no plaintext store; write-failure atomicity; uninstall preservation; credentials-unavailable refusal; '+(process.platform==='win32'?'actual current-user DPAPI':'test-only protection fixture')+'. Node '+process.versions.node)
  }finally{if(host)await host.dispose();fs.rmSync(home,{recursive:true,force:true})}
 }
 main().catch(e=>{console.error(e);process.exitCode=1})

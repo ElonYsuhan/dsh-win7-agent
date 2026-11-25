@@ -119,10 +119,10 @@ function builderConfig(target, output) {
   }
 }
 
-async function prepare(target) {
+async function prepare(target, workRoot = WORK) {
   const builder = require('electron-builder')
   if (require('electron-builder/package.json').version !== '24.13.3') throw new Error('DESKTOP_BUILDER_VERSION')
-  const workspace = path.join(WORK, target)
+  const workspace = path.join(workRoot, target)
   fs.mkdirSync(workspace, { recursive: true })
   const input = await runtime.buildTarget(target, { noZip: true, outRoot: workspace })
   const appDir = appDirectory(input, target)
@@ -338,17 +338,29 @@ function checksums(directory) {
   fs.renameSync(temporary, path.join(directory, 'SHA256SUMS.txt'))
 }
 
+function stageWorkspace(args) {
+  const flags = args.filter(arg => arg.startsWith('--stage-root='))
+  if (!flags.length) return WORK
+  const root = path.resolve(flags[0].slice('--stage-root='.length))
+  // An isolated build may only create a new direct child of the build directory.
+  if (flags.length !== 1 || !args.includes('--stage-only') || path.dirname(root) !== WORK || fs.existsSync(root) || fs.existsSync(path.join(REPORTS, path.basename(root)))) {
+    throw new Error('DESKTOP_STAGE_ROOT: use --stage-only with a new direct child of release/.desktop-build')
+  }
+  return root
+}
+
 async function main() {
   const args = process.argv.slice(2), stageOnly = args.includes('--stage-only')
-  const names = args.filter(name => name !== '--stage-only')
-  if (!names.length || names.some(name => name.startsWith('--'))) throw new Error('usage: node scripts/build-desktop.js <all|win-x64|mac-arm64|mac-x64|linux-x64|linux-arm64> [--stage-only]')
+  const workRoot = stageWorkspace(args)
+  const names = args.filter(name => name !== '--stage-only' && !name.startsWith('--stage-root='))
+  if (!names.length || names.some(name => name.startsWith('--'))) throw new Error('usage: node scripts/build-desktop.js <all|win-x64|mac-arm64|mac-x64|linux-x64|linux-arm64> [--stage-only [--stage-root=<new-build-directory>]]')
   const targets = [...new Set(names.includes('all') ? runtime.targets : names.map(name => runtime.aliases[name] || name))]
   if (targets.some(target => !runtime.targets.includes(target))) throw new Error('UNKNOWN_DESKTOP_TARGET')
   const prepared = []
-  for (const target of targets) prepared.push(await prepare(target))
+  for (const target of targets) prepared.push(await prepare(target, workRoot))
   if (stageOnly) {
     for (const item of prepared) {
-      writeReport(item, true)
+      writeReport(item, true, workRoot === WORK ? REPORTS : path.join(REPORTS, path.basename(workRoot)))
       console.log('[desktop-distribution] verified staging ' + item.staged)
     }
     return
@@ -363,4 +375,4 @@ async function main() {
   require('./release-retention').pruneLegacy(OUTPUT, targets)
 }
 
-module.exports = { verify, entryName, inventory, builderConfig, publish, writeReport, checksums, assertHeader, squashfsRange, main }
+module.exports = { verify, entryName, inventory, builderConfig, publish, writeReport, checksums, assertHeader, squashfsRange, stageWorkspace, main }

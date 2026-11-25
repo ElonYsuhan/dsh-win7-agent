@@ -7,6 +7,7 @@
 // 使用测试 Host 与确定性模型替身，不是 HESYN 或授权模型验收。
 
 const assert = require('assert')
+const crypto = require('crypto')
 const fs = require('fs')
 const http = require('http')
 const https = require('https')
@@ -96,13 +97,128 @@ window.__destroy = () => { if (state.panel) { state.panel.destroy(); state.panel
 window.__ready = () => Boolean(window.__panel && window.__panel.connected && window.__panel.shadowRoot)`
 }
 
+async function workflowSmoke(browser, service, modelWorkflow) {
+  const workflowSession = await browser.evaluate('window.__panel.sessionId')
+  const workflows = service.plugins.requireService('workflows')
+  const flow = workflows.save({
+    name: '编码工作流', version: 2,
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'human', type: 'human', title: '需求上传', interaction: { version: 1, type: 'handle' },
+        inputSchema: { type: 'object', required: ['description'], properties: { description: { type: 'string', minLength: 10, maxLength: 4000 } } },
+        processing: { version: 1, blocks: [{ type: 'form' }, { type: 'attachments' }] } },
+      { id: 'review', type: 'human', title: '审核需求', interaction: { version: 1, type: 'review' } },
+      { id: 'end', type: 'end' }
+    ],
+    edges: [{ from: 'start', to: 'human' }, { from: 'human', to: 'review' }, { from: 'review', to: 'end' }]
+  })
+  modelWorkflow.id = flow.id
+  const workflowForm = 'window.__panel.shadowRoot.querySelector(".panel-workflow-fields textarea")'
+  const send = text => browser.evaluate(`(() => {
+    const panel = window.__panel
+    panel._input.value = ${JSON.stringify(text)}
+    panel._input.dispatchEvent(new Event('input'))
+    panel._submit()
+    return true
+  })()`)
+  await send('推荐编码工作流')
+  await wait(() => browser.evaluate(`!window.__panel.running && Boolean(window.__panel.shadowRoot.querySelector('.panel-workflow-suggest'))`), 'recommendation in the completed chat turn')
+  await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-workflow-suggest .panel-button').click(); true`)
+  await wait(() => browser.evaluate(`Boolean(window.__panel.shadowRoot.querySelector('.panel-workflow-suggest ol:not([hidden]) li'))`), 'recommendation opens the real workflow node list')
+  const latest = workflows.save({ ...flow, description: '启动前更新定义' })
+  const start = 'window.__panel.shadowRoot.querySelector(".panel-workflow-suggest .panel-ui-button")'
+  await browser.evaluate(`${start}.click(); true`)
+  await wait(() => browser.evaluate(`${start}?.textContent === '确认启动 v${latest.revision}'`), 'old card confirms the latest revision')
+  const next = workflows.save({ ...latest, description: '确认期间更新定义' })
+  await browser.evaluate(`${start}.click(); true`)
+  await wait(() => browser.evaluate(`${start}?.textContent === '开启工作流' && !${start}.disabled`), 'stale confirmation rejected')
+  assert.equal(workflows.sessionRun(workflowSession), null)
+  await browser.evaluate(`${start}.click(); true`)
+  await wait(() => browser.evaluate(`${start}?.textContent === '确认启动 v${next.revision}'`), 'confirmation uses current revision')
+  await browser.evaluate(`${start}.click(); true`)
+  await wait(() => browser.evaluate(`Boolean(${workflowForm})`), 'latest-revision form opens')
+  const cardRun = workflows.sessionRun(workflowSession)
+  assert.equal(workflows.detail({ id: cardRun.runId }).revision, next.revision)
+  workflows.stop({ id: cardRun.runId })
+  await wait(() => browser.evaluate(`!${workflowForm}`), 'test instance closes')
+
+  try {
+    await send('启动编码工作流')
+    await wait(() => browser.evaluate(`(() => {
+      const approval = window.__panel.shadowRoot.querySelector('.panel-approval .panel-primary')
+      if (approval) approval.click()
+      return Boolean(approval || ${workflowForm})
+    })()`), 'workflow approval or waiting form')
+    await wait(() => browser.evaluate(`Boolean(${workflowForm})`), 'waiting workflow form while the Agent is still replying')
+    assert.equal(await browser.evaluate('window.__panel.running'), true)
+    assert(service.repo.events(workflowSession, 0).some(entry => entry.event.type === 'workflow:run'), 'service must publish an explicit run event')
+    await browser.evaluate(`${workflowForm}.value = '完成编码工作流的测试需求描述'`)
+    await browser.evaluate(`Array.from(window.__panel.shadowRoot.querySelectorAll('.panel-workflow-progress summary')).pop().click(); true`)
+    assert.equal(await browser.evaluate(`Array.from(window.__panel.shadowRoot.querySelectorAll('.panel-workflow-progress')).pop().open`), true)
+    if (process.argv.includes('--screenshot')) {
+      await browser.evaluate(`window.__panel.setTheme('light'); window.__panel._scrollToBottom(); true`)
+      fs.writeFileSync(path.join(ROOT, 'release/validation/panel-workflow-1.0.35.png'), Buffer.from(await browser.screenshot(), 'base64'))
+    }
+  } catch (error) {
+    console.error('Workflow event trace:', service.repo.events(workflowSession, 0).map(({ event }) => [event.type, event.name, event.outcome, event.result, event.message]))
+    throw error
+  } finally {
+    modelWorkflow.finish?.()
+  }
+  const workflowRun = workflows.sessionRun(workflowSession)
+  assert(workflowRun)
+  await wait(() => browser.evaluate('!window.__panel.running'), 'agent turn finished')
+  const suggestionStaysInHistory = `(() => {
+    const root = window.__panel.shadowRoot
+    const cards = root.querySelectorAll('.panel-workflow-suggest')
+    const followUp = [...root.querySelectorAll('.panel-bubble.user')].find(bubble => bubble.textContent.includes('启动编码工作流'))
+    return cards.length === 1 && followUp &&
+      Boolean(cards[0].compareDocumentPosition(followUp) & Node.DOCUMENT_POSITION_FOLLOWING)
+  })()`
+  assert(await browser.evaluate(suggestionStaysInHistory), 'recommendation stays above the following turn after it finishes')
+  assert.equal(await browser.evaluate(`${workflowForm}?.value`), '完成编码工作流的测试需求描述', 'turn completion preserves the live form and draft')
+  await browser.evaluate(`(async () => {
+    const panel = window.__panel
+    const options = panel._options
+    panel.disconnect()
+    await panel.connect(options)
+    return true
+  })()`, { awaitPromise: true })
+  await wait(() => browser.evaluate(`Boolean(${workflowForm})`), 'workflow restored from the same session')
+  assert(await browser.evaluate(suggestionStaysInHistory), 'recommendation restores at its original tool message after reconnect')
+  await browser.evaluate(`(() => {
+    const root = window.__panel.shadowRoot
+    ${workflowForm}.value = '完成编码工作流的测试需求描述'
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([new Uint8Array(150 * 1024)], '需求.txt'))
+    root.querySelector('.panel-workflow-form input[type=file]').files = transfer.files
+    root.querySelector('.panel-workflow-decisions button').click()
+    return true
+  })()`)
+  const runId = workflowRun.runId
+  await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-workflow-run-status')?.textContent.includes('审核需求')`), 'next workflow form is pushed into the same panel')
+  await browser.evaluate(`[...window.__panel.shadowRoot.querySelectorAll('.panel-workflow-decisions button')].find(button => button.textContent === '已审阅，继续').click(); true`)
+  await wait(() => workflows.detail({ id: runId }).status === 'succeeded', 'workflow submitted and completed')
+  await wait(() => browser.evaluate(`!${workflowForm}`), 'completed workflow clears its form')
+  await wait(() => browser.evaluate(`Boolean(window.__panel.shadowRoot.querySelector('.panel-workflow-artifact-row button'))`), 'deliverable download control')
+  const artifact = workflows.detail({ id: runId }).deliverables.find(item => item.status === 'delivered')
+  assert(artifact)
+  const chunk = await browser.evaluate(`window.__panel._request(${JSON.stringify('/workflows/runs/' + runId + '/artifact?id=' + artifact.id)})`, { awaitPromise: true })
+  assert(chunk.size > 0 && chunk.bytes, 'download must read real deliverable bytes')
+  console.log('PASS 工作流真实人工表单跨回合保留、重连恢复、附件提交和完成')
+}
+
 async function main() {
+  const workflowOnly = process.argv.includes('--workflow')
+  const directKey = workflowOnly ? 'fixture-browser-direct-key' : ''
+  const directClientId = crypto.randomUUID()
   const overflowEvents = Number(process.env.AGENT_PANEL_OVERFLOW_EVENTS || 650)
   assert(Number.isSafeInteger(overflowEvents) && overflowEvents > 500 && overflowEvents <= 1000000, 'overflow fixture count must be 501..1000000')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-panel-browser-'))
   const hostHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-panel-browser-host-'))
   const userToken = 'u'.repeat(32), hostToken = 'h'.repeat(32)
   const modelBodies = []
+  const modelWorkflow = {}
   const model = http.createServer((req, res) => {
     let data = ''
     req.on('data', chunk => { data += chunk })
@@ -110,6 +226,23 @@ async function main() {
       modelBodies.push(JSON.parse(data))
       const hasTool = modelBodies[modelBodies.length - 1].messages.some(message => message.role === 'tool')
       res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const messages = modelBodies[modelBodies.length - 1].messages
+      const lastUser = messages.map(item => item.role).lastIndexOf('user')
+      const userText = String(messages[lastUser]?.content)
+      const workflowTool = userText.includes('启动编码工作流') ? 'workflow_run' : userText.includes('推荐编码工作流') ? 'workflow_suggest' : ''
+      if (modelWorkflow.id && workflowTool) {
+        const finish = delta => res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n')
+        if (!messages.slice(lastUser + 1).some(item => item.role === 'tool')) {
+          const args = { workflowId: modelWorkflow.id, ...(workflowTool === 'workflow_suggest' ? { reason: '可办理当前需求' } : {}) }
+          finish({ tool_calls: [{ index: 0, id: workflowTool + '_call', type: 'function', function: { name: workflowTool, arguments: JSON.stringify(args) } }] })
+        } else if (workflowTool === 'workflow_suggest') {
+          finish({ content: '已推荐编码工作流。' })
+        } else {
+          const timer = setTimeout(() => modelWorkflow.finish?.(), 15000)
+          modelWorkflow.finish = () => { clearTimeout(timer); finish({ content: '已启动工作流。' }); modelWorkflow.finish = null }
+        }
+        return
+      }
       if (!hasTool) {
         res.end('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'host__host__lookup', arguments: '{}' } }] } }] }) + '\n\ndata: [DONE]\n\n')
         return
@@ -120,7 +253,7 @@ async function main() {
   })
   const modelPort = await listen(model)
 
-  let service, connector, hostServer, browser, standaloneBrowser, secureBrowser, tlsHostServer, service2
+  let service, connector, hostServer, browser, standaloneBrowser, secureBrowser, tlsHostServer, service2, directStream
   let secureHome
   try {
     const servicePort = await freePort()
@@ -131,7 +264,9 @@ async function main() {
         const sessionId = url.searchParams.get('sessionId') || ''
         try {
           let result
-          if (sessionId) {
+          if (workflowOnly) {
+            result = await postJson(serviceOrigin + '/api/v1/direct/session', directKey, { clientId: directClientId, sessionId, projectId: 'workflow-fixture' })
+          } else if (sessionId) {
             result = await postJson(serviceOrigin + '/api/v1/sessions/' + encodeURIComponent(sessionId) + '/tickets', userToken, {})
           } else {
             result = await postJson(serviceOrigin + '/api/v1/sessions', userToken, { hostId: 'host', requestId: 'browser_panel_' + Date.now() })
@@ -161,6 +296,7 @@ async function main() {
       port: servicePort,
       panelOrigins: ['http://127.0.0.1:' + hostPort],
       allowPanelSettings: true,
+      ...(directKey ? { directKey } : {}),
       users: [{ id: 'user', tokenHash: hash(userToken), hosts: ['host'] }],
       hosts: [{ id: 'host', tokenHash: hash(hostToken), users: ['user'], tools: { lookup: 'write' } }]
     }
@@ -171,6 +307,19 @@ async function main() {
 
     connector = new HostConnector({ url: serviceOrigin, token: hostToken, home: hostHome, allowLoopbackHttp: true, getContext: async () => ({ page: '测试页面' }), tools: [{ name: 'lookup', permission: 'write', parameters: { type: 'object', properties: {} }, execute: async () => '测试工具结果' }] })
     await connector.start()
+    if (workflowOnly) {
+      await new Promise((resolve, reject) => {
+        directStream = http.get(serviceOrigin + '/api/v1/direct/stream?clientId=' + directClientId, {
+          headers: { authorization: 'Bearer ' + directKey }
+        }, response => {
+          response.resume()
+          if (response.statusCode === 200) resolve()
+          else reject(Error('Direct workflow fixture could not connect: ' + response.statusCode))
+        })
+        directStream.on('error', reject)
+      })
+      await postJson(serviceOrigin + '/api/v1/direct/context', directKey, { clientId: directClientId, sceneId: 'workflow-fixture' })
+    }
 
     const binary = electronBinary()
     browser = new BrowserDriver()
@@ -184,6 +333,7 @@ async function main() {
     assert.equal(await browser.evaluate('window.__panelState.attached >= 1'), true, 'Host Connector attach hook must run')
     assert.equal(await browser.evaluate('window.__panel.version'), VERSION, 'actual mounted element must use the discovered module version')
     if (process.argv.includes('--versions')) assert.equal(await browser.evaluate('window.__panel.localName'), 'agent-panel-v' + VERSION.split('.').join('-'), 'old custom element must not pin the new module')
+    if (workflowOnly) { await workflowSmoke(browser, service, modelWorkflow); return }
 
     // 顶部两行已移除；左上角“历史会话/新建会话”图标按钮交给宿主处理。
     assert.equal(await browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-header, .panel-notice').length === 0`), true, 'header and notice rows must be removed')
@@ -495,6 +645,58 @@ async function main() {
     await browser.evaluate(`window.fetch = window.__realFetch; window.__panel.shadowRoot.querySelector('.panel-resync').click(); true`)
     await wait(() => browser.evaluate(`!window.__panel.blocked && !window.__panel.shadowRoot.querySelector('textarea').disabled`), 'manual uncertain write recovery')
 
+    // 图片附件：选图、缩略图、发送、用户气泡与发送后清理。
+    await browser.evaluate(`(() => {
+      const root = window.__panel.shadowRoot
+      const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), ch => ch.charCodeAt(0))
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([bytes], 'tiny.png', { type: 'image/png' }))
+      const input = root.querySelector('.panel-file')
+      input.files = transfer.files
+      input.dispatchEvent(new Event('change'))
+      root.querySelector('textarea').value = '带图片的消息'
+      root.querySelector('textarea').dispatchEvent(new Event('input'))
+      return true
+    })()`)
+    await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-attachment').length === 1`), 'image thumbnail')
+    await browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-send').click(); true`)
+    await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-bubble.user .panel-bubble-images img').length >= 1`), 'user image bubble')
+    await wait(() => browser.evaluate(`!window.__panel.running && window.__panel.shadowRoot.querySelectorAll('.panel-attachment').length === 0`), 'image cleared after send')
+    console.log('PASS 图片附件：选图、缩略图、发送与用户气泡渲染（测试 Host）')
+
+    await browser.evaluate(`(() => {
+      const root = window.__panel.shadowRoot
+      const transfer = new DataTransfer()
+      transfer.items.add(new File(['第一份内容'], 'notes.txt', { type: 'text/plain' }))
+      transfer.items.add(new File(['second,data'], 'table.csv', { type: 'text/csv' }))
+      transfer.items.add(new File(['remove me'], 'draft.md', { type: 'text/markdown' }))
+      const input = root.querySelector('.panel-file')
+      input.files = transfer.files
+      input.dispatchEvent(new Event('change'))
+      return true
+    })()`)
+    await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelectorAll('.panel-text-attachment').length === 3`), 'multiple text files')
+    await browser.evaluate(`(() => {
+      const root = window.__panel.shadowRoot
+      root.querySelector('[aria-label="移除 draft.md"]').click()
+      window.__fileRequest = null
+      window.fetch = function(url, options) {
+        if (String(url).endsWith('/messages') && options && options.method === 'POST')
+          window.__fileRequest = JSON.parse(options.body)
+        return window.__realFetch.apply(this, arguments)
+      }
+      root.querySelector('.panel-send').click()
+      return true
+    })()`)
+    await wait(() => browser.evaluate('Boolean(window.__fileRequest)'), 'file message submitted')
+    const fileText = await browser.evaluate('window.__fileRequest.text')
+    assert.ok(fileText.includes('notes.txt') && fileText.includes('第一份内容'))
+    assert.ok(fileText.includes('table.csv') && fileText.includes('second,data'))
+    assert.ok(!fileText.includes('draft.md'))
+    await wait(() => browser.evaluate(`!window.__panel.running && !window.__panel.shadowRoot.querySelectorAll('.panel-text-attachment').length`), 'files cleared after send')
+    await browser.evaluate('window.fetch = window.__realFetch; true')
+    console.log('PASS 多文件附件：同批选择、单项移除与实际消息发送')
+
     // 销毁。
     await browser.evaluate('window.__destroy(); true')
     assert.equal(await browser.evaluate('document.querySelector("agent-panel") === null'), true)
@@ -602,6 +804,7 @@ async function main() {
     assert.equal(JSON.parse(secureManifest.text).version, VERSION)
     console.log('PASS HTTPS 固定版本入口（自签名本机证书）')
   } finally {
+    if (directStream) directStream.destroy()
     for (const item of [browser, standaloneBrowser, secureBrowser]) { try { if (item) await item.close() } catch (_) {} }
     try { if (connector) await connector.close() } catch (_) {}
     try { if (service) await service.close() } catch (_) {}
@@ -631,15 +834,42 @@ function postJson(url, token, body) {
 async function panelLogicSmoke() {
   const calls = []
   const registry = new Map()
+  const makeElement = tag => ({
+    tagName: String(tag).toUpperCase(), className: '', textContent: '', hidden: false, src: '', alt: '', title: '', children: [], attrs: {}, style: {}, dataset: {}, scrollTop: 0,
+    get childNodes() { return this.children },
+    append(...nodes) { this.children.push(...nodes) },
+    appendChild(node) { this.children.push(node) },
+    prepend(...nodes) { this.children.unshift(...nodes) },
+    insertBefore(node, reference) {
+      const index = reference ? this.children.indexOf(reference) : -1
+      if (index < 0) this.children.push(node)
+      else this.children.splice(index, 0, node)
+      return node
+    },
+    replaceChildren(...nodes) { this.children = nodes },
+    querySelectorAll() { return [] },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null },
+    addEventListener() {},
+    setAttribute(name, value) { this.attrs[name] = value },
+    removeAttribute(name) { delete this.attrs[name] },
+    classList: { add() {}, remove() {}, toggle() {} }
+  })
+  class FakeFileReader {
+    readAsDataURL(file) {
+      this.result = file && file.dataUrl
+      if (typeof this.onload === 'function') this.onload()
+    }
+  }
   const context = {
     VERSION, HTMLElement: class {}, customElements: { get: name => registry.get(name), define: (name, constructor) => registry.set(name, constructor) }, TextEncoder, URL, AbortController, setTimeout, clearTimeout,
+    document: { createElement: makeElement, createElementNS: (_namespace, tag) => makeElement(tag) }, FileReader: FakeFileReader,
     fetch: async (url, options) => {
       calls.push(options.headers.authorization)
       return calls.length === 1 ? { status: 401, ok: false } : { status: 200, ok: true, json: async () => ({ ok: true }) }
     }
   }
   vm.createContext(context)
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src/panel/agent-panel.js'), 'utf8') + '\nglobalThis.Panel = AgentPanelElement', context)
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src/panel/agent-panel.js'), 'utf8') + '\nglobalThis.Panel = AgentPanelElement\nglobalThis.__helpers = { imageBytes, validImage, imageDataUrls, MAX_IMAGES, setHidden, renderSurface, UI_CAPABILITIES }', context)
   for (const method of ['_request', '_requestRoot']) {
     calls.length = 0
     const panel = Object.create(context.Panel.prototype)
@@ -659,10 +889,24 @@ async function panelLogicSmoke() {
   panel._updateControls()
   assert.equal(label, '发送')
   assert.equal(panel._stopIcon.hidden, true)
+  // SVG 图标必须同时切换 hidden 属性，否则执行中仍会显示发送图标。
+  const makeIcon = () => ({ attrs: {}, setAttribute(name) { this.attrs[name] = true }, removeAttribute(name) { delete this.attrs[name] } })
+  const togglePanel = Object.create(context.Panel.prototype)
+  Object.assign(togglePanel, {
+    _send: { title: '', setAttribute() {} }, _sendIcon: makeIcon(), _stopIcon: makeIcon(),
+    _input: { value: 'x' }, _ready: true, _busy: false, _running: false, _connected: true, _blocked: false, _images: []
+  })
+  togglePanel._updateControls()
+  assert.equal(togglePanel._sendIcon.attrs.hidden, undefined)
+  assert.equal(togglePanel._stopIcon.attrs.hidden, true)
+  togglePanel._running = true
+  togglePanel._updateControls()
+  assert.equal(togglePanel._sendIcon.attrs.hidden, true)
+  assert.equal(togglePanel._stopIcon.attrs.hidden, undefined)
   const state = { epoch: 'e', cursor: 0, messages: [], events: [], approvals: [] }
   let reserved = 0, writes = 0, errorText = ''
   Object.assign(panel, {
-    _input: { value: '中'.repeat(50000) }, _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false,
+    _input: { value: '中'.repeat(50000) }, _images: [], _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false,
     _storage: { read: async () => state, reserve: async () => { reserved++; return { text: 'x', requestId: 'id', history: [] } } },
     _syncEvents: async () => {}, _snapshot: async () => ({}), _acceptSnapshot: () => {}, _requestId: () => 'id',
     _setError: text => { errorText = text }, _emit: () => {}, _schedulePoll: () => {}, _paint: () => {}, _renderStatus: () => {}
@@ -677,7 +921,86 @@ async function panelLogicSmoke() {
   assert.equal(panel._blocked, true)
   assert.equal(panel._uncertainWrite, true)
   assert(errorText.includes('不会自动重发'))
+
+  // 图片附件：类型/字节上限、缩略图、随消息预留与发送。
+  const helpers = context.__helpers
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  assert.equal(helpers.validImage(png), true)
+  assert.equal(helpers.validImage('data:text/plain;base64,eA=='), false)
+  assert.equal(helpers.validImage('data:image/png;base64,' + 'A'.repeat(12 * 1024 * 1024)), false, 'oversized image must be rejected')
+  assert.equal(JSON.stringify(helpers.imageDataUrls([{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: png } }, { type: 'image', dataUrl: png }])), JSON.stringify([png, png]))
+  const attachPanel = Object.create(context.Panel.prototype)
+  Object.assign(attachPanel, {
+    _images: [], _ready: true, _busy: false, _running: false, _connected: true,
+    _input: { value: '' }, _send: { disabled: false, title: '', setAttribute() {} }, _sendIcon: {}, _stopIcon: {}, _attach: { disabled: false },
+    _composer: makeElement('form'), _attachments: makeElement('div'), _setError: () => {}
+  })
+  await attachPanel._addImageFiles([{ type: 'image/png', size: 68, dataUrl: png }])
+  assert.equal(attachPanel._images.length, 1)
+  assert.equal(attachPanel._attachments.children.length, 1, 'selected image must render a thumbnail')
+  assert.equal(attachPanel._attachments.hidden, false)
+  attachPanel._removeImage(0)
+  assert.equal(attachPanel._images.length, 0)
+  assert.equal(attachPanel._attachments.hidden, true)
+  let reserveArgs = null, sentBody = null
+  const imageState = { epoch: 'e', cursor: 0, messages: [], events: [], approvals: [] }
+  const submitPanel = Object.create(context.Panel.prototype)
+  Object.assign(submitPanel, {
+    _images: [png], _input: { value: '' }, _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false, _blocked: false,
+    _storage: { read: async () => imageState, reserve: async (...args) => { reserveArgs = args; return { text: '', requestId: 'imgid', history: [], images: [png] } } },
+    _syncEvents: async () => {}, _snapshot: async () => ({}), _acceptSnapshot: () => {}, _requestId: () => 'imgid',
+    _request: async (path, options) => { sentBody = options.body; return { status: 'running' } },
+    _setError: () => {}, _emit: () => {}, _schedulePoll: () => {}, _paint: () => {}, _renderStatus: () => {}, _clearNotice: () => {},
+    _clearImages() { this._images = [] }, _updateControls: () => {}, _message: error => String((error && error.message) || error)
+  })
+  await submitPanel._submit()
+  assert(reserveArgs && reserveArgs[3] && reserveArgs[3][0] === png, 'reserve must persist the attached images')
+  assert(sentBody && sentBody.images && sentBody.images[0] === png, 'message body must carry the images')
+  assert.equal(submitPanel._images.length, 0)
+  console.log('PASS panel image attachment logic: bounds, thumbnails, reserve and message body (Node VM)')
+  // 生成式 UI：声明式 surface 渲染为面板原生节点，不执行 HTML/脚本。
+  const surface = {
+    version: 2, id: 'surface1', revision: 1, title: '概览', root: 'root', state: { query: '' },
+    actions: [{ id: 'go', type: 'ask_agent', message: '继续', stateKeys: ['query'] }],
+    components: [
+      { id: 'root', type: 'column', children: ['text', 'chart', 'button'] },
+      { id: 'text', type: 'text', text: '你好' },
+      { id: 'chart', type: 'chart', chartType: 'bar', title: '趋势', labels: ['A', 'B'], series: [{ id: 's', name: 'S', values: [1, 2] }] },
+      { id: 'button', type: 'button', label: '继续', actionId: 'go' }
+    ]
+  }
+  const rendered = context.__helpers.renderSurface(surface, { query: '' }, { change() {}, action() {} })
+  const texts = []
+  const walk = node => { if (node && node.textContent) texts.push(node.textContent); for (const child of node.children || []) walk(child) }
+  walk(rendered)
+  assert(texts.includes('概览') && texts.includes('你好') && texts.includes('继续'))
+  assert.equal(context.__helpers.UI_CAPABILITIES.versions.join(','), '1,2')
+  assert(context.__helpers.UI_CAPABILITIES.components.includes('chart') && context.__helpers.UI_CAPABILITIES.components.includes('map'))
+  console.log('PASS panel generative UI surface rendering: title, text, chart and action button (Node VM)')
+  // 工作流：推荐结果渲染为聊天里的启动卡片，启动需要二次确认。
+  const workflowPanel = Object.create(context.Panel.prototype)
+  let suggestionBubble = null
+  Object.assign(workflowPanel, {
+    _bubble: () => { suggestionBubble = makeElement('div'); return suggestionBubble },
+    _setError: () => {}, _message: error => String((error && error.message) || error)
+  })
+  workflowPanel._workflowSuggestion(JSON.stringify({ suggestion: { workflowId: 'w1', name: '流程一', revision: 2 } }))
+  assert(suggestionBubble && suggestionBubble.children.length === 1)
+  assert.equal(suggestionBubble.dataset.transientWorkflowSuggestion, 'true')
   console.log('PASS panel 401 bearer refresh, composer states, size preflight and uncertain write (Node VM)')
+  // 流程卡片固定在产生位置，不因后续消息重绘被拉到会话底部。
+  const anchored = makeElement('section')
+  const anchoredRun = { id: 'run-anchor', anchor: 1, wrapper: makeElement('div') }
+  const anchoredPanel = Object.create(context.Panel.prototype)
+  Object.assign(anchoredPanel, {
+    _messages: anchored, _state: null, _renderLimit: 30, _uiHosts: new Map(), _workflowRuns: [anchoredRun],
+    _nearBottom: () => false, _scrollToBottom() {}, _updateScrollThumb() {}, _renderApprovals() {}, _renderStatus() {},
+    _setContent(el, text) { el.textContent = String(text) }
+  })
+  anchoredPanel._paint({ messages: [{ role: 'assistant', content: '第一条' }, { role: 'assistant', content: '第二条' }], approvals: [], pending: null })
+  assert.strictEqual(anchored.children.length, 3)
+  assert.strictEqual(anchored.children[1], anchoredRun.wrapper)
+  console.log('PASS panel workflow card stays at its creation position across repaint (Node VM)')
 }
 
 if (process.argv.includes('--logic')) panelLogicSmoke().catch(error => { console.error(error); process.exitCode = 1 })

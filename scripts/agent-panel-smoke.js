@@ -19,9 +19,13 @@ function request(options) {
     const headers = Object.assign({}, options.headers || {})
     if (payload) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(payload) }
     const req = http.request({ hostname: '127.0.0.1', port: options.port, path: options.path, method: options.method || 'GET', headers }, res => {
-      let text = ''
-      res.on('data', chunk => { text += chunk })
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text, body: text && /^application\/json/.test(res.headers['content-type'] || '') ? JSON.parse(text) : null }))
+      const chunks = []
+      res.on('data', chunk => { chunks.push(chunk) })
+      res.on('end', () => {
+        // 按字节拼接后再解码，避免多字节字符正好跨 chunk 时被截断成替换字符。
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({ status: res.statusCode, headers: res.headers, text, body: text && /^application\/json/.test(res.headers['content-type'] || '') ? JSON.parse(text) : null })
+      })
     })
     req.on('error', reject)
     req.end(payload)

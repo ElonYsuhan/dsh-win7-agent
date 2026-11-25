@@ -7,6 +7,18 @@ const ui = require('../src/renderer/ui-enhancements')
 const flow = require('../src/main/flow/turn-flow')
 const { PluginHost } = require('../src/main/plugins/plugin-host')
 async function main() {
+  const planFact='[agent-plan:v1]'+JSON.stringify({steps:[{title:'实时计划',status:'in_progress'}]})
+  const newerPlan='[agent-plan:v1]'+JSON.stringify({steps:[{title:'最终计划',status:'completed'}]})
+  const pendingMessages=[{role:'user',content:'当前任务'}]
+  const timeline=[{afterMessage:1,planResult:planFact,html:''}]
+  assert.strictEqual(ui.planFromHistory(pendingMessages,timeline),planFact)
+  assert.strictEqual(ui.planFromHistory(pendingMessages,JSON.parse(JSON.stringify(timeline))),planFact)
+  assert.strictEqual(ui.planFromHistory(pendingMessages,[]),'')
+  assert.strictEqual(ui.planFromHistory(pendingMessages.concat([{role:'user',content:'新任务'}]),timeline),'')
+  assert.strictEqual(ui.planFromHistory(pendingMessages.concat([{role:'tool',content:newerPlan}]),timeline),newerPlan)
+  assert.strictEqual(ui.planFromHistory(pendingMessages,[...timeline,{afterMessage:1,planResult:newerPlan}]),newerPlan)
+  assert.strictEqual(ui.planFromHistory([{role:'tool',content:planFact}],[]),planFact)
+  assert.strictEqual(ui.planFromHistory(pendingMessages,[{afterMessage:1,html:''}]),'')
   assert.strictEqual(ui.outcome('exitCode=1\nno'), 'failed')
   assert.strictEqual(ui.outcome('exitCode=0\nok'), 'completed')
   assert.strictEqual(ui.outcome('DENIED: approval'), 'failed')

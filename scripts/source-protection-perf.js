@@ -10,6 +10,8 @@ const protectedBundle = path.resolve(process.argv[2] || 'release/.desktop-build/
 const executable = bundle => isWindows ? path.join(bundle, 'Agent.exe') : path.join(bundle, 'Contents/MacOS/Electron')
 const appDirectory = bundle => isWindows ? path.join(bundle, 'resources/app') : path.join(bundle, 'Contents/Resources/app')
 const count = Number(process.env.AGENT_PERF_SAMPLES || 30)
+const reportFile = process.env.AGENT_PERF_REPORT ? path.resolve(process.env.AGENT_PERF_REPORT) : path.join(root,'release/validation/source-protection-perf.json')
+if (process.env.AGENT_PERF_REPORT && fs.existsSync(reportFile)) throw new Error('PERF_REPORT_EXISTS: refusing to overwrite existing evidence')
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function port() { const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const value = s.address().port; await new Promise(r => s.close(r)); return value }
 async function sample(bundle, cycles) {
@@ -88,7 +90,7 @@ async function main(){
   const baseline=summary(samples.baseline),protectedStats=summary(samples.protected)
   const report={platform:os.platform(),release:os.release(),arch:os.arch(),cpu:os.cpus()[0].model,cpuCount:os.cpus().length,memoryBytes:os.totalmem(),storage:isWindows?null:cp.execFileSync('diskutil',['info','/'],{encoding:'utf8'}),power:isWindows?null:cp.execFileSync('pmset',['-g','batt'],{encoding:'utf8'}),samplesPerBuild:count,dataset:'isolated empty user data with device-bound signed test license in both builds',notes:'Ready includes initialized numeric knowledge/capability/workflow counts. Alternating independent process launches. OS caches not flushed; module actions aligned at requestAnimationFrame to reduce frame-phase jitter and followed by two paint frames; windowObserved is CDP page detection, not native compositor first paint; no Win7/physical Linux claim; real-history workload and service/renderer child RSS need separate profiling.',baseline,protected:protectedStats,relativeStartup:protectedStats.readyP95Ms/baseline.readyP95Ms,relativeFirstModule:protectedStats.firstModuleP95Ms/baseline.firstModuleP95Ms,relativeRepeatModule:protectedStats.repeatModuleP95Ms/baseline.repeatModuleP95Ms,samples}
   report.accepted=count>=30&&report.relativeStartup<=1.1&&report.relativeFirstModule<=1.1&&report.relativeRepeatModule<=1.1&&protectedStats.readyP95Ms<=3000&&protectedStats.firstModuleP95Ms<=500&&protectedStats.repeatModuleP95Ms<=150
-  fs.mkdirSync(path.join(root,'release/validation'),{recursive:true});fs.writeFileSync(path.join(root,'release/validation/source-protection-perf.json'),JSON.stringify(report,null,2)+'\n')
+  fs.mkdirSync(path.dirname(reportFile),{recursive:true});fs.writeFileSync(reportFile,JSON.stringify(report,null,2)+'\n')
   console.log(JSON.stringify({baseline,protected:protectedStats,relativeStartup:report.relativeStartup,relativeFirstModule:report.relativeFirstModule,relativeRepeatModule:report.relativeRepeatModule,accepted:report.accepted}))
   if(!report.accepted)process.exitCode=1
 }

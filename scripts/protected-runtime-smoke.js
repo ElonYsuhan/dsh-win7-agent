@@ -22,7 +22,7 @@ async function main() {
     }
     fs.symlinkSync(path.join(root, 'examples'), path.join(dir, 'examples'), 'junction')
     fs.copyFileSync(path.join(app, 'package.json'), path.join(dir, 'package.json'))
-    const tests = ['cordis-runtime-smoke.js', 'generative-ui-smoke.js', 'generative-ui-interaction-smoke.js', 'generative-ui-business-smoke.js', 'generative-ui-product-smoke.js', 'adaptive-agent-smoke.js', 'workflow-v2-smoke.js', 'workflow-node-design-smoke.js', 'workflow-process-skill-smoke.js', 'workflow-branch-smoke.js', 'agent-service-smoke.js']
+    const tests = ['cordis-runtime-smoke.js', 'generative-ui-smoke.js', 'generative-ui-interaction-smoke.js', 'generative-ui-business-smoke.js', 'generative-ui-product-smoke.js', 'adaptive-agent-smoke.js', 'workflow-v2-smoke.js', 'workflow-node-design-smoke.js', 'workflow-process-skill-smoke.js', 'workflow-branch-smoke.js', 'agent-service-smoke.js', 'model-output-guard-smoke.js']
     for (const test of tests) {
       // Explicit fixture injection; shipped clients expose no licensing bypass.
       const fixture = '{ licensing: { policy: { version: 1, enforced: false, publicKeys: {} } }, '

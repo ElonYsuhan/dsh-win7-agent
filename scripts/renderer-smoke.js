@@ -467,6 +467,7 @@ sandbox.window.__openedPaths = sandbox.__openedPaths
 sandbox.__reloads = 0
 sandbox.__clipboard = []
 
+sandbox.performance = require('perf_hooks').performance
 const context = vm.createContext(sandbox)
 vm.runInContext(readRenderer('icons.js'), context, { filename: 'icons.js' })
 vm.runInContext(readRenderer('markdown.js'), context, { filename: 'markdown.js' })
@@ -795,7 +796,7 @@ const sendStatic = {
   switchDropsStaleThinking: appSrc.indexOf('state.currentThinkingDetails = null') !== -1,
   sendResyncsBeforeQueue: appSrc.indexOf('if (currentRunning())') !== -1
     && appSrc.indexOf('await syncRunningState()') !== -1,
-  queueReArms: appSrc.indexOf('if (pendingCountForCurrent() > 0) scheduleQueueFlush()') !== -1,
+  queueReArms: appSrc.indexOf('if (state.pendingMessages.length) scheduleQueueFlush()') !== -1,
   /* ② 只发图片不许塞空的 text 段 */
   rendererNoEmptyTextPart: appSrc.indexOf("String(text || '') === '' ? [] : [{ type: 'text', text: text }]") !== -1,
   agentNoEmptyTextPart: agentSrc.indexOf("text === '' ? imageParts : [{ type: 'text', text }].concat(imageParts)") !== -1,
@@ -880,10 +881,10 @@ const concurrencyStatic = {
   rendererSendCarriesSessionId: appSrc.indexOf('window.dsh.send(workflowText, history, images, memory, sessionId, uiCapabilities, sessionWorkspacePath(session))') !== -1 && appSrc.indexOf('workflowChat.textFor(session,text)') !== -1,
   rendererStopIsPerSession: appSrc.indexOf('window.dsh.stop(sessionId)') !== -1
     && appSrc.indexOf('resetChat(sessionId)') !== -1,
-  rendererQueueIsPerSession: appSrc.indexOf('sessionId: state.currentSessionId,') !== -1
-    && appSrc.indexOf('const sessionId = state.currentSessionId') !== -1,
+  rendererQueueIsPerSession: appSrc.indexOf('const targetId = queued?.sessionId || state.currentSessionId') !== -1
+    && appSrc.indexOf('sendMessage({ queued: next })') !== -1,
   /* 别的会话在跑不再藏发送按钮（多实例下本会话照发） */
-  rendererSendNotBlocked: appSrc.indexOf("send.classList.toggle('hidden', running)") !== -1
+  rendererSendNotBlocked: appSrc.indexOf("send.classList.toggle('hidden', running)") === -1
     && appSrc.indexOf('send.disabled = false') !== -1,
   /* 设置页能改并发上限（POOL_BUSY 的提示让用户来这里调） */
   settingsUiHasLimit: htmlSrc.indexOf('id="maxConcurrentRuns"') !== -1
@@ -924,7 +925,7 @@ const pageStatic = {
     && appSrc.indexOf('function runningTotal') !== -1
     /* 触发条件是「池满」，不是「有别的会话在跑」 */
     && appSrc.indexOf('total >= state.runLimit') !== -1
-    && appSrc.indexOf("hint.classList.toggle('hidden', not(full))") !== -1
+    && appSrc.indexOf("hint.classList.toggle('hidden', !full && !queued)") !== -1
     /* 旧的「别的会话在跑就提示」必须删干净，否则又变成噪音。
        只查代码特征（`others === 0` 是旧实现独有的 toggle 条件）——
        中文文案不进静态守卫：注释里一提就自伤，文案回归交给下面的动态断言兜。 */
@@ -978,6 +979,7 @@ sandbox.baseCases = {
   winWant: 'y.md'
 }
 
+sandbox.planHistory = require('../src/renderer/ui-enhancements').planFromHistory
 const checks = `
 (async () => {
   settingsState.projects = [{ id: 'project_a', name: 'Alpha', folders: ['/ws/a'] }]
@@ -989,6 +991,28 @@ const checks = `
     __recent__: []
   }
 
+  // Live plan facts belong to the session timeline, including background results.
+  {
+    const user = { role: 'user', content: '计划恢复任务' }
+    const first = '[agent-plan:v1]' + JSON.stringify({steps:[{title:'初始计划',status:'in_progress'}]})
+    const latest = '[agent-plan:v1]' + JSON.stringify({steps:[{title:'后台新计划',status:'completed'}]})
+    const a = {id:'plan-a',messages:[user]}, b = {id:'plan-b',messages:[user]}
+    sessionStore.__recent__.push(a,b)
+    recordProcessTimeline(a.id,{type:'tool:result',result:first})
+    ok('运行中计划结果保存在所属会话时间线，不修改消息历史',a.messages.length===1 && a.processTimeline[0].planResult===first && a.processTimeline[0].afterMessage===1)
+    saveProcessTimelineContent(a,'保存过程 HTML')
+    ok('后续过程 HTML 保存不会覆盖计划事实',planHistory(a.messages,a.processTimeline)===first)
+    recordProcessTimeline(a.id,{type:'tool:result',result:latest})
+    ok('后台更新只影响目标会话的最新计划',planHistory(a.messages,a.processTimeline)===latest && planHistory(b.messages,b.processTimeline)==='')
+    flushSessionStore()
+    const persisted = JSON.parse(localStorage.getItem('dsh-sessions-v1')).__recent__.find(item=>item.id===a.id)
+    ok('运行中计划随现有会话存储落盘并可恢复',planHistory(persisted.messages,persisted.processTimeline)===latest)
+    ok('新一轮用户消息不会误恢复旧计划',planHistory(a.messages.concat([{role:'user',content:'下一轮'}]),a.processTimeline)==='')
+    updateSessionMessages(a.id,[user,{role:'tool',content:latest}],null)
+    ok('权威快照接管计划并清除临时位置事实',a.processTimeline.every(item=>!item.planResult) && planHistory(a.messages,a.processTimeline)===latest)
+    sessionStore.__recent__=[]
+    saveSessionStore()
+  }
   // --- 项目列表渲染 ---
   renderProjectList()
   const listEl = document.getElementById('projectList')
@@ -1756,6 +1780,76 @@ const checks = `
       && firstStored.content.length === 1 && firstStored.content[0].type === 'image_url',
     JSON.stringify(firstStored && firstStored.content))
 
+  /* 滚动位置决定回到底部按钮，阅读历史时流式更新不能拉回底部。 */
+  const scrollHost = byId('messages')
+  setupMessageScroll()
+  scrollHost.scrollHeight = 1200
+  scrollHost.clientHeight = 400
+  scrollHost.scrollTop = 800
+  updateScrollToLatest()
+  ok('到底时隐藏回到底部按钮', byId('scrollToLatest').classList.contains('hidden'))
+  scrollHost.scrollTop = 100
+  for (const listener of scrollHost._listeners.scroll || []) listener({})
+  ok('离开底部显示回到底部按钮', !byId('scrollToLatest').classList.contains('hidden'))
+  scrollToBottom()
+  ok('流式更新不打断向上阅读', scrollHost.scrollTop === 100)
+  byId('scrollToLatest').click()
+  ok('点击按钮恢复跟随并滚到底部', scrollHost.scrollTop === scrollHost.scrollHeight
+    && byId('scrollToLatest').classList.contains('hidden'))
+  scrollHost.scrollTop = 0
+  scrollHost.scrollHeight = 100
+  updateScrollToLatest()
+  ok('内容不足一屏不显示按钮', byId('scrollToLatest').classList.contains('hidden'))
+  followLatestMessage = true
+
+  /* 普通默认目录设置只保存配置，不切全局工作区、不清空会话。 */
+  const savedDshForWorkspace = Object.assign({}, window.dsh)
+  let workspaceSaves = 0
+  window.dsh.isDesktop = true
+  window.dsh.pickFolder = async () => '/ws/new-personal'
+  window.dsh.setWorkspace = async () => { throw Error('must not retarget workers') }
+  window.dsh.saveSettings = async (patch) => {
+    workspaceSaves++
+    ok('目录选择仅写 recentWorkspacePath', Object.keys(patch).join(',') === 'recentWorkspacePath')
+    Object.assign(settingsState, patch)
+    return JSON.parse(JSON.stringify(settingsState))
+  }
+  await chooseDefaultWorkspace()
+  ok('原生文件夹选择保存并回填路径', state.settings.recentWorkspacePath === '/ws/new-personal'
+    && byId('defaultWorkspacePath').textContent === '/ws/new-personal' && !byId('chooseDefaultWorkspace').disabled)
+  window.dsh.pickFolder = async () => ''
+  await chooseDefaultWorkspace()
+  ok('取消选择不保存', workspaceSaves === 1)
+  window.dsh.saveSettings = async () => Object.assign({}, settingsState, { recentWorkspacePath: '/ws/safe-fallback' })
+  await saveDefaultWorkspace('/ws/project-child')
+  ok('以保存响应回填被修正的目录并提示', byId('defaultWorkspacePath').textContent === '/ws/safe-fallback'
+    && byId('statusLine').textContent.indexOf('已改用默认目录') !== -1)
+  const longPath = '/a/very/long/workspace/path/that/needs/truncation'
+  const shortened = shortenPath(longPath)
+  renderDefaultWorkspace()
+  ok('超长路径只显示中段省略，完整值留在 title', longPath.length > 46 && shortened.indexOf('...') > 0
+    && shortened.length <= 46 && longPath.startsWith(shortened.slice(0, 4)) && longPath.endsWith(shortened.slice(-4))
+    && byId('defaultWorkspacePath').title === '/ws/safe-fallback')
+  window.dsh.saveSettings = async (patch) => {
+    ok('重置只提交空字符串以恢复默认目录', patch.recentWorkspacePath === '')
+    return Object.assign({}, settingsState, { recentWorkspacePath: '/ws/default-workspace' })
+  }
+  await resetDefaultWorkspace()
+  ok('重置后回填服务端默认目录', byId('defaultWorkspacePath').textContent === '/ws/default-workspace'
+    && byId('statusLine').textContent.indexOf('已恢复默认目录') !== -1)
+  window.dsh.isDesktop = false
+  byId('dirBrowserModal').classList.add('hidden')
+  window.dsh.pickNativeFolder = async () => ({ canceled: true })
+  await chooseDefaultWorkspace()
+  ok('网页原生选择取消不打开目录浏览器', byId('dirBrowserModal').classList.contains('hidden'))
+  window.dsh.pickNativeFolder = async () => { throw Error('NO_NATIVE_PICKER') }
+  await chooseDefaultWorkspace()
+  ok('网页回退浏览器绑定默认目录保存而非项目目录', state.dirSelectCallback === saveDefaultWorkspace)
+  byId('dirBrowserModal').classList.add('hidden')
+  delete window.dsh.pickNativeFolder
+  Object.assign(window.dsh, savedDshForWorkspace)
+  state.settings = settingsState
+
   /* 2026-11-08 用户报「普通聊天串到项目工作目录」：发送时必须按会话计算工作区。 */
   const s1MessageCount = findSessionById('s1').messages.length
   settingsState.projects = [{ id: 'project_a', name: '项目A', folders: ['/ws/project'] }]
@@ -1817,6 +1911,7 @@ const checks = `
   state.runs = {}
   applyRunState()
   flushPendingMessage()
+  await Promise.resolve()
   ok('宿主跑完后队列能冲出去', state.pendingMessages.length === 0 && window.__sendCalls.length === 1,
     'calls=' + window.__sendCalls.length)
   state.runs = {}
@@ -1942,14 +2037,14 @@ const checks = `
     'send=[' + sendEl.className + '] disabled=' + sendEl.disabled)
   state.runs = { s1: true }
   applyRunState()
-  ok('只有本会话在跑：提示条收起、发送收走、只留停止',
-    hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') !== -1
+  ok('只有本会话在跑：仍可发送后续消息或停止',
+    hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') === -1
       && stopEl.className.indexOf('hidden') === -1,
     'hint=[' + hintEl.className + '] send=[' + sendEl.className + ']')
   state.runs = { s1: true, session_a: true, session_b: true }
   applyRunState()
   ok('池满但本会话自己也在跑：不提示「再发会被拒」（他按的是停止，这句不成立）',
-    hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') !== -1
+    hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') === -1
       && stopEl.className.indexOf('hidden') === -1,
     'hint=[' + hintEl.className + ']')
   state.runLimit = 0
@@ -1973,7 +2068,7 @@ const checks = `
   const savedCurrentIdBackup = state.currentSessionId
   const savedCollapsedBackup = { projects: state.sectionCollapsed.projects, recent: state.sectionCollapsed.recent }
   const savedSentBackup = sentHistory.slice()
-  const waitPushes = async () => { await new Promise((r) => setTimeout(r, 30)) }
+  const waitPushes = async () => { flushSessionStore(); await new Promise((r) => setTimeout(r, 30)) }
   window.__uiStorePuts.length = 0
   /* 清掉本地新鲜度时间戳：模拟「本地和服务端本来同步」——不然上一组用例的保存
      会把 stamp 顶成最新，下面的「服务端为准」就变成「本地为准」了。 */
@@ -2009,7 +2104,8 @@ const checks = `
   window.__uiStorePuts.length = 0
   sessionStore.__recent__.push({ id: 'srv2', scope: 'recent', title: '新会话', messages: [] })
   saveSessionStore()
-  ok('saveSessionStore 仍然立即写 localStorage（同步兜底不丢）',
+  flushSessionStore()
+  ok('合并保存刷新后写入 localStorage',
     JSON.parse(localStorage.getItem('dsh-sessions-v1')).__recent__.length === 2, '')
   await waitPushes()
   ok('保存同时把整份 store 推上服务端（in-flight 合并后至多一份）',
@@ -2361,6 +2457,55 @@ const checks = `
       && backgroundTrace.processTimeline[1].html.indexOf('后台过程一') === -1
       && backgroundTrace.processTimeline[1].html.indexOf('后台过程二') !== -1)
 
+  /* 长任务一轮含多次助手回复；afterMessage 是开始时的消息下界，不是回复位置。 */
+  {
+    const paged = { id:'trace-pages', scope:'recent', messages:[{role:'user',content:'长任务'}], processTimeline:[] }
+    for(let i=0;i<36;i++) {
+      const text='长任务回复-'+i+'-结束'
+      paged.messages.push({role:'assistant',content:text})
+      paged.messages.push({role:'tool',content:'工具历史-'+i})
+      paged.processTimeline.push({beforeText:text,afterMessage:1,html:'<div class="thinking-tool">长任务过程-'+i+'-结束</div>'})
+    }
+    sessionStore.__recent__.push(paged)
+    state.currentSessionId=paged.id
+    state.runs={}
+    window.__dshRunningSessions=[]
+    renderMessages(JSON.parse(JSON.stringify(paged)))
+    const windowText=domText(document.getElementById('messagesInner'))
+    ok('长任务窗口化恢复保留可见回复前的过程，不把消息下界当定位结果',windowText.includes('长任务过程-35-结束') && windowText.includes('长任务过程-24-结束') && !windowText.includes('长任务过程-0-结束'))
+    loadEarlierMessages()
+    for(let i=0;historyJob && i<100;i++)await new Promise(resolve=>setTimeout(resolve,0))
+    const firstPageText=domText(document.getElementById('messagesInner'))
+    ok('回填历史页不提前补入后续页过程，也不重复可见页过程',firstPageText.split('长任务过程-35-结束').length===2 && firstPageText.includes('长任务过程-4-结束'))
+    while((historyStarts.get(paged.id)||0)>0) {
+      loadEarlierMessages()
+      for(let i=0;historyJob && i<100;i++)await new Promise(resolve=>setTimeout(resolve,0))
+      if(historyJob)break
+    }
+    const fullTrace=domText(document.getElementById('messagesInner'))
+    ok('载入全部历史后每段过程只出现一次并位于所属回复前',Array.from({length:36},(_,i)=>i).every(i=>fullTrace.split('长任务过程-'+i+'-结束').length===2 && fullTrace.indexOf('长任务过程-'+i+'-结束')<fullTrace.indexOf('长任务回复-'+i+'-结束')))
+    renderMessages(JSON.parse(JSON.stringify(paged)))
+    ok('同一长会话再次重建仍保留当前窗口过程',domText(document.getElementById('messagesInner')).includes('长任务过程-35-结束'))
+    paged.processTimeline.push({beforeText:'',afterMessage:paged.messages.length,html:'<div class="thinking-tool">未完成的尾部过程</div>'})
+    state.runs[paged.id]=true
+    window.__dshRunningSessions=[paged.id]
+    renderMessages(paged)
+    ok('运行中长会话同时保留已定位过程和未完成的尾部过程',domText(document.getElementById('messagesInner')).includes('长任务过程-35-结束') && state.currentThinking.innerHTML.includes('未完成的尾部过程'))
+    state.currentSessionId='s1'
+    renderMessages(findSessionById('s1'))
+    state.currentSessionId=paged.id
+    renderMessages(paged)
+    await handleEvent({type:'assistant:thinking',sessionId:paged.id,text:'切回后继续执行'})
+    flushProcessSaves()
+    ok('运行中切走再切回后续写不覆盖尾部，也不重复历史过程',paged.processTimeline[paged.processTimeline.length-1].html.includes('未完成的尾部过程') && paged.processTimeline[paged.processTimeline.length-1].html.includes('切回后继续执行') && paged.processTimeline.filter(entry=>entry.html.includes('长任务过程-35-结束')).length===1)
+    const repeated=locateProcessTimeline([{beforeText:'相同回复',afterMessage:1,html:'甲'},{beforeText:'相同回复',afterMessage:1,html:'乙'}],[{role:'user',content:'请求'},{role:'assistant',content:'相同回复'},{role:'tool',content:'工具'},{role:'assistant',content:'相同回复'}])
+    ok('重复回复文本按出现顺序定位不同过程',repeated[0].beforeMessage===1 && repeated[1].beforeMessage===3)
+    state.runs={}
+    window.__dshRunningSessions=[]
+    sessionStore.__recent__=sessionStore.__recent__.filter(item=>item.id!==paged.id)
+    state.currentSessionId='s1'
+    renderMessages(findSessionById('s1'))
+  }
   /* ⑨ 模型切换的显示：点回「这家自己那个 model」时也不能漏渲染。
      selectProviderModel 里 name === model.model 的早返回分支只调了 renderProviderList，
      没调 renderModelSelect —— 输入框上的标签还是旧模型（用户看到的「没切换成功」）。 */
@@ -2660,7 +2805,7 @@ const checks = `
   const runningFirstId = state.currentSessionId
   ok('首次直接聊天运行中可停止，账本使用自动会话 id',
     Boolean(runningFirstId) && currentRunning()
-      && stopEl.className.indexOf('hidden') === -1 && sendEl.className.indexOf('hidden') !== -1,
+      && stopEl.className.indexOf('hidden') === -1 && sendEl.className.indexOf('hidden') === -1,
     'running=' + runningFirstId)
   finishFirstSend(true)
   await firstPending
@@ -3041,6 +3186,14 @@ const checks = `
       && document.getElementById('messagesInner').querySelectorAll('.bubble.assistant').length === 1)
   await handleEvent({ type: 'tool:start', sessionId: 'reconnect-stream', requestId: 'turn:2:4', name: 'read_file', args: { path: 'done.txt' } })
   ok('错过重连事件后新工具步骤也会清理旧半截正文', streamBody() === null)
+  await handleEvent({type:'assistant:delta',sessionId:'reconnect-stream',requestId:'guard:1:1',text:'我要执行，我要写文件，重复的草稿'})
+  await handleEvent({type:'assistant:retry',sessionId:'reconnect-stream',requestId:'guard:1:1',reason:'correct-output',text:'检测到重复动作承诺，正在纠偏一次',delayMs:0})
+  ok('重复输出纠偏清除半截正文，保留真实工具过程且仍可停止',streamBody()===null && currentRunning() && findSessionById('reconnect-stream').processHtml.includes('done.txt') && document.getElementById('statusLine').textContent.includes('纠偏'))
+  await handleEvent({type:'assistant:delta',sessionId:'reconnect-stream',requestId:'guard:1:2',text:'第二次重复草稿'})
+  await handleEvent({type:'assistant:retry',sessionId:'reconnect-stream',requestId:'guard:1:2',reason:'output-stopped',text:'已停止模型重复输出',delayMs:0})
+  ok('重复退化停止也清除失败草稿，不拼入正常回答',streamBody()===null && !domText(document.getElementById('messagesInner')).includes('第二次重复草稿'))
+  ok('防空转错误显示明确的中文停止原因，不冒充工具成功',formatError('MODEL_OUTPUT_LOOP: repetition').includes('已停止') && formatError('MODEL_OUTPUT_LOOP: repetition').includes('工具结果'))
+  setStatus('模型已响应，继续执行')
   await handleEvent({ type: 'finished', sessionId: 'reconnect-stream', execution: { status: 'completed' }, messages: [] })
   ok('重连会话结束后清理重连状态', document.getElementById('statusLine').textContent === '')
 
@@ -3174,8 +3327,8 @@ const checks = `
       && appSrc.indexOf('function bindHistoryAutoLoad()') > 0
       && cssSrc.indexOf('.history-more') > 0)
   ok('切会话先画消息、再异步切项目上下文（两趟网络不再挡首屏）',
-    appSrc.indexOf('function switchProjectContext(project)') > 0
-      && appSrc.lastIndexOf('switchProjectContext(pendingProjectSwitch)') > appSrc.indexOf('renderMessages(fresh)'))
+    appSrc.indexOf('function switchProjectContext(project, sessionId)') > 0
+      && appSrc.lastIndexOf('switchProjectContext(pendingProjectSwitch, sessionId)') > appSrc.indexOf('renderMessages(fresh)'))
   ok('只改 currentSessionId 时发轻量 ui-store（不再重传几 MB 会话库）',
     appSrc.indexOf('scheduleUiStorePush({ light: true })') > 0
       && appSrc.indexOf('if (!(options && options.light)) payload.sessions = sessionStore') > 0

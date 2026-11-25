@@ -197,7 +197,7 @@ async function main() {
     await wait(() => driver.evaluate('!!document.querySelector(".workflow-artifact-dialog[open]")'), 'shared artifact preview in chat')
     await driver.evaluate('document.querySelector(".workflow-artifact-dialog").close();true')
     const sessionsBeforeRestart = await driver.evaluate('Object.values(sessionStore).flat().length')
-    await driver.click('#messages .workflow-suggestion-start')
+    await driver.evaluate('document.querySelector("#messages .workflow-suggestion-start").click();true')
     await wait(async () => (await request('GET', base + '/api/workflows')).runs.length === 2, 'restart creates a new instance in the same conversation')
     const stopped = (await request('GET', base + '/api/workflows')).runs.find(item => item.id !== run.id)
     const stoppedSelector = '#messages [data-run-id="' + stopped.id + '"]'
@@ -222,9 +222,35 @@ async function main() {
     assert(await driver.evaluate('!!document.querySelector("[data-session-id=' + ordinaryId + '] .session-unread")'), 'background completion does not acknowledge unread content')
     await driver.click('[data-session-id="' + ordinaryId + '"]')
     await wait(() => driver.evaluate('document.getElementById("messages").textContent.includes("后台回复验证已完成")&&!document.querySelector("[data-session-id=' + ordinaryId + '] .session-unread")'), 'opening the actual conversation shows the reply and automatically clears unread')
+    assert(await driver.evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(stoppedSelector)})
+      const reply = [...document.querySelectorAll('#messages .bubble.assistant')].find(item => item.textContent.includes('后台回复验证已完成'))
+      return Boolean(card && reply && (card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING))
+    })()`), 'the previous workflow card remains before a newer reply after reload')
+    assert(await driver.evaluate(`getComputedStyle(document.querySelector('#messages [data-chat-message-index]')).contentVisibility === 'auto'`),
+      'Chromium skips offscreen history rendering')
     assert.strictEqual(requests, 5, 'both recommendations use only the tool/result round trip; manual workflow interactions never trigger hidden model requests')
     assert.strictEqual(firstTurnIndexes.length, 2)
     assert.strictEqual(firstTurnIndexes[1].candidate.id, flow.id)
+    await driver.evaluate('document.querySelector("#messages .workflow-suggestion-start").click();true')
+    let active
+    await wait(async () => {
+      const list = await request('GET', base + '/api/workflows')
+      active = list.runs.find(item => item.workflowId === flow.id && item.status === 'waiting')
+      return active
+    }, 'old revision waiting')
+    const currentFlow = (await request('GET', base + '/api/workflows')).workflows.find(item => item.id === flow.id)
+    const saved = await request('POST', base + '/api/workflows/save', {
+      ...currentFlow, nodes: currentFlow.nodes.map(item => item.type === 'human' ? { ...item, title: '新版人工节点' } : item)
+    })
+    await driver.evaluate('document.querySelector("#messages .workflow-suggestion-start").click();true')
+    await wait(async () => {
+      const list = await request('GET', base + '/api/workflows')
+      return list.runs.some(item => item.workflowId === flow.id && item.revision === saved.revision && item.status === 'waiting')
+    }, 'updated recommendation starts the latest revision despite old waiting instance')
+    const previous = await request('POST', base + '/api/workflows/detail', { id: active.id })
+    assert.strictEqual(previous.revision, currentFlow.revision)
+    assert(!previous.workflow.nodes.some(item => item.title === '新版人工节点'))
     console.log('Workflow chat e2e passed: first-request discovery, compact recommendation with optional panel, start/forms in the originating chat without new conversations, repeat-click reuse, multiple runs, legacy references, dark/light hover/focus, submission/review/rejection, reload, artifacts, stop and streaming background unread with automatic acknowledgement; Chromium108')
   } catch (error) {
     console.error(logs.slice(-1200))
