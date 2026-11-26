@@ -193,7 +193,7 @@ class Agent {
       if (signal.aborted) onAbort()
     })
     const ready = this.plugins.ready()
-    const pending = (cancelled ? Promise.race([ready, cancelled]) : ready).then(() => {
+    const work = ready.then(() => {
       if (signal && signal.aborted) throw new Error('ABORTED')
       if (this.disposed) throw new Error('AGENT_DISPOSED: this worker is no longer available')
       const ui = require('../contracts/generative-ui')
@@ -201,6 +201,9 @@ class Agent {
       this.rendererCapabilities = ui.negotiate(uiCapabilities === undefined && test ? ui.capabilities() : uiCapabilities)
       return this.plugins.requireService('agentLoop').run(this, userText, history, images, memory, uiActionId)
     })
+    // 外部取消必须立刻结束本次运行（即使底层模型请求/工具没有及时响应），
+    // 否则服务会一直等 pool.run 返回，面板表现为“停不下来”。
+    const pending = cancelled ? Promise.race([work, cancelled]) : work
     this.runPending = pending
     try { return await pending } finally { this.rendererCapabilities = null; this.runPending = null; if (signal && onAbort) signal.removeEventListener('abort', onAbort) }
   }

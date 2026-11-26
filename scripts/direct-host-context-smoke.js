@@ -37,6 +37,7 @@ async function main() {
         return
       }
       modelBodies.push(body)
+      if (scenario === 'stuck') return
       if (scenario === 'slow') {
         const timer = setTimeout(() => {
           if (res.writableEnded) return
@@ -168,6 +169,17 @@ async function main() {
     assert(Date.now() - cancelStart < 3000, 'cancel must stop the run promptly')
     scenario = 'plain'
     console.log('PASS cancel aborts the in-flight model request promptly')
+    // 即使模型连接卡住不返回，取消也必须结束服务侧运行，不能等底层请求。
+    scenario = 'stuck'
+    const stuckStart = Date.now()
+    const pendingStuck = send(panelA.route, panelA.token, 'direct_cancel_stuck')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/cancel', panelA.token, {})).status, 200)
+    const stuckRun = await pendingStuck
+    assert(stuckRun.failed === true || (stuckRun.execution && stuckRun.execution.status === 'cancelled'), 'stuck run must finish as cancelled')
+    assert(Date.now() - stuckStart < 2000, 'cancel must finish even when the model request is stuck')
+    scenario = 'plain'
+    console.log('PASS cancel finishes even when the model request is stuck')
 
     const before = modelBodies.length
     await request(port(), 'POST', '/api/v1/direct/context', key, { clientId, active: false })
