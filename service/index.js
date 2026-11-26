@@ -149,10 +149,24 @@ async function createService(options) {
   if (publicUrl.protocol === 'http:' && !['127.0.0.1', '::1', 'localhost'].includes(listenHost) && !(allowLan && (listenHost === '0.0.0.0' || listenHost === publicUrl.hostname))) throw Error('SERVICE_HTTP_LOOPBACK_ONLY')
   const home = path.resolve(options.home)
   const repo = new ServiceRepository(home, { eventBufferMaxBytes: messageBodyMaxBytes * 2 + 4 * 1024 * 1024 })
-  // 桌面交付与主应用共享模型设置，数据目录仍保持独立。
+  // 远程会话使用独立的模型/运行设置；共享宿主只提供插件与工作区，不再双向同步模型选择。
   const shared = Boolean(options.plugins && options.pool)
   if (Boolean(options.plugins) !== Boolean(options.pool)) throw Error('SERVICE_RUNTIME_INCOMPLETE')
-  const settings = shared ? options.plugins.settings : new SettingsStore(config.settingsHome ? path.resolve(config.settingsHome) : home)
+  const desktopSettings = shared ? options.plugins.settings : null
+  const settings = shared
+    ? new SettingsStore(config.settingsHome ? path.resolve(config.settingsHome) : path.join(home, 'service-settings'))
+    : new SettingsStore(config.settingsHome ? path.resolve(config.settingsHome) : home)
+  if (shared && desktopSettings && desktopSettings.data) {
+    // 仅首次建立远程设置时复制工作区与现有模型；之后独立持久化，互不影响。
+    const base = desktopSettings.data, seed = {}
+    if (!Array.isArray(settings.data.models) || settings.data.models.length === 0) {
+      if (Array.isArray(base.models) && base.models.length) seed.models = JSON.parse(JSON.stringify(base.models))
+      if (base.currentModelId) seed.currentModelId = base.currentModelId
+    }
+    if (!settings.data.workspacePath && base.workspacePath) seed.workspacePath = base.workspacePath
+    if (!settings.data.recentWorkspacePath && base.recentWorkspacePath) seed.recentWorkspacePath = base.recentWorkspacePath
+    if (Object.keys(seed).length) settings.update(seed)
+  }
   const assets = shared ? null : new AssetStore(path.join(home, 'assets'))
   const plugins = shared ? options.plugins : new PluginHost({ settings, workspaceRoot: settings.data.workspacePath, serviceRepository: repo, serviceOnly: true, ...(config.licensingHome ? { licensing: { home: config.licensingHome } } : {}), corePlugins: {
     'core/sessions': require('../src/main/service/memory-sessions'),
@@ -191,18 +205,14 @@ async function createService(options) {
         const newPart = index >= 0 ? safe.messages.slice(index) : safe.messages.slice(run.trimmedCount || 0)
         const userIndex = newPart.findIndex(message => message.role === 'user')
         if (userIndex >= 0 && run.displayText !== undefined) {
-          const entry = newPart[userIndex]
-          const content = Array.isArray(entry.content)
-            ? entry.content.map(part => part.type === 'text' || part.type === 'input_text' ? { ...part, text: run.displayText } : part)
-            : run.displayText
-          newPart[userIndex] = { ...entry, content }
-        } else if (run.displayText && attachments.refs(run.displayText).length) {
-          newPart.unshift({ role: 'user', content: run.displayText })
+          newPart[userIndex] = run.displayMessage
+        } else if (run.displayMessage) {
+          newPart.unshift(run.displayMessage)
         }
         safe.messages = run.fullHistory.concat(newPart).filter(item => item.role !== 'system')
       }
       if (safe.failureMessage) {
-        safe.messages = (Array.isArray(safe.messages) ? safe.messages : run.fullHistory.concat({ role: 'user', content: run.displayText })).concat({ role: 'assistant', content: safe.failureMessage })
+        safe.messages = (Array.isArray(safe.messages) ? safe.messages : run.fullHistory.concat(run.displayMessage)).concat({ role: 'assistant', content: safe.failureMessage })
         delete safe.failureMessage
       }
       if (safe.type === 'finished' && safe.execution?.status === 'exhausted' && Array.isArray(safe.messages)) {
@@ -241,7 +251,7 @@ async function createService(options) {
     }
   }
   const pool = shared ? options.pool.createIngress(poolOptions) : new AgentPool(poolOptions)
-  let server, removePrompt, detachWorkflowRemote, mounted = false, ragflowMounted = false
+  let server, removePrompt, removeAttachmentTool, detachWorkflowRemote, mounted = false, ragflowMounted = false
   try {
     if (shared) {
       if (plugins.get('hostConnector') || plugins.plugins.has('service/host-connector')) throw Error('SERVICE_ALREADY_MOUNTED')
@@ -261,6 +271,19 @@ async function createService(options) {
     // 直连浏览器宿主：每个 HESYN 页面/面板用自己的 clientId 保持一条 SSE 连接和一份上下文。
     // 会话在创建或续票时绑定 clientId，工具调用与事件只回给该客户端，其他面板互不可见。
     const direct = directKey ? { key: directKey, clients: new Map() } : null
+    removeAttachmentTool = plugins.tools.register({
+      name: 'attachment_read',
+      plugin: 'service/chat-attachments',
+      permission: 'read',
+      description: '读取当前远程会话已上传的文档正文。使用消息附件中的 id，长文按 nextOffset 分页。仅支持本会话附件。',
+      parameters: { type: 'object', properties: { id: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['id'], additionalProperties: false },
+      available: context => Boolean(context.agent?.serviceBinding && repo.data.sessions[context.agent.serviceBinding.id] === context.agent.serviceBinding),
+      execute: async (args, context) => {
+        const binding = context.agent?.serviceBinding
+        if (!binding || repo.data.sessions[binding.id] !== binding) throw Error('ATTACHMENT_SESSION_REQUIRED')
+        return JSON.stringify(await attachments.readText(attachmentRoot, binding.id, args.id, args.offset))
+      }
+    })
 
 // 远程会话/流程节点通过 HESYN 能力网关（HTTP）调用宿主能力，和面板内直连工具并列。
 const hostApiTool = direct && typeof plugins.tools.register === 'function' && !plugins.tools.get('hesyn_host_call')
@@ -408,8 +431,8 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
           if (requireOnline && !isLive()) return false
           if (tool.plugin === 'service/host-connector') return repo.data.sessions[id].tools[tool.name] === fingerprint(tool)
           if (tool.name === 'hesyn_host_call' && tool.plugin === 'service/host-api') return true
-          return tool.plugin === 'core/mcp' && tool.name.startsWith('mcp__') ||
-            ['read_file', 'write_file', 'list_dir', 'load_skill'].includes(tool.name)
+          // 远程会话只使用前端提供的能力与基础文件工具，默认不暴露 MCP 场景工具。
+          return ['read_file', 'write_file', 'list_dir', 'load_skill'].includes(tool.name)
         }
       }
     }
@@ -434,10 +457,14 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       ['entity_update', 'write', '按字段修改装备，必须携带当前 revision'],
       ['entity_delete', 'write', '删除装备，必须携带当前 revision'],
       ['hesyn_capabilities', 'read', '列出场景可执行能力'],
-      ['hesyn_call', 'command', '调用场景能力']
+      ['hesyn_call', 'command', '调用场景能力'],
+      ['hesyn_batch', 'command', '向当前 SageFlow 窗口一次提交多项参数已知的场景操作，按顺序返回结果。依赖尚未知的真实 ID 时分批。'],
+      ['hesyn_operation', 'read', '按原 operationId 查询当前窗口的操作回执。'],
+      ['scene_capture', 'read', '截取当前可见的真实地球画面和相机参数，供检查构图与主体可见性。']
     ].map(([name, permission, description]) => {
       const schemas = {
         get_context: { type: 'object', properties: {}, additionalProperties: false },
+        scene_capture: { type: 'object', properties: {}, additionalProperties: false },
         list_equipment: { type: 'object', properties: {}, additionalProperties: false },
         get_selected_entity: { type: 'object', properties: {}, additionalProperties: false },
         entity_list: { type: 'object', properties: {}, additionalProperties: false },
@@ -446,7 +473,15 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         entity_create: { type: 'object', properties: { resourceId: { type: 'string' }, point: { type: 'object' }, operationId: { type: 'string' } }, required: ['resourceId', 'point'], additionalProperties: false },
         entity_update: { type: 'object', properties: { id: { type: 'string' }, expectedRevision: { type: 'integer' }, patch: { type: 'object' }, operationId: { type: 'string' } }, required: ['id', 'expectedRevision', 'patch'], additionalProperties: false },
         entity_delete: { type: 'object', properties: { id: { type: 'string' }, expectedRevision: { type: 'integer' }, operationId: { type: 'string' } }, required: ['id', 'expectedRevision'], additionalProperties: false },
-        hesyn_call: { type: 'object', properties: { capabilityId: { type: 'string' }, input: { type: 'object' }, operationId: { type: 'string' }, confirmed: { type: 'boolean' } }, required: ['capabilityId', 'input'], additionalProperties: false }
+        hesyn_call: { type: 'object', properties: { capabilityId: { type: 'string' }, input: { type: 'object' }, operationId: { type: 'string' }, confirmed: { type: 'boolean' } }, required: ['capabilityId', 'input'], additionalProperties: false },
+        hesyn_batch: { type: 'object', properties: {
+          stopOnError: { type: 'boolean', default: true },
+          operations: { type: 'array', minItems: 1, maxItems: 100, items: {
+            type: 'object', properties: { capabilityId: { type: 'string', minLength: 3, maxLength: 80 }, input: { type: 'object' }, operationId: { type: 'string', minLength: 1, maxLength: 128 } },
+            required: ['capabilityId', 'input', 'operationId'], additionalProperties: false
+          } }
+        }, required: ['operations'], additionalProperties: false },
+        hesyn_operation: { type: 'object', properties: { operationId: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['operationId'], additionalProperties: false }
       }
       return { name, permission, description, parameters: schemas[name] }
     })
@@ -518,7 +553,11 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       let grant = raw ? panelTokens.get(hash(raw)) : null
       if (!grant) grant = repo.data.cookies[hash(cookie(req, 'agent_session'))]
       if (!grant || grant.expiresAt <= Date.now()) return null
-      if (req.method !== 'GET' && req.headers.origin !== publicUrl.origin && !panelOrigin(req.headers.origin)) throw problem(403, 'ORIGIN_DENIED')
+      const origin = req.headers.origin
+      let sameHost = false
+      try { sameHost = Boolean(origin) && new URL(origin).hostname === publicUrl.hostname } catch (_) {}
+      // 面板令牌已校验；同一宿主地址（页面与服务端口不同）允许写设置，避免 LAN 页面被 403。
+      if (req.method !== 'GET' && origin !== publicUrl.origin && !panelOrigin(origin) && !sameHost) throw problem(403, 'ORIGIN_DENIED')
       return users.find(item => item.id === grant.userId) || null
     }
     function modelView() {
@@ -571,9 +610,9 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       }
       if (Object.keys(patch).length) settings.update(patch)
     }
-    // 模型配置以桌面 Agent 为唯一来源：每条消息前重新读取，不再维护第二套。
+    // 共享宿主使用独立的远程模型设置，不再从桌面 modelsFile 同步或回写。
     function refreshModels() {
-      if (!config.modelsFile) return
+      if (shared || !config.modelsFile) return
       try {
         const source = JSON.parse(fs.readFileSync(config.modelsFile, 'utf8'))
         const fields = ['models', 'currentModelId', 'maxIterations', 'contextWindowTokens', 'maxTokens', 'baseURL', 'apiKey', 'model', 'thinking']
@@ -583,9 +622,9 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       } catch (error) {}
     }
 
-    // 面板切换/编辑模型后写回桌面 Agent 的同一份设置，保持单一来源。
+    // 面板切换/编辑模型只写远程设置，不回写桌面 Agent。
     function persistModels() {
-      if (!config.modelsFile) return
+      if (shared || !config.modelsFile) return
       try {
         const source = JSON.parse(fs.readFileSync(config.modelsFile, 'utf8'))
         const data = settings.data
@@ -615,6 +654,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         const user = users.find(item => item.id === binding.userId), host = hosts.find(item => item.id === binding.hostId)
         const permitted = tool.plugin === 'core/workflow-tools' ? serviceTools : binding.tools
         if (!hostAllowed(user, host)) return false
+        if (tool.name === 'attachment_read' && tool.plugin === 'service/chat-attachments') return true
         if (plugins.get('ragflow')?.permits(binding.id, tool)) return true
         if (desktopFileOrigin && binding.hostId === 'hesyn' && binding.userId === 'direct' &&
             plugins.get('mcp')?.allowsLocalHesynTool(tool)) return true
@@ -911,15 +951,47 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         res.on('close', () => input.destroy())
         input.pipe(res); return
       }
+      const sessionSnapshot = () => {
+        const workflowRun = plugins.get('workflows')?.sessionRun(id) || null
+        return { sessionId: id, userId: binding.userId, hostId: binding.hostId, epoch: repo.epoch, running: runs.has(id), requestId: (runs.get(id) || {}).requestId || '', execution: null, messageBodyMaxBytes, historyCheckpoint: true, workflowRun }
+      }
+      const sessionApprovals = () => Array.from(approvals.values()).filter(item => item.sessionId === id).map(({ id: approvalId, request, expiresAt, workflow }) => ({ id: approvalId, request, expiresAt, ...(workflow ? { workflow } : {}) }))
+      const readEvents = (after, epoch) => {
+        const gap = repo.eventGap(id, after, epoch)
+        const events = gap ? [] : repo.events(id, after).slice(0, 500)
+        const checkpoint = gap ? repo.eventCheckpoint(id, after, epoch) : null
+        return { events, epoch: repo.epoch, gap, cursor: events.length ? events[events.length - 1].sequence : after, checkpoint }
+      }
       if (action === '/events/stream' && req.method === 'GET') {
+        const live = url.searchParams.get('mode') === 'events'
+        let cursor = Number(url.searchParams.get('after') || 0)
+        const epoch = url.searchParams.get('epoch') || ''
+        if (live && (!Number.isSafeInteger(cursor) || cursor < 0)) throw problem(400, 'CURSOR_INVALID')
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no' })
-        const wake = () => { if (!res.writableNeedDrain) res.write('data: changed\n\n') }
+        let scheduled, needsFlush = false
+        const wake = () => {
+          if (scheduled || res.writableEnded || res.destroyed) return
+          if (res.writableNeedDrain) { needsFlush = true; return }
+          needsFlush = false
+          scheduled = setImmediate(() => {
+            scheduled = undefined
+            if (res.writableEnded || res.destroyed) return
+            if (!live) { res.write('data: changed\n\n'); return }
+            try { bindingFor(req, id) } catch (_) { res.end(); return }
+            const result = readEvents(cursor, epoch)
+            res.write('data: ' + JSON.stringify({ ...result, snapshot: sessionSnapshot(), approvals: sessionApprovals() }) + '\n\n')
+            if (result.gap) { res.end(); return }
+            cursor = result.cursor
+          })
+        }
         const heartbeat = setInterval(() => {
           try { bindingFor(req, id); wake() } catch (_) { res.end() }
         }, 15000)
         eventStreams.add(res)
         repo.notifications.on(id, wake)
+        res.on('drain', () => { if (needsFlush) wake() })
         res.on('close', () => {
+          clearImmediate(scheduled)
           clearInterval(heartbeat)
           repo.notifications.off(id, wake)
           eventStreams.delete(res)
@@ -928,17 +1000,13 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         return
       }
       if (action === '' && req.method === 'GET') {
-        const workflowRun = plugins.get('workflows')?.sessionRun(id) || null
-        json(res, 200, { sessionId: id, userId: binding.userId, hostId: binding.hostId, epoch: repo.epoch, running: runs.has(id), requestId: (runs.get(id) || {}).requestId || '', execution: null, messageBodyMaxBytes, historyCheckpoint: true, workflowRun }); return
+        json(res, 200, sessionSnapshot()); return
       }
       if (action === '/events' && req.method === 'GET') {
         const after = Number(url.searchParams.get('after') || 0)
         if (!Number.isSafeInteger(after) || after < 0) throw problem(400, 'CURSOR_INVALID')
         const epoch = url.searchParams.get('epoch') || ''
-        const gap = repo.eventGap(id, after, epoch)
-        const events = gap ? [] : repo.events(id, after).slice(0, 500)
-        const checkpoint = gap ? repo.eventCheckpoint(id, after, epoch) : null
-        json(res, 200, { events, epoch: repo.epoch, gap, cursor: events.length ? events[events.length - 1].sequence : after, checkpoint }); return
+        json(res, 200, readEvents(after, epoch)); return
       }
       if (action === '/events/ack' && req.method === 'POST') {
         const input = await body(req)
@@ -946,7 +1014,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         json(res, 200, { ok: true }); return
       }
       if (action === '/approvals' && req.method === 'GET') {
-        json(res, 200, { approvals: Array.from(approvals.values()).filter(item => item.sessionId === id).map(({ id: approvalId, request, expiresAt, workflow }) => ({ id: approvalId, request, expiresAt, ...(workflow ? { workflow } : {}) })) }); return
+        json(res, 200, { approvals: sessionApprovals() }); return
       }
       const approval = /^\/approvals\/([0-9a-f-]{36})$/.exec(action)
       if (approval && req.method === 'POST') {
@@ -1090,6 +1158,9 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         const controller = new AbortController()
         controller.requestId = input.requestId
         controller.displayText = input.text
+        controller.displayMessage = { role: 'user', content: input.images.length
+          ? [{ type: 'text', text: input.text }, ...input.images.map(url => ({ type: 'image_url', image_url: { url } }))]
+          : input.text }
         controller.fullHistory = input.history
         const windowTokens = Math.max(4096, Math.floor(Number(settings.data.contextWindowTokens) || 131072))
         const fitted = fitHistory(input.history, Math.floor(windowTokens * 0.6))
@@ -1099,7 +1170,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         if (fitted.dropped) repo.event(id, { type: 'status', text: '已省略较早的 ' + fitted.dropped + ' 条历史以适配模型上下文（窗口 ' + windowTokens + ' tokens）；本地记录未删除。' })
         const pendingRun = (async () => {
           let failureMessages = input.history.slice()
-          failureMessages.push({ role: 'user', content: input.text })
+          failureMessages.push(controller.displayMessage)
           try {
             let context, windowBinding
             if (direct && binding.hostId === 'hesyn' && binding.userId === 'direct') {
@@ -1140,7 +1211,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
                 const index = worker.messages.findIndex(message => message && message.role === 'user' && contentText(message.content) === userText)
                 failureMessages = index >= 0
                   ? input.history.concat(worker.messages.slice(index).filter(message => message.role !== 'system'))
-                  : input.history.concat([{ role: 'user', content: input.images.length ? [{ type: 'text', text: input.text }, ...input.images.map(url => ({ type: 'image_url', image_url: { url } }))] : input.text }])
+                  : input.history.concat(controller.displayMessage)
               }
               plugins.requireService('sessions').clear(worker)
             }
@@ -1179,6 +1250,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         if (detachWorkflowRemote) { detachWorkflowRemote(); detachWorkflowRemote = null }
         await plugins.get('workflows')?.stopServiceRuns(id => Boolean(repo.data.sessions[id]))
         if (removePrompt) removePrompt()
+        if (removeAttachmentTool) await removeAttachmentTool()
         if (shared) {
           await pool.close()
           if (ragflowMounted) await plugins.unload('service/ragflow')
@@ -1191,6 +1263,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
   } catch (error) {
     if (detachWorkflowRemote) { detachWorkflowRemote(); detachWorkflowRemote = null }
     if (removePrompt) removePrompt()
+    if (removeAttachmentTool) await removeAttachmentTool()
     if (shared) {
       await pool.close()
       if (ragflowMounted) await plugins.unload('service/ragflow')

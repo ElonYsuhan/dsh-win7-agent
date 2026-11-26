@@ -21,6 +21,7 @@ async function main() {
   const key = 'direct-fixture-key-0123456789'
   let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0
   const modelBodies = [], hostCalls = [], mcpCalls = [], clients = new Map()
+  const captureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
   const model = http.createServer((req, res) => {
     let raw = ''; req.on('data', chunk => { raw += chunk }); req.on('end', () => {
       const body = JSON.parse(raw)
@@ -37,7 +38,9 @@ async function main() {
       }
       modelBodies.push(body)
       const headless = body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE'))
-      const delta = scenario === 'capabilities' && capabilityCalls++ === 0
+      const delta = scenario === 'capture' && !body.messages.some(message => message.role === 'tool')
+        ? { tool_calls: [{ index: 0, id: 'capture-fixture', type: 'function', function: { name: 'host__hesyn__scene_capture', arguments: '{}' } }] }
+        : scenario === 'capabilities' && capabilityCalls++ === 0
         ? { tool_calls: [{ index: 0, id: 'capability-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_capabilities', arguments: '{}' } }] }
         : headless ? (body.messages.some(message => message.role === 'tool')
           ? { content: '{"outcome":"completed","result":"headless-ok"}' }
@@ -78,7 +81,9 @@ async function main() {
                 }).catch(() => {})
                 continue
               }
-              const result = command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
+              const result = command.tool === 'scene_capture'
+                ? { status: 'succeeded', operationId: 'fixture-frame', result: { camera: { heading: 1 }, width: 1, height: 1, file: { mimeType: 'image/png', base64: captureBase64 } } }
+                : command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
               request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
             }
           }
@@ -160,6 +165,14 @@ async function main() {
     assert.strictEqual(hostCalls.length, 1); assert.strictEqual(hostCalls[0].command.tool, 'hesyn_capabilities'); assert.strictEqual(clientA.contextRequests, 0)
     assert(modelBodies[before].messages.some(m => m.role === 'user' && m.content.includes('fresh-context')))
     console.log('PASS refreshed context and real direct SSE capability call produce a normal final answer')
+    scenario = 'capture'
+    const captureMark = modelBodies.length
+    const capture = await send(panelA.route, panelA.token, 'direct_context_capture')
+    assert.notStrictEqual(capture.failed, true)
+    assert(modelBodies[captureMark + 1].messages.some(message => Array.isArray(message.content) &&
+      message.content.some(part => part.image_url?.url === 'data:image/png;base64,' + captureBase64)))
+    assert(!JSON.stringify(capture.messages).includes(captureBase64))
+    console.log('PASS captured image goes to the model as image input without adding image bytes to chat history')
 
     const historical = await openSession('project-a')
     assert.strictEqual((await context('project-c', 'current-project-c')).status, 200)
@@ -338,17 +351,16 @@ async function main() {
     const fixtureUrl = 'http://127.0.0.1:' + model.address().port
     service.plugins.options.settings.update({ mcpServers: [{ name: 'workflow_fixture', transport: 'http', url: fixtureUrl + '/fixture-mcp', permission: 'read' }] })
     await service.plugins.requireService('mcp').reload()
-    const toolName = 'host__hesyn__entity_list', mcpName = 'mcp__workflow_fixture__echo'
+    const toolName = 'host__hesyn__entity_list'
     const capabilityCatalog = (await request(port(), 'GET', panelA.route + '/workflows', panelA.token)).body.capabilities
     assert(capabilityCatalog.tools.some(tool => tool.name === toolName))
-    assert(capabilityCatalog.tools.some(tool => tool.name === mcpName), JSON.stringify(service.plugins.requireService('mcp').status()))
+    assert(!capabilityCatalog.tools.some(tool => String(tool.name).startsWith('mcp__')), 'remote sessions must not expose MCP tools')
     const skill = '01-app-builtin/workflow-process-designer'
     assert(capabilityCatalog.skills.some(item => item.id === skill))
     const nodes = [
       { id: 'start', type: 'start' },
       { id: 'fixed', type: 'tool', pos: [340, 120], tool: { name: toolName, arguments: {}, permission: 'readonly' } },
       { id: 'agent', type: 'agent', text: 'HEADLESS_WORKFLOW_FIXTURE', skills: [skill], agent: { tools: [toolName] } },
-      { id: 'mcp', type: 'tool', tool: { name: mcpName, arguments: { text: 'workflow-output' }, permission: 'readonly' } },
       { id: 'end', type: 'end', deliverable: { format: 'text', name: '验证结论' } }
     ]
     const draftRoute = panelA.route + '/workflows/drafts'
@@ -375,21 +387,26 @@ async function main() {
     assert.strictEqual(routed.length, 2)
     assert(routed.every(call => call.clientId === clientId && call.command.sessionId === panelA.sessionId && call.command.tool === 'entity_list'))
     assert(modelBodies.some(body => body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE') && message.content.includes('workflow-process-designer'))))
-    assert.strictEqual(mcpCalls.length, 1)
     const delivered = detail.deliverables.find(item => item.status === 'delivered')
     assert(delivered)
     const content = await request(port(), 'GET', panelA.route + '/workflows/runs/' + id + '/artifact?id=' + delivered.id, panelA.token)
-    assert(Buffer.from(content.body.bytes, 'base64').toString('utf8').includes('mcp:workflow-output'))
+    assert.strictEqual(content.status, 200)
+    assert(Buffer.from(content.body.bytes, 'base64').length > 0)
     assert.strictEqual((await context('project-b', 'changed-project')).status, 200)
     const callsBeforeMismatch = hostCalls.length
     const wrongProject = await request(port(), 'POST', panelA.route + '/workflows/run', panelA.token, { workflowId: draftId, confirmed: true })
     assert.strictEqual(wrongProject.status, 400)
     assert.strictEqual(hostCalls.length, callsBeforeMismatch)
     assert.strictEqual((await context('project-a', 'reconnected-context')).status, 200)
+    const operations = [
+      { operationId: 'batch-first', capabilityId: 'fixture.first', input: {} },
+      { operationId: 'batch-second', capabilityId: 'fixture.second', input: {} }
+    ]
     const writeNodes = [
       { id: 'start', type: 'start' },
       { id: 'create', type: 'tool', tool: { name: 'host__hesyn__entity_create', permission: 'workspace', arguments: { resourceId: 'isolated-fixture', point: {} } } },
       { id: 'capability', type: 'tool', tool: { name: 'host__hesyn__hesyn_call', permission: 'workspace', arguments: { capabilityId: 'fixture.write', input: {} } } },
+      { id: 'batch', type: 'tool', tool: { name: 'host__hesyn__hesyn_batch', permission: 'workspace', arguments: { operations } } },
       { id: 'end', type: 'end' }
     ]
     const writeDraft = await request(port(), 'POST', draftRoute, panelA.token, { name: '宿主写入审批', version: 2, nodes: writeNodes,
@@ -409,7 +426,7 @@ async function main() {
       }
       throw Error('Workflow write approval did not reach the session')
     }
-    for (let step = 0; step < 2; step++) {
+    for (let step = 0; step < 3; step++) {
       const approval = await pendingWorkflowApproval()
       assert.strictEqual(hostCalls.length, writesBefore + step, 'the host must not receive any call before explicit approval')
       const decision = await request(port(), 'POST', approvalsRoute + '/' + approval.id, panelA.token, { approved: true, remember: 'session' })
@@ -418,10 +435,11 @@ async function main() {
     }
     await waitFor(() => workflowService.detail({ id: writeRun.body.runId }).status === 'succeeded', 'approved remote writes')
     assert.deepStrictEqual(hostCalls.slice(writesBefore).map(call => [call.clientId, call.command.tool]), [
-      [clientId, 'entity_create'], [clientId, 'hesyn_call']
+      [clientId, 'entity_create'], [clientId, 'hesyn_call'], [clientId, 'hesyn_batch']
     ])
+    assert.deepStrictEqual(hostCalls[writesBefore + 2].command.args.operations, operations)
     console.log('PASS remote Host writes and generic Host capability calls require and receive individual approvals')
-    console.log('PASS scoped draft revisions, real SSE tool/Agent calls, bound skill, MCP, delivery and project switch rejection')
+    console.log('PASS scoped draft revisions, real SSE tool/Agent calls, bound skill, no remote MCP, delivery and project switch rejection')
     // 各自消息只带自己的上下文，不串用另一个面板的项目快照。
     let mark = modelBodies.length
     await send(panelA.route, panelA.token, 'multi_message_a')
@@ -510,6 +528,7 @@ async function main() {
     assert.strictEqual(three.body.clients, 3)
     await closeClient(clientC)
     console.log('PASS reconnected panel resumes its project and further panels can join')
+
   } finally {
     if (clientA) clientA.stream.destroy()
     if (clientB) clientB.stream.destroy()
