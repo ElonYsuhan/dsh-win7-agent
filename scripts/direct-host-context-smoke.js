@@ -111,6 +111,8 @@ async function main() {
               }
               const result = command.tool === 'scene_capture'
                 ? { status: 'succeeded', operationId: 'fixture-frame', result: { camera: { heading: 1 }, width: 1, height: 1, file: { mimeType: 'image/png', base64: captureBase64 } } }
+                : command.args?.capabilityId === 'app.navigate'
+                  ? { status: 'succeeded', result: { navigated: true, moduleReady: false } }
                 : command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
               request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
             }
@@ -265,6 +267,21 @@ async function main() {
     assert.strictEqual((await context(null, 'current-home')).status, 200)
     assert.notStrictEqual((await send(historical.route, token.body.token, 'global_chat_return_home')).failed, true)
     console.log('PASS global chat reopens project history, follows the exact window and pins tool calls to the turn project')
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: null, page: { kind: 'home', ready: true },
+      visibleProjects: ['a', 'b', 'c'].map((id) => ({ id, name: '测试项目 ' + id }))
+    })).status, 200)
+    const navigationModels = modelBodies.length
+    const navigationCalls = hostCalls.length
+    const navigationStarted = Date.now()
+    const opened = await send(historical.route, token.body.token, 'direct_open_third', '是的，进入到第三个项目')
+    assert.notStrictEqual(opened.failed, true)
+    assert(opened.messages.some(message => message.role === 'assistant' && message.content.includes('测试项目 c')))
+    assert.strictEqual(modelBodies.length, navigationModels)
+    assert.strictEqual(hostCalls.length, navigationCalls + 1)
+    assert.deepStrictEqual(hostCalls[navigationCalls].command.args,
+      { capabilityId: 'app.navigate', input: { destination: 'scene', projectId: 'c', projectIndex: 3 } })
+    console.log('PASS ordinal navigation with one simulated host call and no model requests: ' + (Date.now() - navigationStarted) + ' ms')
     assert.strictEqual((await context('project-a', 'fresh-context')).status, 200)
 
     const oldOwner = clientId

@@ -154,8 +154,9 @@ module.exports = {
         pending.delete(result.id); clearTimeout(item.timer)
         let hostError = typeof result.error === 'string' ? result.error : (result.receipt && typeof result.receipt.error === 'string' ? result.receipt.error : '')
         const detail = result.result?.error
-        if (!hostError && detail?.code === 'STALE_CONTEXT' && typeof detail.message === 'string') {
-          hostError = 'STALE_CONTEXT: ' + detail.message
+        if (!hostError && ['STALE_CONTEXT', 'APPROVAL_REQUIRED', 'REVISION_CONFLICT', 'INVALID_REQUEST', 'NOT_READY'].includes(detail?.code) &&
+            typeof detail.message === 'string') {
+          hostError = detail.code + ': ' + detail.message
         }
         const suffix = hostError ? ': ' + hostError.slice(0, 2000) : ''
         if (result.status === 'succeeded' && hasResult) item.resolve(result.result)

@@ -99,6 +99,15 @@ function cookie(req, name) {
   const found = values.find(part => part[0] === name)
   return found && found[1] || ''
 }
+function visibleProjectNavigation(text, context) {
+  const command = /^(?:是的[，,]\s*)?(?:进入(?:到)?|打开|切换到)第\s*([1-9]\d?|100|[一二三四五六七八九十])\s*个项目[。！!]?$/u.exec(text.trim())
+  if (!command || context?.page?.kind !== 'home' || context.page.ready !== true ||
+      !Array.isArray(context.visibleProjects) || context.visibleProjects.length === 0) return null
+  const index = Number(command[1]) || '一二三四五六七八九十'.indexOf(command[1]) + 1
+  const project = context.visibleProjects[index - 1]
+  if (!project || typeof project.id !== 'string' || typeof project.name !== 'string') return null
+  return { index, id: project.id, name: project.name }
+}
 async function createService(options) {
   let config = options.config
   const directKey = typeof config.directKey === 'string' && config.directKey.length >= 16 ? config.directKey : ''
@@ -268,7 +277,11 @@ async function createService(options) {
     // first chat prompt (which also enumerates available workflow capabilities).
     plugins.requireService('workflows').list()
     const { hesynWorkflowPrompt } = require('../src/main/service/hesyn-workflow')
-    removePrompt = plugins.requireService('prompts').add(context => hesynWorkflowPrompt(repo, context))
+    removePrompt = plugins.requireService('prompts').add(context => {
+      const workflow = hesynWorkflowPrompt(repo, context)
+      if (!workflow) return workflow
+      return workflow + '\nHESYN 常用项目操作：目标明确时直接调用 app.navigate；缺少项目 ID 时只读一次 project.list。按序号操作以首页当前页的顺序为准。收到 navigated:true 即结束纯导航任务，moduleReady:false 表示模块还在加载；无需读取场景、重复导航或要求用户重发。修改或删除时使用目录中的项目 ID 与 updatedAt。删除交由宿主逐次确认。收到拒绝、版本冲突或项目不存在时直接告知原因，停止重试。'
+    })
     const connector = plugins.requireService('hostConnector')
     // 直连浏览器宿主：每个 HESYN 页面/面板用自己的 clientId 保持一条 SSE 连接和一份上下文。
     // 会话在创建或续票时绑定 clientId，工具调用与事件只回给该客户端，其他面板互不可见。
@@ -1215,6 +1228,28 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
               }
             } else {
               context = await connector.request(binding.hostId, { method: 'context.get', sessionId: id, userId: binding.userId }, { signal: controller.signal })
+            }
+            const navigationTool = 'host__hesyn__hesyn_call'
+            const tool = plugins.tools.get(navigationTool)
+            const navigation = windowBinding && !input.images.length && tool &&
+              binding.tools[navigationTool] === fingerprint(tool) &&
+              visibleProjectNavigation(input.text, context)
+            if (navigation) {
+              const receipt = await connector.request('hesyn', {
+                method: 'tools.call', sessionId: id, userId: binding.userId, tool: 'hesyn_call',
+                expectedProjectId: windowBinding.projectId,
+                args: {
+                  capabilityId: 'app.navigate',
+                  input: { destination: 'scene', projectId: navigation.id, projectIndex: navigation.index }
+                }
+              }, { signal: controller.signal, connectionKey: windowBinding.clientId })
+              if (!['succeeded', 'replayed'].includes(receipt?.status) || receipt.result?.navigated !== true)
+                throw Error('NAVIGATION_UNVERIFIED: 宿主未确认路由已切换')
+              const reply = '已切到第 ' + navigation.index + ' 个项目「' + navigation.name + '」的场景构建' +
+                (receipt.result.moduleReady === false ? '，页面正在加载。' : '。')
+              repo.data.receipts[key].status = 'completed'
+              repo.event(id, { type: 'finished', requestId: input.requestId, messages: attachments.displayMessages(failureMessages.concat({ role: 'assistant', content: reply })), memory: null })
+              return
             }
             const directChat = binding.hostId === 'hesyn' && binding.userId === 'direct'
             const message = directChat ? input.text : await attachments.modelText(attachmentRoot, id, input.text)
