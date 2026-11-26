@@ -72,7 +72,9 @@ function readWindow(settings) {
 async function windowFor(settings) {
   const configured = positive(settings.contextWindowTokens)
   const live = await readWindow(settings)
-  return Math.min(configured || Infinity, live || DEFAULT_WINDOW)
+  // A missing health endpoint is not a report of a small context window.
+  // The soft input limit still bounds ordinary requests.
+  return live ? Math.min(configured || Infinity, live) : (configured || DEFAULT_WINDOW)
 }
 
 function hostSummary(context) {

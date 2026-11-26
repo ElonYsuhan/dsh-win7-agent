@@ -7,7 +7,7 @@ const path = require('path')
 const http = require('http')
 const crypto = require('crypto')
 const { createService } = require('../service')
-const { fitRequest } = require('../src/main/service/remote-context-budget')
+const { fitRequest, windowFor } = require('../src/main/service/remote-context-budget')
 function request(port, method, route, token, body) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? '' : JSON.stringify(body)
@@ -33,10 +33,14 @@ async function main() {
   const captureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
   const model = http.createServer((req, res) => {
     if (req.url === '/health') {
+      if (scenario === 'metadata-unavailable') {
+        res.writeHead(404); res.end(); return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ model: 'fixture-model', slot_ctx: 32768 }))
       return
     }
+    if (req.method === 'GET') { res.writeHead(404); res.end(); return }
     let raw = ''; req.on('data', chunk => { raw += chunk }); req.on('end', () => {
       const body = JSON.parse(raw)
       if (req.url === '/fixture-mcp') {
@@ -162,6 +166,13 @@ async function main() {
     await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
     service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true } })
     service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4 })
+    scenario = 'metadata-unavailable'
+    const modelSettings = { ...service.plugins.options.settings.data, model: 'fixture-without-health', contextWindowTokens: 131072 }
+    const verifiedWindow = await windowFor(modelSettings)
+    assert.strictEqual(verifiedWindow, 131072)
+    const shortChat = fitRequest([{ role: 'system', content: '固定的系统提示'.repeat(1200) }, current], tools, modelSettings, verifiedWindow)
+    assert.strictEqual(shortChat.messages.at(-1), current)
+    scenario = 'plain'
     async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, page: { kind: marker }, equipment: [{ name: 'fixture-large-detail'.repeat(256) }] }) }
 
     clientA = await connect(clientId)
