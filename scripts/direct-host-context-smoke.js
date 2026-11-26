@@ -70,6 +70,14 @@ async function main() {
             if (command.method === 'tools.call') {
               hostCalls.push({ clientId: id, command })
               if (!client.autoReply) continue
+              if (client.nextToolError) {
+                const error = client.nextToolError
+                client.nextToolError = null
+                request(port(), 'POST', '/api/v1/direct/tool-result', key, {
+                  clientId: id, protocolVersion: 1, id: command.id, status: 'failed', result: { error }
+                }).catch(() => {})
+                continue
+              }
               const result = command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
               request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
             }
@@ -152,6 +160,36 @@ async function main() {
     assert.strictEqual(hostCalls.length, 1); assert.strictEqual(hostCalls[0].command.tool, 'hesyn_capabilities'); assert.strictEqual(clientA.contextRequests, 0)
     assert(modelBodies[before].messages.some(m => m.role === 'user' && m.content.includes('fresh-context')))
     console.log('PASS refreshed context and real direct SSE capability call produce a normal final answer')
+
+    const historical = await openSession('project-a')
+    assert.strictEqual((await context('project-c', 'current-project-c')).status, 200)
+    const globalTicket = { clientId, conversationScope: 'global' }
+    const signed = await request(port(), 'POST', '/api/v1/direct/session', key,
+      { ...globalTicket, sessionId: historical.sessionId })
+    assert.strictEqual(signed.status, 200, JSON.stringify(signed.body))
+    assert.strictEqual(signed.body.sessionId, historical.sessionId)
+    const token = await request(port(), 'POST', historical.route + '/panel-token', key, { credential: signed.body.credential })
+    assert.strictEqual(token.status, 200)
+    scenario = 'capabilities'
+    capabilityCalls = 0
+    const callCount = hostCalls.length
+    const global = await send(historical.route, token.body.token, 'global_chat_other_project')
+    assert.notStrictEqual(global.failed, true)
+    assert.strictEqual(hostCalls.length, callCount + 1)
+    assert.strictEqual(hostCalls[callCount].clientId, clientId)
+    assert.strictEqual(hostCalls[callCount].command.expectedProjectId, 'project-c')
+    assert(modelBodies.some(body => body.messages.some(message =>
+      typeof message.content === 'string' && message.content.includes('conversationOriginalProjectId') &&
+      message.content.includes('current-project-c'))))
+    capabilityCalls = 0
+    clientA.nextToolError = { code: 'STALE_CONTEXT', message: '当前项目已切换，请确认目标场景后重新发起操作。' }
+    await send(historical.route, token.body.token, 'global_chat_late_tool')
+    assert(modelBodies[modelBodies.length - 1].messages.some(message =>
+      message.role === 'tool' && String(message.content).includes('STALE_CONTEXT: 当前项目已切换')))
+    assert.strictEqual((await context(null, 'current-home')).status, 200)
+    assert.notStrictEqual((await send(historical.route, token.body.token, 'global_chat_return_home')).failed, true)
+    console.log('PASS global chat reopens project history, follows the exact window and pins tool calls to the turn project')
+    assert.strictEqual((await context('project-a', 'fresh-context')).status, 200)
 
     const oldOwner = clientId
     await closeClient(clientA)

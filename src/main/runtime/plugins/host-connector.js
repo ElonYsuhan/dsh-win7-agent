@@ -54,7 +54,8 @@ module.exports = {
               execute: async (args, context) => {
                 const binding = context.agent && context.agent.serviceBinding
                 if (!binding || binding.hostId !== hostId) throw Error('HOST_SESSION_NOT_BOUND')
-                const result = await service.request(hostId, { method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args, deadline: Date.now() + 30000 }, { signal: context.signal, connectionKey: binding.clientId || '' })
+                const target = context.agent.hostOperationContext
+                const result = await service.request(hostId, { method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args, expectedProjectId: target?.projectId, deadline: Date.now() + 30000 }, { signal: context.signal, connectionKey: target?.clientId || binding.clientId || '' })
                 return typeof result === 'string' ? result : JSON.stringify(result)
               }
             }))
@@ -151,7 +152,11 @@ module.exports = {
         }
         if (!item) return
         pending.delete(result.id); clearTimeout(item.timer)
-        const hostError = typeof result.error === 'string' ? result.error : (result.receipt && typeof result.receipt.error === 'string' ? result.receipt.error : '')
+        let hostError = typeof result.error === 'string' ? result.error : (result.receipt && typeof result.receipt.error === 'string' ? result.receipt.error : '')
+        const detail = result.result?.error
+        if (!hostError && detail?.code === 'STALE_CONTEXT' && typeof detail.message === 'string') {
+          hostError = 'STALE_CONTEXT: ' + detail.message
+        }
         const suffix = hostError ? ': ' + hostError.slice(0, 2000) : ''
         if (result.status === 'succeeded' && hasResult) item.resolve(result.result)
         else if (result.status === 'rejected') item.reject(Error('HOST_CALL_REJECTED' + suffix))
