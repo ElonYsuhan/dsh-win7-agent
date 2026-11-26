@@ -525,10 +525,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       const raw = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
       if (raw) {
         const grant = panelTokens.get(hash(raw))
-        if (grant && grant.sessionId === sessionId && grant.expiresAt > Date.now()) {
-          if (req.method !== 'GET' && req.headers.origin !== publicUrl.origin && !panelOrigin(req.headers.origin)) throw problem(403, 'ORIGIN_DENIED')
-          return grant.userId
-        }
+        if (grant && grant.sessionId === sessionId && grant.expiresAt > Date.now()) return grant.userId
       }
       const token = cookie(req, 'agent_session')
       const grant = repo.data.cookies[hash(token)]
@@ -550,14 +547,16 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       const user = authenticate(req.headers.authorization, users)
       if (user) return user
       const raw = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
-      let grant = raw ? panelTokens.get(hash(raw)) : null
+      const tokenGrant = raw ? panelTokens.get(hash(raw)) : null
+      let grant = tokenGrant
       if (!grant) grant = repo.data.cookies[hash(cookie(req, 'agent_session'))]
       if (!grant || grant.expiresAt <= Date.now()) return null
       const origin = req.headers.origin
       let sameHost = false
       try { sameHost = Boolean(origin) && new URL(origin).hostname === publicUrl.hostname } catch (_) {}
-      // 面板令牌已校验；同一宿主地址（页面与服务端口不同）允许写设置，避免 LAN 页面被 403。
-      if (req.method !== 'GET' && origin !== publicUrl.origin && !panelOrigin(origin) && !sameHost) throw problem(403, 'ORIGIN_DENIED')
+      // 面板令牌是 Authorization 头，浏览器不会自动携带；写入不再要求 Origin 匹配。
+      // Cookie 会话仍校验来源，避免跨站请求伪造。
+      if (req.method !== 'GET' && !tokenGrant && origin !== publicUrl.origin && !panelOrigin(origin) && !sameHost) throw problem(403, 'ORIGIN_DENIED')
       return users.find(item => item.id === grant.userId) || null
     }
     function modelView() {

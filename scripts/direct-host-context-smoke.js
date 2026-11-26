@@ -146,7 +146,7 @@ async function main() {
   let panelA, clientA, panelB, clientB
   try {
     await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
-    service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key } })
+    service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true } })
     service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4 })
     async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, marker }) }
 
@@ -158,6 +158,10 @@ async function main() {
     assert.strictEqual(clientA.contextRequests, 0); assert.strictEqual(modelBodies.length, 1)
     assert(modelBodies[0].messages.some(m => m.role === 'user' && m.content.includes('first-context')))
     console.log('PASS published direct context permits ordinary answers without a context.get RPC')
+    // 面板令牌来自 Authorization 头：跨源页面写模型设置不再被 ORIGIN_DENIED 拒绝。
+    const foreignOrigin = 'http://192.168.50.9:7777'
+    assert.strictEqual((await request(port(), 'PUT', '/api/v1/settings/models', panelA.token, { maxIterations: 7 }, foreignOrigin)).status, 200)
+    assert.strictEqual((await request(port(), 'GET', '/api/v1/settings/models', panelA.token)).body.maxIterations, 7)
     // 取消：慢模型请求必须在 cancel 后快速结束，不能继续跑到模型返回。
     scenario = 'slow'
     const cancelStart = Date.now()
