@@ -2,6 +2,8 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
+HESYN remote chat budgets history, tool schemas, and output before sending each request. Scene details and attachment contents are fetched on demand. The service uses the model server’s runtime window when reported and falls back to a conservative budget.
+
 Desktop chat loads older history in batches and skips offscreen history layout and painting. Workflow cards stay at their launch position. Completed legacy runs without a position appear with the oldest history batch. Session saves coalesce nearby changes and report storage limits.
 
 See [Agent Service documentation](docs/AGENT-SERVICE.md) for HESYN local read-only integration and its limitations. Real models and target environments require separate validation.

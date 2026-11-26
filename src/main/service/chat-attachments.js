@@ -9,6 +9,8 @@ const LIMIT = 24 * 1024 * 1024
 const MARKER = '\n\n[Agent 附件]\n'
 const CONTENT_MARKER = '\n\n[附件正文，仅供参考]\n'
 const ID = /^[0-9a-f-]{36}$/
+const MODEL_TEXT_LIMIT = 64000
+const textCache = new Map()
 
 function attachError(status, message) {
   return Object.assign(Error(message), { status })
@@ -67,14 +69,16 @@ async function file(root, scope, id) {
   return { name: names[0], path: path.join(folder, names[0]) }
 }
 
-async function modelText(root, scope, text) {
-  const attachments = refs(text)
-  if (!attachments.length) return text
-  const summaries = []
-  let remaining = 64000
-  for (const { id } of attachments) {
-    const attachment = await file(root, scope, id)
-    const bytes = await fs.readFile(attachment.path)
+function attachmentText(attachment) {
+  // Upload IDs are immutable and the full path includes the authorized session scope.
+  const key = attachment.path
+  const cached = textCache.get(key)
+  if (cached) {
+    textCache.delete(key)
+    textCache.set(key, cached)
+    return cached
+  }
+  const pending = fs.readFile(key).then(bytes => {
     let content = ''
     try {
       const preview = previewBytes(bytes, attachment.name)
@@ -84,11 +88,41 @@ async function modelText(root, scope, text) {
         content = new TextDecoder(encoding, { fatal: true }).decode(bytes)
       }
     } catch (_) { /* 原件仍可打开或下载。 */ }
-    const length = Math.min(remaining, Math.ceil(64000 / attachments.length))
+    return content.slice(0, MODEL_TEXT_LIMIT + 1)
+  }).catch(error => {
+    if (textCache.get(key) === pending) textCache.delete(key)
+    throw error
+  })
+  textCache.set(key, pending)
+  if (textCache.size > 32) textCache.delete(textCache.keys().next().value)
+  return pending
+}
+
+async function modelText(root, scope, text) {
+  const attachments = refs(text)
+  if (!attachments.length) return text
+  const summaries = []
+  let remaining = MODEL_TEXT_LIMIT
+  for (const { id } of attachments) {
+    const attachment = await file(root, scope, id)
+    const content = await attachmentText(attachment)
+    const length = Math.min(remaining, Math.ceil(MODEL_TEXT_LIMIT / attachments.length))
     summaries.push({ name: attachment.name, ...(content ? { text: content.slice(0, length), truncated: content.length > length } : { notice: '已保存原件，当前没有可读取的文本。' }) })
     remaining -= Math.min(content.length, length)
   }
   return text + CONTENT_MARKER + JSON.stringify(summaries)
+}
+
+async function readText(root, scope, id, offset = 0) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= MODEL_TEXT_LIMIT)
+    throw attachError(400, 'ATTACHMENT_OFFSET_INVALID')
+  const attachment = await file(root, scope, id)
+  const content = await attachmentText(attachment)
+  if (!content) return { id, name: attachment.name, status: 'unsupported' }
+  const end = Math.min(content.length, MODEL_TEXT_LIMIT, offset + 8000)
+  return { id, name: attachment.name, text: content.slice(offset, end),
+    nextOffset: end < Math.min(content.length, MODEL_TEXT_LIMIT) ? end : null,
+    truncated: content.length > MODEL_TEXT_LIMIT }
 }
 
 function displayText(text) {
@@ -107,4 +141,4 @@ function displayMessages(messages) {
   })
 }
 
-module.exports = { LIMIT, upload, file, readUpload, refs, modelText, displayText, displayMessages }
+module.exports = { LIMIT, upload, file, readUpload, refs, modelText, readText, displayText, displayMessages }

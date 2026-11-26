@@ -7,6 +7,7 @@ const path = require('path')
 const http = require('http')
 const crypto = require('crypto')
 const { createService } = require('../service')
+const { fitRequest } = require('../src/main/service/remote-context-budget')
 function request(port, method, route, token, body) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? '' : JSON.stringify(body)
@@ -17,12 +18,25 @@ function request(port, method, route, token, body) {
   })
 }
 async function main() {
+  const system = { role: 'system', content: '只在授权的宿主范围执行。' }
+  const oldUser = { role: 'user', content: '历史'.repeat(4096) }
+  const oldReply = { role: 'assistant', content: '已完成。' }
+  const current = { role: 'user', content: '查当前项目' }
+  const tools = [{ type: 'function', function: { name: 'get_context', parameters: { type: 'object' } } }]
+  const fitted = fitRequest([system, oldUser, oldReply, current], tools, { maxTokens: 32768 }, 4096)
+  assert.deepStrictEqual(fitted.messages, [system, current])
+  assert.strictEqual(fitted.settings.maxTokens, 1024)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-direct-context-'))
   const key = 'direct-fixture-key-0123456789'
   let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0, slowAborted = 0
   const modelBodies = [], hostCalls = [], mcpCalls = [], clients = new Map()
   const captureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
   const model = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ model: 'fixture-model', slot_ctx: 32768 }))
+      return
+    }
     let raw = ''; req.on('data', chunk => { raw += chunk }); req.on('end', () => {
       const body = JSON.parse(raw)
       if (req.url === '/fixture-mcp') {
@@ -148,7 +162,7 @@ async function main() {
     await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
     service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true } })
     service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4 })
-    async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, marker }) }
+    async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, page: { kind: marker }, equipment: [{ name: 'fixture-large-detail'.repeat(256) }] }) }
 
     clientA = await connect(clientId)
     assert.strictEqual((await context('project-a', 'first-context')).status, 200)
@@ -157,6 +171,8 @@ async function main() {
     assert.notStrictEqual(first.failed, true); assert(first.messages.some(m => m.role === 'assistant' && m.content === '普通回答正常。'))
     assert.strictEqual(clientA.contextRequests, 0); assert.strictEqual(modelBodies.length, 1)
     assert(modelBodies[0].messages.some(m => m.role === 'user' && m.content.includes('first-context')))
+    assert(!JSON.stringify(modelBodies[0].messages).includes('fixture-large-detail'))
+    assert(modelBodies[0].max_tokens > 0 && modelBodies[0].max_tokens <= 2048)
     console.log('PASS published direct context permits ordinary answers without a context.get RPC')
     // 面板令牌来自 Authorization 头：跨源页面写模型设置不再被 ORIGIN_DENIED 拒绝。
     const foreignOrigin = 'http://192.168.50.9:7777'

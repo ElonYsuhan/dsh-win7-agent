@@ -170,6 +170,10 @@ async function main() {
     assert(model.includes('Word正文仅交给模型') && model.includes('表格也可读取'))
     assert.deepStrictEqual(displayMessages([{ role: 'user', content: model }]), [{ role: 'user', content: visible }])
     await assert.rejects(modelText(path.join(home, 'chat-attachments'), crypto.randomUUID(), visible), { message: 'ATTACHMENT_NOT_FOUND' })
+    const scopedRead = service.plugins.tools.get('attachment_read')
+    const textResult = JSON.parse(await scopedRead.execute({ id: upload.body.id }, { agent: { serviceBinding: service.repo.data.sessions[sessionId] } }))
+    assert(textResult.text.includes('Word正文仅交给模型'))
+    await assert.rejects(scopedRead.execute({ id: upload.body.id }, { agent: { serviceBinding: { id: sessionId } } }), { message: 'ATTACHMENT_SESSION_REQUIRED' })
     await new Promise((resolve, reject) => {
       const req = http.get({ host: '127.0.0.1', port, path: route + '/events/stream', headers: bearer }, res => {
         assert.equal(res.statusCode, 200)
