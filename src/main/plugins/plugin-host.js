@@ -162,7 +162,8 @@ class PluginHost {
   async buildSystemPrompt(base, signal, executionContext, agent) {
     if (!executionContext) await this.ready(signal)
     const prompts = executionContext ? executionContext.prompts : this.requireService('prompts')
-    return prompts.build(base, { workspaceRoot: agent ? agent.workspaceRoot : this.workspaceRoot, settings: agent ? agent.settings : this.settings, rendererCapabilities: agent ? agent.rendererCapabilities : undefined, serviceBinding: agent ? agent.serviceBinding : undefined })
+    const text = await prompts.build(base, { workspaceRoot: agent ? agent.workspaceRoot : this.workspaceRoot, settings: agent ? agent.settings : this.settings, rendererCapabilities: agent ? agent.rendererCapabilities : undefined, serviceBinding: agent ? agent.serviceBinding : undefined })
+    return agent && agent.serviceBinding ? require('../service/prompt-filter').filterServicePrompt(text) : text
   }
 
   loadBuiltins() {
