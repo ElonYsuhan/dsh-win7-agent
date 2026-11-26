@@ -450,6 +450,7 @@ class AgentPanelElement extends HTMLElement {
     this._approvalsKey = ''
     this._state = null
     this._images = []
+    this._queuedMessages = []
     this._files = []
     this._uiSnapshot = null
     this._uiHosts = new Map()
@@ -1150,7 +1151,7 @@ class AgentPanelElement extends HTMLElement {
 
   /* ---------- 事件同步 ---------- */
 
-  async _syncEvents(allowRebase) {
+  async _syncEvents(allowRebase, pushed) {
     let state = validateState(await this._storage.read())
     if (state.gap) throw fail('本地会话存在事件缺口，无法安全恢复。')
     if (state.epoch !== this._epoch) {
@@ -1165,7 +1166,11 @@ class AgentPanelElement extends HTMLElement {
       this._running = Boolean(snapshot.running)
       this._activeRequestId = typeof snapshot.requestId === 'string' ? snapshot.requestId : ''
     }
-    const result = await this._request('/events?after=' + encodeURIComponent(state.cursor) + '&epoch=' + encodeURIComponent(state.epoch))
+    // A poll or another view may already have advanced the shared local cursor.
+    const newer = pushed?.events.filter(entry => entry.sequence > state.cursor)
+    const usePush = pushed && !pushed.gap && pushed.epoch === state.epoch && pushed.cursor >= state.cursor &&
+      (newer.length ? newer[0].sequence === state.cursor + 1 : pushed.cursor === state.cursor)
+    const result = usePush ? { ...pushed, events: newer } : await this._request('/events?after=' + encodeURIComponent(state.cursor) + '&epoch=' + encodeURIComponent(state.epoch))
     if (!result || !Array.isArray(result.events)) throw fail('服务事件数据无效。')
     if (result.gap && result.epoch === state.epoch) {
       const snapshot = await this._snapshot()
@@ -1215,7 +1220,7 @@ class AgentPanelElement extends HTMLElement {
     const last = entries.length ? entries[entries.length - 1].sequence : state.cursor
     if (!contiguous || result.cursor !== last) throw fail('事件序列不连续，无法安全恢复。')
     // 空闲轮询没有新事件时不要重绘：整表替换会把用户正在上翻的阅读位置拉回底部。
-    if (!entries.length) return
+    if (!entries.length) return usePush
     try { state = validateState(await this._storage.apply(state.cursor, state.epoch, entries)) }
     catch (error) {
       if (error.message === '其他页面已更新会话，请重试同步。') return this._syncEvents(allowRebase)
@@ -1234,12 +1239,13 @@ class AgentPanelElement extends HTMLElement {
     if (!this._wakeOpen) {
       try { await this._request('/events/ack', { method: 'POST', body: { epoch: state.epoch, cursor: state.cursor } }) } catch (_) {}
     }
+    return usePush
   }
 
   _schedulePoll() {
     if (this._timer) clearTimeout(this._timer)
     this._startWakeStream()
-    const delay = this._wake ? 0 : this._pollFailures ? Math.min(10000, 1000 * Math.pow(2, Math.min(this._pollFailures - 1, 4))) : this._wakeOpen ? 5000 : (this._running ? POLL_RUNNING_MS : POLL_IDLE_MS)
+    const delay = this._wake ? 0 : this._pollFailures ? Math.min(10000, 1000 * Math.pow(2, Math.min(this._pollFailures - 1, 4))) : this._liveEvents ? 30000 : this._wakeOpen ? 5000 : (this._running ? POLL_RUNNING_MS : POLL_IDLE_MS)
     this._timer = setTimeout(() => this._poll(), delay)
   }
 
@@ -1252,21 +1258,38 @@ class AgentPanelElement extends HTMLElement {
       if (!this._pollActive) this._schedulePoll()
     }
     try {
-      const response = await this._request('/events/stream', { response: true, signal: controller.signal })
+      const state = validateState(await this._storage.read())
+      const response = await this._request('/events/stream?mode=events&after=' + encodeURIComponent(state.cursor) + '&epoch=' + encodeURIComponent(state.epoch), { response: true, signal: controller.signal })
       if (!response.body || !String(response.headers.get('content-type')).startsWith('text/event-stream')) return
       const reader = response.body.getReader()
       this._wakeOpen = true
+      const decoder = new TextDecoder()
+      let pending = ''
       try {
         for (;;) {
           const { done, value } = await reader.read()
           if (done || controller.signal.aborted) break
-          if (value.length) wake()
+          pending += decoder.decode(value, { stream: true })
+          let end
+          while ((end = pending.indexOf('\n\n')) !== -1) {
+            const frame = pending.slice(0, end)
+            pending = pending.slice(end + 2)
+            if (!frame.startsWith('data: ')) continue
+            if (frame === 'data: changed') { wake(); continue }
+            const result = JSON.parse(frame.slice(6))
+            if (!Array.isArray(result.events) || !Array.isArray(result.approvals) || !result.snapshot) throw fail('服务推送数据无效。')
+            this._liveEvents = true
+            if (this._pollActive) wake()
+            else await this._poll(result)
+            if (controller.signal.aborted) break
+          }
         }
       } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
     } catch (_) { /* 旧服务和断线均由游标轮询接管。 */ }
     finally {
       if (this._wakeStream === controller) {
         this._wakeStream = null
+        this._liveEvents = false
         this._wakeOpen = false
         this._nextWakeStream = Date.now() + 5000
         wake()
@@ -1277,20 +1300,25 @@ class AgentPanelElement extends HTMLElement {
   _stopTransport() {
     const wake = this._wakeStream
     this._wakeStream = null
+    this._liveEvents = false
     this._wakeOpen = this._wake = false
     if (wake) wake.abort()
     if (this._timer) { clearTimeout(this._timer); this._timer = null }
     if (this._abort) { try { this._abort.abort() } catch (_) {} this._abort = null }
   }
 
-  async _poll() {
+  async _poll(pushed) {
     if (this._destroyed || this._suspended || !this._connected || this._pollActive) return
     this._pollActive = true
     this._wake = false
     try {
-      await this._syncEvents()
-      const [snapshot] = await Promise.all([this._snapshot(), this._refreshApprovals()])
-      this._acceptSnapshot(snapshot)
+      if (await this._syncEvents(undefined, pushed)) {
+        this._acceptSnapshot(pushed.snapshot)
+        await this._applyApprovals(pushed.approvals)
+      } else {
+        const [snapshot] = await Promise.all([this._snapshot(), this._refreshApprovals()])
+        this._acceptSnapshot(snapshot)
+      }
       this._pollFailures = 0
       if (this._uncertainWrite && (await this._storage.read()).pending) {
         this._ready = false
@@ -1328,6 +1356,8 @@ class AgentPanelElement extends HTMLElement {
       this._updateControls()
       if (blocked) return
     } finally { this._pollActive = false }
+    if (this._ready && !this._blocked && !this._running && !this._state?.pending && !this._busy &&
+        this._queuedMessages.length) void this._submit(undefined, this._queuedMessages[0])
     this._schedulePoll()
   }
 
@@ -1458,7 +1488,20 @@ class AgentPanelElement extends HTMLElement {
       pending.setAttribute('role', 'status')
       this._attachments.appendChild(pending)
     }
-    const hasAttachments = Boolean(this._images.length || this._files.length || this._readingFiles)
+    for (const [index, queued] of this._queuedMessages.entries()) {
+      const item = uiNode('span', 'panel-attachment panel-text-attachment', '排队消息 ' + (index + 1))
+      const remove = uiNode('button', 'panel-attachment-remove', '×')
+      remove.type = 'button'
+      remove.setAttribute('aria-label', '删除排队消息 ' + (index + 1))
+      remove.addEventListener('click', () => {
+        const position = this._queuedMessages.indexOf(queued)
+        if (position !== -1) this._queuedMessages.splice(position, 1)
+        this._renderAttachments()
+      })
+      item.appendChild(remove)
+      this._attachments.appendChild(item)
+    }
+    const hasAttachments = Boolean(this._images.length || this._files.length || this._readingFiles || this._queuedMessages.length)
     this._attachments.hidden = !hasAttachments
     this._composer.classList.toggle('has-attachments', hasAttachments)
     this._updateControls()
@@ -1915,18 +1958,39 @@ class AgentPanelElement extends HTMLElement {
   async _stopWorkflow(run) {
     if (!run) return
     await this._request('/workflows/runs/' + encodeURIComponent(run.id) + '/stop', { method: 'POST', body: {} })
-    this._scheduleWorkflowPoll(run)
+    run.status.textContent = '正在停止…'
+    if (run.timer) { clearTimeout(run.timer); run.timer = null }
+    run.terminal = false
+    void this._pollWorkflow(run)
   }
 
   _sizeError() {
     return '消息及会话上下文超过服务允许的大小（' + this._messageBodyLimit + ' 字节），请新建会话或减少消息内容；现有历史未删除。模型上下文限制另计。'
   }
 
-  async _submit(event) {
+  _hasDraft() {
+    return Boolean(this._input.value.trim() || this._images.length || this._files.length)
+  }
+
+  async _submit(event, queued) {
     if (event) event.preventDefault()
-    const draft = this._input.value.trim()
-    const images = this._images.slice()
-    if (!this._ready || this._busy || this._readingFiles || this._running || (!draft && !images.length && !this._files.length)) return
+    const draft = queued ? queued.text : this._input.value.trim()
+    const images = queued ? queued.images : this._images.slice()
+    const files = queued ? queued.files : this._files.slice()
+    if (!this._ready || this._busy || (!queued && this._readingFiles) || (!draft && !images.length && !files.length)) return
+    if (this._running || this._state?.pending || (!queued && this._queuedMessages.length)) {
+      if (queued) return
+      if (this._queuedMessages.length >= 8) { this._setError('待发送队列已满'); return }
+      this._queuedMessages.push({ text: draft, images, files })
+      this._input.value = ''
+      this._clearAttachments()
+      this._renderAttachments()
+      return
+    }
+    if (queued) {
+      this._queuedMessages.shift()
+      this._renderAttachments()
+    }
     this._busy = true
     this._updateControls()
     let writeUnconfirmed = false
@@ -1938,16 +2002,16 @@ class AgentPanelElement extends HTMLElement {
         const origin = draft.match(/https?:\/\/[\w.\-:[\]]+/i)?.[0]
         message = draft.replace(ragflowKey, '').replace(/\r?\n\s*\r?\n/g, '\n').trim()
         if (origin) message = message.replaceAll(origin, '').trim()
-        this._input.value = message
+        if (!queued) this._input.value = message
         const unique = new Set(keys)
         if (unique.size !== 1) throw fail('一次只接入一个 RAGFlow 密钥。')
         await this._request('/ragflow', { body: { origin, key: keys[0] } })
         this._notice = 'RAGFlow 已接入当前会话，可以检索资料。'
         this._showNotice()
-        if (!message && !images.length && !this._files.length) return
+        if (!message && !images.length && !files.length) return
       }
-      const text = this._files.length
-        ? (message || '请查看附件。') + ATTACHMENT_MARKER + JSON.stringify(this._files)
+      const text = files.length
+        ? (message || '请查看附件。') + ATTACHMENT_MARKER + JSON.stringify(files)
         : message
       const state = validateState(await this._storage.read())
       const requestId = this._requestId()
@@ -1987,8 +2051,7 @@ class AgentPanelElement extends HTMLElement {
       writeUnconfirmed = false
       if (receipt && typeof receipt.status === 'string' && receipt.status !== 'running') {
         // 服务端已有同一 requestId 的回执：本次不会重新执行，按回执恢复本地状态。
-        this._input.value = ''
-        this._clearAttachments()
+        if (!queued) { this._input.value = ''; this._clearAttachments() }
         await this._syncEvents()
         const latest = validateState(await this._storage.read())
         if (latest.pending) {
@@ -2003,8 +2066,7 @@ class AgentPanelElement extends HTMLElement {
         this._renderStatus()
         return
       }
-      this._input.value = ''
-      this._clearAttachments()
+      if (!queued) { this._input.value = ''; this._clearAttachments() }
       this._running = Boolean((await this._storage.read()).pending)
       this._renderStatus()
       this._clearNotice()
@@ -2059,7 +2121,12 @@ class AgentPanelElement extends HTMLElement {
     this._updateControls()
     try {
       await this._request('/cancel', { method: 'POST', body: {} })
-      this._setStatus('正在停止')
+      // 服务已确认取消：立即恢复输入区，后续 finished 事件只负责收尾消息。
+      this._running = false
+      this._activeRequestId = ''
+      this._setStatus('已停止')
+      this._clearNotice()
+      this._renderStatus()
     } catch (error) { this._setError(this._message(error)) }
     finally { this._busy = false; this._updateControls() }
   }
@@ -2077,8 +2144,12 @@ class AgentPanelElement extends HTMLElement {
   async _refreshApprovals() {
     const result = await this._request('/approvals')
     if (!result || !Array.isArray(result.approvals)) throw fail('审批数据格式无效。')
-    await this._storage.saveApprovals(result.approvals)
-    this._renderApprovals(result.approvals)
+    await this._applyApprovals(result.approvals)
+  }
+
+  async _applyApprovals(approvals) {
+    await this._storage.saveApprovals(approvals)
+    this._renderApprovals(approvals)
   }
 
   async _decide(item, approved, remember) {
@@ -2158,7 +2229,7 @@ class AgentPanelElement extends HTMLElement {
       '    <div class="panel-attachments" part="attachments" hidden></div>',
       '    <textarea rows="2" aria-label="发送消息" placeholder="描述任务；Enter 发送，Shift + Enter 换行"></textarea>',
       '    <div class="panel-toolbar">',
-      '      <button type="button" class="panel-icon-button panel-attach" title="添加附件（可多选）" aria-label="添加附件"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 16-5.5-5.5L7 19"/></svg></button>',
+      '      <button type="button" class="panel-icon-button panel-attach" title="添加附件（可多选）" aria-label="添加附件"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8m-8 4h8"/></svg></button>',
       '      <input type="file" class="panel-file" multiple hidden>',
       '      <div class="panel-model-wrap">',
       '        <button type="button" class="panel-model-trigger" aria-haspopup="menu" aria-expanded="false" title="切换模型"><span class="panel-model-label">模型设置</span><svg class="panel-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>',
@@ -2246,7 +2317,7 @@ class AgentPanelElement extends HTMLElement {
     this._input.addEventListener('keydown', event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault()
-        if (!this._running && !this._send.disabled) this._composer.requestSubmit()
+        if (this._hasDraft() && !this._send.disabled) this._composer.requestSubmit()
       }
     })
     this._history.addEventListener('click', event => { event.stopPropagation(); this._action('history') })
@@ -2262,7 +2333,7 @@ class AgentPanelElement extends HTMLElement {
       this._closeHistory()
       if (this._history) this._history.focus()
     })
-    this._send.addEventListener('click', event => { if (this._running) { event.preventDefault(); this._cancel() } })
+    this._send.addEventListener('click', event => { if (this._running && !this._hasDraft()) { event.preventDefault(); this._cancel() } })
     this._reconnect.addEventListener('click', () => { this._reconnect.hidden = true; this.reconnect().catch(() => {}) })
     this._resync.addEventListener('click', () => { this._resync.hidden = true; this._forceResync() })
     this._modelButton.addEventListener('click', event => { event.stopPropagation(); this._toggleModelMenu() })
@@ -2348,6 +2419,7 @@ class AgentPanelElement extends HTMLElement {
     this._streams.clear()
     this._images = []
     this._files = []
+    this._queuedMessages = []
     this._uiSnapshot = null
     this._uiHosts.clear()
     this._uiLocal.clear()
@@ -2629,17 +2701,17 @@ class AgentPanelElement extends HTMLElement {
   }
   _updateControls() {
     if (!this._send) return
-    const settling = !this._running && Boolean(this._state && this._state.pending)
-    const hasDraft = Boolean(this._input.value.trim() || this._images.length || this._files.length)
-    this._send.disabled = this._busy || (this._running
+    const hasDraft = this._hasDraft()
+    const canStop = this._running && !hasDraft
+    this._send.disabled = this._busy || (canStop
       ? !this._connected || this._blocked
-      : !this._ready || !hasDraft || settling)
+      : !this._ready || !hasDraft || this._readingFiles)
     this._input.disabled = !this._ready
     if (this._attach) this._attach.disabled = !this._ready || this._busy || this._readingFiles
-    this._send.title = this._running ? '停止' : settling ? '正在同步上一条消息结果' : '发送'
-    this._send.setAttribute('aria-label', this._running ? '停止执行' : '发送')
-    setHidden(this._sendIcon, this._running)
-    setHidden(this._stopIcon, !this._running)
+    this._send.title = canStop ? '停止' : '发送'
+    this._send.setAttribute('aria-label', canStop ? '停止执行' : '发送')
+    setHidden(this._sendIcon, canStop)
+    setHidden(this._stopIcon, !canStop)
   }
 
   _paint(state, settledTurn = false) {

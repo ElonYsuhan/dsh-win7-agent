@@ -782,6 +782,8 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         const credential = crypto.randomBytes(32).toString('base64url'), expiresAt = Date.now() + 60000
         repo.data.tickets[hash(credential)] = { sessionId: id, userId: 'direct', expiresAt }
         repo.save(); repo.audit('session.created', { sessionId: id, userId: 'direct', hostId: 'hesyn' })
+        // 预热 worker：首条消息不再承担技能/工具/会话目录初始化。
+        try { prepare(repo.data.sessions[id]) } catch (_) {}
         json(res, 201, { sessionId: id, credential }); return
       }
       if (req.method === 'GET' && pathname.startsWith('/panel/')) {
@@ -1162,8 +1164,8 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
           ? [{ type: 'text', text: input.text }, ...input.images.map(url => ({ type: 'image_url', image_url: { url } }))]
           : input.text }
         controller.fullHistory = input.history
-        const windowTokens = Math.max(4096, Math.floor(Number(settings.data.contextWindowTokens) || 131072))
-        const fitted = fitHistory(input.history, Math.floor(windowTokens * 0.6))
+        const windowTokens = Math.min(32768, Math.max(4096, Math.floor(Number(settings.data.contextWindowTokens) || 32768)))
+        const fitted = fitHistory(input.history, Math.floor(windowTokens * 0.5))
         controller.trimmedCount = fitted.history.length
         runs.set(id, controller)
         repo.data.receipts[key] = { digest, status: 'running', sessionId: id }; repo.save()

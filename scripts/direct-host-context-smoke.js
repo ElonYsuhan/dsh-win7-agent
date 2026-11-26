@@ -19,7 +19,7 @@ function request(port, method, route, token, body) {
 async function main() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-direct-context-'))
   const key = 'direct-fixture-key-0123456789'
-  let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0
+  let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0, slowAborted = 0
   const modelBodies = [], hostCalls = [], mcpCalls = [], clients = new Map()
   const captureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
   const model = http.createServer((req, res) => {
@@ -37,6 +37,15 @@ async function main() {
         return
       }
       modelBodies.push(body)
+      if (scenario === 'slow') {
+        const timer = setTimeout(() => {
+          if (res.writableEnded) return
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: '慢响应' } }] }) + '\n\ndata: [DONE]\n\n')
+        }, 8000)
+        res.on('close', () => { clearTimeout(timer); if (!res.writableEnded) slowAborted += 1 })
+        return
+      }
       const headless = body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE'))
       const delta = scenario === 'capture' && !body.messages.some(message => message.role === 'tool')
         ? { tool_calls: [{ index: 0, id: 'capture-fixture', type: 'function', function: { name: 'host__hesyn__scene_capture', arguments: '{}' } }] }
@@ -148,6 +157,17 @@ async function main() {
     assert.strictEqual(clientA.contextRequests, 0); assert.strictEqual(modelBodies.length, 1)
     assert(modelBodies[0].messages.some(m => m.role === 'user' && m.content.includes('first-context')))
     console.log('PASS published direct context permits ordinary answers without a context.get RPC')
+    // 取消：慢模型请求必须在 cancel 后快速结束，不能继续跑到模型返回。
+    scenario = 'slow'
+    const cancelStart = Date.now()
+    const pendingCancel = send(panelA.route, panelA.token, 'direct_cancel_slow')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.strictEqual((await request(port(), 'POST', panelA.route + '/cancel', panelA.token, {})).status, 200)
+    const cancelledRun = await pendingCancel
+    assert(cancelledRun.failed === true || (cancelledRun.execution && cancelledRun.execution.status === 'cancelled'), 'cancelled run must finish as failed or cancelled')
+    assert(Date.now() - cancelStart < 3000, 'cancel must stop the run promptly')
+    scenario = 'plain'
+    console.log('PASS cancel aborts the in-flight model request promptly')
 
     const before = modelBodies.length
     await request(port(), 'POST', '/api/v1/direct/context', key, { clientId, active: false })
