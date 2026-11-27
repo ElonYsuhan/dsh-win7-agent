@@ -14,13 +14,13 @@
   "files": [
     {
       "path": "agent-panel.js",
-      "bytes": 241345,
-      "sha256": "eb0e0380c10b9e5a3401702a6d21fb5e47174fe16a2b78e57a3c0e63ff8ff88d"
+      "bytes": 236501,
+      "sha256": "6e98e91610edbbb7012d2aedab01b5ec07d664c81f9a10f7b96476bd499234c1"
     },
     {
       "path": "host-storage.js",
-      "bytes": 11817,
-      "sha256": "76b6f397cfa177a6634225aba9d95bb5d795c8a1041d692ee74096fe7a623b84"
+      "bytes": 11615,
+      "sha256": "c4125c18da7e7665c4149da011ed0632104fcdef6d23559a91b85b12705396d3"
     }
   ]
 }
