@@ -25,10 +25,10 @@ module.exports = {
         const item = library.find(name)
         return item && !enabled(item) ? { ok: false, error: 'SKILL_DISABLED: ' + item.id } : library.read(name, file)
       },
-      search: (query, limit) => {
+      search: (query, limit, allowed) => {
         const result = library.search(query, library.list().length)
         const ids = disabled()
-        const items = result.items.filter((item) => policy.enabled(item, ids))
+        const items = result.items.filter((item) => policy.enabled(item, ids) && (!allowed || allowed.includes(item.id)))
         return { ok: true, total: items.length, items: items.slice(0, Math.max(1, Math.min(200, Number(limit) || 20))) }
       },
       prompt: allowed => { const ids=disabled();if(Array.isArray(allowed))for(const item of library.list())if(!allowed.includes(item.id))ids.add(item.id);return library.systemPromptBlock(ids) }

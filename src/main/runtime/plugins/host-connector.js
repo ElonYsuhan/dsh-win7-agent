@@ -55,7 +55,14 @@ module.exports = {
                 const binding = context.agent && context.agent.serviceBinding
                 if (!binding || binding.hostId !== hostId) throw Error('HOST_SESSION_NOT_BOUND')
                 const target = context.agent.hostOperationContext
-                const result = await service.request(hostId, { method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args, expectedProjectId: target?.projectId, deadline: Date.now() + 30000 }, { signal: context.signal, connectionKey: target?.clientId || binding.clientId || '' })
+                const delegated = hostId === 'hesyn' && target?.hostApproval === true && !context.settings?.unattended &&
+                  (tool.name === 'hesyn_call' || (tool.name === 'hesyn_plan' && target.hostPlan && context.agent.sageflowWorkMode === 'complex'))
+                const timeoutMs = delegated ? 120000 : 30000
+                const result = await service.request(hostId, {
+                  method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args,
+                  expectedProjectId: target?.projectId, deadline: Date.now() + timeoutMs,
+                  ...(delegated ? { hostApproval: true, target: target.windowTarget } : {})
+                }, { signal: context.signal, connectionKey: target?.clientId || binding.clientId || '', timeoutMs })
                 return typeof result === 'string' ? result : JSON.stringify(result)
               }
             }))
@@ -93,9 +100,16 @@ module.exports = {
         if (stream.writableLength > MAX_HOST_RESULT_BYTES) throw Error('HOST_BUSY')
         const mutating = command.method === 'tools.call'
         const id = crypto.randomUUID()
-        const data = { protocolVersion: VERSION, ...command, id }
+        const operationId = mutating && (command.operationId || command.args?.operationId || command.args?.planId || 'host-' + id)
+        const data = { protocolVersion: VERSION, ...command, id, ...(operationId ? { operationId } : {}) }
+        const cancelHost = () => {
+          if (command.hostApproval && !stream.destroyed && !stream.writableEnded)
+            stream.write('data: ' + JSON.stringify({ protocolVersion: VERSION, method: 'tools.cancel', id }) + '\n\n')
+        }
         if (mutating) {
-          repo.data.calls[id] = { hostId, sessionId: command.sessionId, status: 'prepared', at: Date.now(), ...(key ? { connectionKey: key } : {}) }
+          repo.data.calls[id] = { hostId, sessionId: command.sessionId, status: 'prepared', at: Date.now(),
+            operationId,
+            ...(key ? { connectionKey: key } : {}) }
           repo.save()
           repo.audit('host.call.prepared', { hostId, sessionId: command.sessionId, userId: command.userId, callId: id, tool: command.tool })
         }
@@ -104,6 +118,7 @@ module.exports = {
             const item = pending.get(id)
             if (!item) return
             pending.delete(id)
+            cancelHost()
             if (mutating) uncertain(id)
             item.reject(Error(mutating ? 'HOST_RESULT_UNCERTAIN' : 'HOST_REQUEST_TIMEOUT'))
           }, Math.min(Math.max(Number(options && options.timeoutMs) || 30000, 1000), 120000))
@@ -111,13 +126,15 @@ module.exports = {
             const item = pending.get(id)
             if (!item) return
             pending.delete(id); clearTimeout(timer)
+            cancelHost()
             if (mutating) uncertain(id)
             item.reject(Error(mutating ? 'HOST_RESULT_UNCERTAIN' : 'ABORTED'))
           }
           const signal = options && options.signal
           if (signal && signal.aborted) { clearTimeout(timer); reject(Error('ABORTED')); return }
           const finish = fn => value => { if (signal) signal.removeEventListener('abort', abort); fn(value) }
-          pending.set(id, { hostId, connectionKey: key, mutating, timer, resolve: finish(resolve), reject: finish(reject) })
+          pending.set(id, { hostId, connectionKey: key, mutating, timer, plan: command.tool === 'hesyn_plan',
+            resolve: finish(resolve), reject: finish(reject) })
           if (signal) signal.addEventListener('abort', abort, { once: true })
           if (mutating) { repo.data.calls[id].status = 'running'; repo.save() }
           stream.write('data: ' + JSON.stringify(data) + '\n\n')
@@ -147,7 +164,13 @@ module.exports = {
           if (digest) call.resultHash = digest
           try {
             repo.save()
-            repo.audit('host.call.result', { hostId, sessionId: call.sessionId, callId: result.id, status: result.status })
+            const timings = result.result?.timings
+            repo.audit('host.call.result', { hostId, sessionId: call.sessionId, callId: result.id,
+              ...(call.operationId ? { operationId: call.operationId } : {}), status: result.status,
+              dispatchMs: Math.max(0, Date.now() - call.at),
+              ...(Number.isSafeInteger(timings?.approvalMs) && timings.approvalMs >= 0 &&
+                Number.isSafeInteger(timings?.executionMs) && timings.executionMs >= 0
+                ? { approvalMs: timings.approvalMs, executionMs: timings.executionMs } : {}) })
           } catch (error) { if (item) { pending.delete(result.id); clearTimeout(item.timer); item.reject(Error('HOST_RESULT_UNCERTAIN')) } throw error }
         }
         if (!item) return
@@ -159,7 +182,7 @@ module.exports = {
           hostError = detail.code + ': ' + detail.message
         }
         const suffix = hostError ? ': ' + hostError.slice(0, 2000) : ''
-        if (result.status === 'succeeded' && hasResult) item.resolve(result.result)
+        if ((result.status === 'succeeded' || (item.plan && Array.isArray(result.result?.results))) && hasResult) item.resolve(result.result)
         else if (result.status === 'rejected') item.reject(Error('HOST_CALL_REJECTED' + suffix))
         else if (result.status === 'failed') item.reject(Error('HOST_CALL_FAILED' + suffix))
         else if (result.status === 'partial') item.reject(Error('HOST_RESULT_PARTIAL' + suffix))

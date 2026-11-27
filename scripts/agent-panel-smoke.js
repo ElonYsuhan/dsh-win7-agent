@@ -189,6 +189,38 @@ async function main() {
       req.on('error', reject)
       req.setTimeout(1000, () => req.destroy(Error('event stream did not wake')))
     })
+    const beforePush = service.repo.events(sessionId, 0).at(-1).sequence
+    await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: route + '/events/stream?mode=events&after=' + beforePush + '&epoch=' + snapshot.body.epoch, headers: bearer }, res => {
+        try { assert.equal(res.statusCode, 200) } catch (error) { res.destroy(); reject(error); return }
+        res.setEncoding('utf8')
+        let pending = '', initialized = false
+        res.on('data', chunk => {
+          try {
+            pending += chunk
+            const end = pending.indexOf('\n\n')
+            if (end < 0) return
+            const frame = JSON.parse(pending.slice(6, end))
+            pending = pending.slice(end + 2)
+            if (!initialized) {
+              assert.equal(frame.cursor, beforePush)
+              assert.deepStrictEqual(frame.events, [])
+              assert.equal(frame.snapshot.sessionId, sessionId)
+              assert.deepStrictEqual(frame.approvals, [])
+              initialized = true
+              service.repo.event(sessionId, { type: 'status', text: '直接推送进度' })
+              return
+            }
+            assert.equal(frame.cursor, beforePush + 1)
+            assert.equal(frame.events[0].event.text, '直接推送进度')
+            res.destroy()
+            resolve()
+          } catch (error) { res.destroy(); reject(error) }
+        })
+      })
+      req.on('error', reject)
+      req.setTimeout(3000, () => req.destroy(Error('live event stream did not deliver payload')))
+    })
     console.log('PASS Word 上传、原件下载、解析隔离与会话推送')
 
     // A completed result must survive rolling-event eviction, within the same epoch only.

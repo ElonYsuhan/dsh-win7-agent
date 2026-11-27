@@ -8,6 +8,8 @@ HESYN 远程聊天在模型请求前统一计算历史、工具和输出预算�
 
 HESYN 本机只读联调的启动方法和限制见 [Agent Service 文档](docs/AGENT-SERVICE.md)；真实模型与目标环境需分别验证。
 
+SageFlow 全局会话支持按需加载已授权的 Skill、项目知识库、MCP 工具和成长包。配置方法见 [会话扩展](docs/AGENT-SERVICE.md#sageflow-会话扩展)。
+
 基于真实 Cordis 运行时的本地 Agent，面向离线内网使用，最低支持 Windows 7 SP1 x64。模型可部署在内网服务器；文件、命令和工作区操作由 Agent 服务所在机器执行。
 
 产品原名为 DSH Agent，仓库目录沿用 `dsh-win7-agent`。旧用户目录迁移与数据保护规则见交付文档。
@@ -54,6 +56,8 @@ AgentPanel 1.0.44 与同版 Agent Service 支持选择或拖入聊天附件，�
 AgentPanel 1.0.45 发送后立即在消息中显示可下载的文件卡片并随会话保留。Windows 桌面壳使用本机服务上传附件，拖入聊天区域时高亮输入框。
 
 AgentPanel 1.0.46 支持在当前聊天接入 RAGFlow。发送 RAGFlow 地址、新密钥和要查的问题即可。面板先向代理服务验证连接，再提交去掉密钥的消息。代理仅向指定的 RAGFlow 地址发起列库与检索，密钥只在当前会话内存中保留一小时。服务管理员可通过 `ragflowOrigin` 指定另一固定地址。
+
+AgentPanel 1.0.47 与配套服务直接推送实时事件，SageFlow 直连支持批量派发和按操作 ID 查询回执。
 
 AgentPanel 1.0.43 将工作流推荐卡保留在原始工具消息位置，后续回复和重连时按历史顺序显示。
 

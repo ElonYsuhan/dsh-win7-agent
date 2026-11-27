@@ -119,12 +119,21 @@ class ToolRegistry {
     if (tool.available && !tool.available(context || {})) return 'DENIED: ' + name + ': client capability unavailable'
     const mode = settings.permissionMode || 'workspace'
     const permission = tool.permission || 'write'
+    if (context.agent?.sageflowWorkMode === 'complex' && tool.plugin === 'service/host-connector' &&
+        permission !== 'read' && name !== 'host__hesyn__hesyn_plan' &&
+        !(name === 'host__hesyn__hesyn_call' && context.agent.hostOperationContext?.readCapabilities?.has(args?.capabilityId)))
+      return 'DENIED: 复杂任务的宿主写入必须先提交原子操作清单'
     // 唯一的权限闸口：deny 直接拒绝，ask 先走审批，allow 才落到工具本体
     let decision = this.policy.decideToolPermission(permission, mode, args || {}, settings)
     if (decision === 'allow' && permission !== 'read' && context && context.agent && context.agent.serviceBinding) decision = 'ask'
     if (decision === 'deny') {
       return 'DENIED: ' + name + ' is blocked by read-only permission'
     }
+    if (decision === 'ask' && !settings.unattended && tool.plugin === 'service/host-connector' &&
+        context?.agent?.hostOperationContext?.hostApproval === true &&
+        (name === 'host__hesyn__hesyn_call' || (name === 'host__hesyn__hesyn_plan' &&
+          context.agent.hostOperationContext.hostPlan === true && context.agent.sageflowWorkMode === 'complex')))
+      decision = 'allow'
     if (decision === 'ask' && settings.unattended && !context?.agent?.workflowToolApproval) return 'DENIED: unattended ' + name + ' requires human approval'
     if (decision === 'ask') {
       if (not(context) || typeof context.approve !== 'function') {

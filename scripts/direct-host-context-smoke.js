@@ -8,6 +8,7 @@ const http = require('http')
 const crypto = require('crypto')
 const { createService } = require('../service')
 const { fitRequest, windowFor } = require('../src/main/service/remote-context-budget')
+const { Knowledge } = require('../src/main/knowledge/service')
 function request(port, method, route, token, body) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? '' : JSON.stringify(body)
@@ -30,6 +31,9 @@ async function main() {
   const key = 'direct-fixture-key-0123456789'
   let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0, slowAborted = 0
   const modelBodies = [], hostCalls = [], mcpCalls = [], clients = new Map()
+  const skillId = '01-app-builtin/sageflow-work-entry'
+  const mcpName = 'mcp__workflow_fixture__echo'
+  let extensionCalls = []
   const captureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
   const model = http.createServer((req, res) => {
     if (req.url === '/health') {
@@ -66,8 +70,13 @@ async function main() {
         return
       }
       const headless = body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE'))
-      const delta = scenario === 'capture' && !body.messages.some(message => message.role === 'tool')
+      const extension = scenario === 'extensions' && extensionCalls.shift()
+      const delta = extension
+        ? { tool_calls: [{ index: 0, id: 'extension-' + extension.name, type: 'function', function: { name: extension.name, arguments: JSON.stringify(extension.args) } }] }
+        : scenario === 'capture' && !body.messages.some(message => message.role === 'tool')
         ? { tool_calls: [{ index: 0, id: 'capture-fixture', type: 'function', function: { name: 'host__hesyn__scene_capture', arguments: '{}' } }] }
+        : scenario === 'host-approval' && !body.messages.some(message => message.role === 'tool')
+        ? { tool_calls: [{ index: 0, id: 'host-approval-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_call', arguments: '{"capabilityId":"project.update","input":{}}' } }] }
         : scenario === 'capabilities' && capabilityCalls++ === 0
         ? { tool_calls: [{ index: 0, id: 'capability-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_capabilities', arguments: '{}' } }] }
         : headless ? (body.messages.some(message => message.role === 'tool')
@@ -113,6 +122,8 @@ async function main() {
                 ? { status: 'succeeded', operationId: 'fixture-frame', result: { camera: { heading: 1 }, width: 1, height: 1, file: { mimeType: 'image/png', base64: captureBase64 } } }
                 : command.args?.capabilityId === 'app.navigate'
                   ? { status: 'succeeded', result: { navigated: true, moduleReady: false } }
+                : command.args?.capabilityId === 'project.list'
+                  ? { status: 'succeeded', result: [{ id: 'project-a', name: '测试项目' }] }
                 : command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
               request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
             }
@@ -166,7 +177,20 @@ async function main() {
   let panelA, clientA, panelB, clientB
   try {
     await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
-    service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true } })
+    const knowledge = new Knowledge(home)
+    let baseId, sourceId
+    try {
+      baseId = (await knowledge.create({ name: '项目资料' })).id
+      const imported = await knowledge.importBuffer({ baseId, name: 'fixture.md' }, Buffer.from('The fixture handbook uses SQLite for indexing.'))
+      const deadline = Date.now() + 5000
+      while (!(await knowledge.list()).jobs.some(job => job.id === imported.id && job.phase === 'ready') && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 25))
+      sourceId = (await knowledge.searchBase({ baseId, query: 'SQLite' })).items[0]?.sourceId
+      assert(sourceId)
+    } finally { await knowledge.close() }
+    service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true,
+      sageflowExtensions: { mcpTools: [mcpName], projectKnowledge: { 'project-a': baseId } }
+    } })
     service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4 })
     scenario = 'metadata-unavailable'
     const modelSettings = { ...service.plugins.options.settings.data, model: 'fixture-without-health', contextWindowTokens: 131072 }
@@ -504,7 +528,7 @@ async function main() {
         if (approval) return approval
         await new Promise(resolve => setTimeout(resolve, 20))
       }
-      throw Error('Workflow write approval did not reach the session')
+      throw Error('Workflow write approval did not reach the session: ' + JSON.stringify(workflowService.detail({ id: writeRun.body.runId }).steps))
     }
     for (let step = 0; step < 3; step++) {
       const approval = await pendingWorkflowApproval()
@@ -608,6 +632,93 @@ async function main() {
     assert.strictEqual(three.body.clients, 3)
     await closeClient(clientC)
     console.log('PASS reconnected panel resumes its project and further panels can join')
+
+    const globalRequest = { conversationScope: 'global', clientId }
+    const created = await request(port(), 'POST', '/api/v1/direct/session', key, globalRequest)
+    assert.strictEqual(created.status, 201)
+    const globalRoute = '/api/v1/sessions/' + created.body.sessionId
+    const globalPanel = await request(port(), 'POST', globalRoute + '/panel-token', key, { credential: created.body.credential })
+    assert.strictEqual(globalPanel.status, 200)
+    await closeClient(clientA)
+    clientA = await connect(clientId)
+    const resumeRequest = { ...globalRequest, sessionId: created.body.sessionId }
+    for (const payload of [globalRequest, resumeRequest]) {
+      const unavailable = await request(port(), 'POST', '/api/v1/direct/session', key, payload)
+      assert.strictEqual(unavailable.status, 409)
+      assert.strictEqual(unavailable.body.error, 'HOST_CONTEXT_UNAVAILABLE')
+    }
+    const message = { text: '重连后的首条消息', requestId: 'global_ready_after_reconnect' }
+    const rejected = await request(port(), 'POST', globalRoute + '/messages', globalPanel.body.token, message)
+    assert.strictEqual(rejected.status, 412)
+    assert.strictEqual(rejected.body.error, 'HOST_CONTEXT_UNAVAILABLE')
+    assert.strictEqual((await context('project-a', 'global-recovered')).status, 200)
+    const renewed = await request(port(), 'POST', '/api/v1/direct/session', key, resumeRequest)
+    assert.strictEqual(renewed.status, 200)
+    assert.strictEqual(renewed.body.sessionId, created.body.sessionId)
+    assert.notStrictEqual((await send(globalRoute, globalPanel.body.token, message.requestId, message.text)).failed, true)
+    console.log('PASS global tickets wait for a fresh snapshot and rejected messages are safe to send after reconnect')
+
+    const target = { sessionId: 'host-authorization', hostInstanceId: clientId, projectId: 'project-a', sceneId: 'project-a', sceneEpoch: 0, contextGeneration: 1 }
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: 'project-a', target, hostApproval: true,
+      capabilities: [{ id: 'project.list', available: true }]
+    })).status, 200)
+    const modelCount = modelBodies.length
+    const listed = await send(globalRoute, globalPanel.body.token, 'global_fast_list_projects', '列出所有项目')
+    assert(listed.messages.some(message => message.role === 'assistant' && message.content.includes('测试项目')))
+    assert.strictEqual(modelBodies.length, modelCount)
+    scenario = 'host-approval'
+    const beforeDelegation = hostCalls.length
+    const delegated = await send(globalRoute, globalPanel.body.token, 'global_host_approval', '更新测试项目名称')
+    assert.notStrictEqual(delegated.failed, true)
+    assert.strictEqual(hostCalls.length, beforeDelegation + 1)
+    assert.strictEqual(hostCalls[beforeDelegation].command.hostApproval, true)
+    assert.deepStrictEqual(hostCalls[beforeDelegation].command.target, target)
+    console.log('PASS project list bypasses the model and eligible writes reach the bound host without Agent approval')
+    const generalPrompt = modelBodies.at(-1).messages.find(message => message.role === 'system').content
+    assert(generalPrompt.includes('当前工作模式：一般操作'))
+    assert(generalPrompt.includes('# SageFlow 工作入口'))
+    assert(!generalPrompt.includes('SAVED_WORKFLOWS_JSON:'))
+    scenario = 'plain'
+    await send(globalRoute, globalPanel.body.token, 'global_complex_work', '设计一个包含复核的工作流')
+    const complexPrompt = modelBodies.at(-1).messages.find(message => message.role === 'system').content
+    assert(complexPrompt.includes('当前工作模式：复杂流程'))
+    assert(complexPrompt.includes('SAVED_WORKFLOWS_JSON:'))
+
+    const extensionRoute = globalRoute + '/extensions'
+    const catalog = await request(port(), 'GET', extensionRoute, globalPanel.body.token)
+    assert.strictEqual(catalog.status, 200)
+    assert.deepStrictEqual(catalog.body.skillIds, [skillId])
+    const names = catalog.body.tools.map(tool => tool.name)
+    for (const name of ['load_skill', 'search_skills', 'knowledge_search', 'knowledge_read_source', mcpName]) assert(names.includes(name), name)
+    assert.strictEqual((await request(port(), 'GET', extensionRoute, panelB.token)).status, 401)
+    scenario = 'extensions'
+    extensionCalls = [
+      { name: 'load_skill', args: { name: '04-user-skills/frontend-visual-audit' } },
+      { name: 'load_skill', args: { name: skillId } },
+      { name: 'knowledge_search', args: { query: 'SQLite' } }
+    ]
+    const extensionMark = modelBodies.length
+    await send(globalRoute, globalPanel.body.token, 'extension_fixture_read', '查看授权技能和项目资料')
+    const results = modelBodies.slice(extensionMark).at(-1).messages.filter(message => message.role === 'tool')
+    assert(results.some(message => message.content.includes('DENIED: skill')))
+    assert(results.some(message => message.content.includes(sourceId)))
+    assert(results.some(message => message.content.includes('# SageFlow 工作入口')))
+    extensionCalls = [{ name: mcpName, args: { text: 'catalog-fixture' } }, { name: 'knowledge_read_source', args: { id: sourceId } }]
+    const mcpMark = mcpCalls.length
+    await send(globalRoute, globalPanel.body.token, 'extension_fixture_source', '读取来源并调用已授权工具')
+    assert.strictEqual(mcpCalls.length, mcpMark + 1)
+    assert(modelBodies.at(-1).messages.some(message => message.role === 'tool' && message.content.includes('fixture handbook')))
+    extensionCalls = [{ name: 'knowledge_search', args: { query: 'termwithnomatchingdocument' } }]
+    await send(globalRoute, globalPanel.body.token, 'extension_fixture_empty', '查找未收录的资料')
+    assert(modelBodies.at(-1).messages.some(message => message.role === 'tool' && message.content === '{"items":[]}'))
+    assert.strictEqual((await context('project-b', 'no-local-knowledge')).status, 200)
+    const unrelated = await request(port(), 'GET', extensionRoute, globalPanel.body.token)
+    assert(!unrelated.body.tools.some(tool => tool.name.startsWith('knowledge_')))
+    extensionCalls = [{ name: 'knowledge_read_source', args: { id: sourceId } }]
+    await send(globalRoute, globalPanel.body.token, 'extension_fixture_unbound', '查看其他项目资料')
+    assert(modelBodies.at(-1).messages.some(message => message.role === 'tool' && message.content.includes('outside session tool policy')))
+    console.log('PASS session catalog, restricted skills, local citations, MCP and unlinked project checks')
 
   } finally {
     if (clientA) clientA.stream.destroy()

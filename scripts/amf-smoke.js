@@ -2,6 +2,7 @@
 const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path'),crypto=require('crypto')
 const {PluginHost}=require('../src/main/plugins/plugin-host'),{pack}=require('../src/main/extensions/archive'),codec=require('../plugins/amf-growth/codec.cjs'),P=require('../plugins/amf-growth/protocol.cjs')
 const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex')
+const { extensionPolicy, sessionExtensions } = require('../src/main/service/sageflow-extensions')
 const sample=version=>({package:{id:'example.writing',name:'写作经验',version:version||'1.0.0',description:'测试公开成长包'},memories:[{id:'concise',kind:'preference',content:'先给出结论，再说明原因。',confidence:1}]})
 async function main(){
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'agent-amf-')),settings={file:path.join(home,'settings.json'),data:{},all(){return this.data}},file=path.join(home,'growth.plugin.pgk'),repoRoot=path.join(home,'plugin-data/agent.amf-growth');let host
@@ -20,6 +21,12 @@ async function main(){
   const index=path.join(repoRoot,'index.agm'),before=sha(fs.readFileSync(index));await assert.rejects(invoke(api,'remove',{id}),/DEFAULT_PROTECTED/);await assert.rejects(invoke(api,'toggle',{id,enabled:false}),/DEFAULT_PROTECTED/);assert.strictEqual(sha(fs.readFileSync(index)),before)
   await assert.rejects(invoke(api,'remember',{content:'客户端不可写入'}),/FORBIDDEN/);await host.get('amfGrowth').remember({content:'回顾时先看里程碑。',kind:'experience'});await assert.rejects(host.get('amfGrowth').remember({content:'API key should not be stored'}),/SENSITIVE/);const metadata=await invoke(api,'list',{id,offset:0});assert(!('selected' in metadata));assert(!JSON.stringify(metadata).includes('里程碑'));assert(metadata.packages.every(p=>!('memories' in p)))
   assert.strictEqual(host.getTool('amf_search').plugin,'agent.amf-growth');assert((await host.get('amfGrowth').search('里程碑')).items.length===1)
+  const serviceExtensions = sessionExtensions(extensionPolicy(), host, () => undefined)
+  assert.strictEqual(serviceExtensions.permits(host.getTool('amf_search')), true)
+  assert.strictEqual(serviceExtensions.permits(host.getTool('memory_search')), false)
+  const agent = { serviceBinding: { id: 'fixture' }, serviceExtensions, serviceToolPolicy: serviceExtensions.permits }
+  assert.match(await host.executeTool('amf_search', { query: '里程碑' }, { agent, settings: {} }), /里程碑/)
+  assert.match(await host.executeTool('memory_search', { query: '里程碑' }, { agent, settings: {} }), /^DENIED:/)
   const exported=await invoke(api,'export',{id,password:'portable-passphrase'});assert((await codec.decode(Buffer.from(exported.data,'base64'),'portable-passphrase')).memories.length===1);assert(!fs.readFileSync(index).includes(Buffer.from('里程碑')))
   const previews=await Promise.allSettled(Array.from({length:8},()=>invoke(api,'inspect',{data:protectedBytes.toString('base64'),password:'example-passphrase'})))
   assert.strictEqual(previews.filter(r=>r.status==='fulfilled').length,4)

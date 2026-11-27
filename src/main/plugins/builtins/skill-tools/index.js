@@ -30,7 +30,9 @@ module.exports = {
         },
         required: ['name']
       },
-      execute: async (args) => {
+      execute: async (args, context) => {
+        const allowed = context?.agent?.serviceExtensions?.skillIds
+        if (allowed && !allowed.includes(args?.name)) return 'DENIED: skill is not available in this session'
         const result = library.read(args && args.name, args && args.file)
         if (result.ok) return result.text
         const payload = { error: result.error }
@@ -50,14 +52,16 @@ module.exports = {
           limit: { type: 'number', description: 'Max results, default 20.' }
         }
       },
-      execute: async (args) => {
-        const result = library.search(args && args.query, args && args.limit)
+      execute: async (args, context) => {
+        const result = library.search(args && args.query, args && args.limit, context?.agent?.serviceExtensions?.skillIds)
         return JSON.stringify(result)
       }
     })
 
     /* 技能清单进系统提示（短索引，正文按需取） */
-    ctx.addSystemPrompt(context => library.prompt(context.settings && context.settings.data && context.settings.data.unattended && context.settings.data.unattended.skillIds))
+    ctx.addSystemPrompt(context => context.serviceExtensions
+      ? (context.serviceExtensions.skillIds.length > 1 ? '需要额外 Skill 时用 search_skills 查找授权项，再按完整 ID 用 load_skill 读取。' : '')
+      : library.prompt(context.settings && context.settings.data && context.settings.data.unattended && context.settings.data.unattended.skillIds))
 
     const info = mdSkills.stats()
     ctx.logger.info('skills loaded: ' + info.count + ' from ' + info.root)

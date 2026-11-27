@@ -63,7 +63,35 @@ direct 浏览器宿主与标准 Node HostConnector 使用不同的上下文适�
 
 快照缺失返回 `HOST_CONTEXT_UNAVAILABLE`；会话已绑定项目时，快照的 `sceneId` 必须与绑定项目一致，否则返回 `HOST_SESSION_PROJECT_MISMATCH`。两种情况均在模型/工具执行前失败，不使用空上下文、不复用其他面板或其他连接的快照。某个面板断线只清除它自己的上下文；它的会话须重新上报后才能继续，其他面板不受影响。标准工具权限、审批与结果不确定性规则不变。
 
+全局会话新建或续票时，要求指定窗口已连接并上报本次连接的上下文，否则返回 `409 HOST_CONTEXT_UNAVAILABLE`。空闲会话在发票前准备 Worker，同一窗口恢复正在执行的会话时沿用原 Worker。重连后快照尚未恢复时，消息入口在接收前返回 `412 HOST_CONTEXT_UNAVAILABLE`，请求可以在同步后重新发送。
+
+## SageFlow 会话扩展
+
+全局会话使用内置 `01-app-builtin/sageflow-work-entry` 作为统一入口。简单指令由入口直接派发项目列表或首页按序号导航。一般操作把主 Skill 和当前模式交给模型，按宿主现有授权执行。明确提出工作流或有依赖的多步请求进入复杂流程，复用现有流程工具与确认机制。Agent 在启动时加载主 Skill，缺失时明确报错。
+
+默认只提供这一项 Skill。可在 Agent Service 的 `config.json` 通过 `skillIds` 追加授权项，填写完整技能 ID，保存后重启服务。空列表保留主入口，已停用的额外 Skill 不对会话开放。
+
+有业务动作时，简单指令和一般操作都通过 `hesyn_call` 下发能力 ID、操作 ID 和参数。复杂任务只在支持清单的窗口使用 `hesyn_plan`，按顺序列出最多 100 个原子动作，并在 SageFlow 一次确认。每项包含 `operationId`、`capabilityId`、`summary` 和 `input`。前序依赖通过 `{"$ref":"操作ID","path":["字段"]}` 指向实际成功回执的业务结果。回执保留逐项结果及未开始列表，高风险能力单独确认。
+
+项目 ID 使用 SageFlow 已发送的稳定项目 ID，资料库 ID 使用 Agent 本地知识库 ID。MCP 写已启用服务器提供的完整工具名。通用 MCP 工具和本地资料库由配置授权。桌面已接入的 SageFlow MCP 沿用原策略。
+
+```json
+{
+  "sageflowExtensions": {
+    "skillIds": ["01-app-builtin/workflow-process-designer"],
+    "mcpTools": ["mcp__example__search"],
+    "projectKnowledge": { "sageflow-project-id": "0123456789abcdef0123456789abcdef" }
+  }
+}
+```
+
+已授权的全局会话可通过 `GET /api/v1/sessions/{id}/extensions` 查看当前 Skill ID、扩展工具名和权限。接口不返回密钥、运行路径或资料原文。项目资料从已映射的本地库检索，用原始 `sourceId` 回查与引用。会话另行绑定的 RAGFlow 仍按该会话的密钥与数据集权限检索。MCP 写入沿用现有审批。
+
+全局会话每轮只使用一种成长包来源。已启用 AMF 时优先使用 AMF，否则使用运行时已有的核心记忆。独立 Service 若两者均未加载则不提供成长包工具。仅在用户明确要求或确认持久记忆时写入，并走现有审批。独立直连密钥代表同一套会话权限，管理员应只关联同一授权范围内的库和工具。
+
 ## 首期接口目标
+
+全局会话的当前窗口声明 `hostApproval` 后，标准 `hesyn_call` 携带完整窗口目标，由 SageFlow 完成业务批准。Agent 的只读权限仍生效，旧版宿主、旧工具和工作流沿用原授权。主窗口等待批准最多 90 秒，连接器最多等待回执 120 秒，取消通过原 SSE 通知宿主。服务审计以操作 ID 关联派发往返、批准等待和实际执行耗时。已明确的项目列表和按序号导航请求可直接走宿主回执。
 
 统一前缀为 `/api/v1`；具体字段以实现和自动化回归为准，部署前必须核验。所有接口必须先鉴权和检查资源归属，不允许将现有未隔离的 `/api` 管理接口暴露给远程用户。
 
@@ -82,7 +110,7 @@ direct 浏览器宿主与标准 Node HostConnector 使用不同的上下文适�
 - `POST /sessions/:id/workflows/run`：`{workflowId, confirmed:true}` 启动流程实例；缺少显式确认返回 `400 WORKFLOW_CONFIRM_REQUIRED`。
 - `GET /sessions/:id/workflows/runs/:runId`：读取实例详情（状态、步骤、人工视图与产物）；`POST .../stop` 停止，`POST .../submit` 提交人工节点（结论、决定、表单值、附件）。运行使用宿主已绑定的 workflow Agent 池，继续受流程确认与工具白名单约束。
 - `POST /sessions/:id/messages`、`POST /sessions/:id/cancel`：发送消息和取消当前执行。消息可附带最多 4 张内联图片（PNG/JPEG/WebP/GIF，单张 8 MB、合计 20 MB），作为视觉输入随消息发送；非法或超限图片在模型执行前返回 400。消息还可携带 `rendererCapabilities`（面板声明支持的 UI 版本与组件），用于协商 `render_ui`。
-- 成长包：服务会话放行 `memory_search`/`memory_remember`，宿主若还提供 `amf_search`/`amf_remember` 也一并放行。远程会话按用户范围读写，跨会话复用。场景制作（实体、装备、动画、相机等）开始前必须检索成长包经验；用户确认的新经验写回成长包，不写密钥或敏感信息。
+- 成长包：全局 SageFlow 会话使用单一记忆来源，按需检索。旧式服务会话保留原工具权限。
 - 宿主能力网关：HESYN 可在 direct context 里附带 `hostApi: {baseUrl, sessionId, projectId, token}`（凭据只保存在 Service 内存，不落盘，断开或 `active:false` 时清除）。随后可用 `GET /sessions/:id/host/capabilities` 发现能力、`POST /sessions/:id/host/call`（`{capabilityId,input,confirmed,dryRun}`）调用并轮询 `operationId` 直到终态；凭据放在查询串，不要求 Authorization 头。绑定缺失或未携带 `hostApi` 时返回 `409 HOST_API_UNAVAILABLE`。
 - 远程 Agent 与工作流 tool 节点可使用 `hesyn_host_call` 工具走同一条 HTTP 网关（`{capabilityId,input,confirmed,dryRun}`），高风险管理由网关按 `confirmed` 校验；绑定到会话的工作流实例自动使用该会话的 `hostApi`。
 - `GET /sessions/:id/events`：按游标读取该会话事件。
@@ -149,3 +177,5 @@ node scripts/agent-panel-browser-smoke.js
 ### 远程项目工作流
 
 会话级 `/workflows` 返回可见流程及可选工具与技能；`/workflows/drafts` 创建项目草稿，`/workflows/drafts/:id` 读取或匹配 revision 后更新。启动回执只确认接收，最新状态以实例详情为准。固定工具及 Headless Agent 共用已绑定的宿主连接和节点工具策略，MCP 与技能沿用 Cordis 注册和能力快照。宿主断开或切换项目会阻断调用，未确认结果不自动重放。
+
+SageFlow 首页的明确序号导航命令继续走已注册的 Host 能力。只有进入模型流程的请求才刷新模型配置并按模型上下文窗口裁剪历史。项目绑定、Host 回执校验和请求幂等继续由原流程处理。

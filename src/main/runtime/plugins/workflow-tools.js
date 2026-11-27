@@ -127,6 +127,7 @@ register('workflow_run','用户在当前对话里明确要求启动某条已保�
 })
 ctx.effect(()=>ctx.prompts.add(()=> '设计依赖外部接口的流程时，在这一轮先读取用户指定服务的真实契约，执行授权范围内的只读探测。普通 HTTP 按已验证的端点和参数在工作区生成最小 MCP 适配器；已有 stdio/HTTP MCP 直接使用。先搜索并复用能力中心已启用的 MCP。新增本地适配器按 docs/EXTENSION-PACKAGES.md 打成 .mcp.pgk，通过 workflow_install_mcp 获批准后安装启用，进行真实调用验证，再用返回的稳定工具名绑定流程；不能从名称猜测工具，也不能把需要自动执行的外部步骤改成人工上传。尚无法发现或调用时报告具体缺口。人工节点配置办理、资料与审核；AI 节点写决策目标和输入输出；确定性接口使用 tool 节点。每步填写目标、输入、输出和真实工具或技能引用，在保存前调用 workflow_check_bindings。验证绑定不等于业务调用已成功。'))
 ctx.effect(()=>ctx.prompts.add(context=>{
+ if(context.sageflowWorkMode==='general')return ''
  const settings=context&&context.settings,config=settings&&(settings.data||settings)
  if(config&&(config.unattended||(config.disabledPlugins||[]).includes('core/workflow-tools')))return ''
  let saved
