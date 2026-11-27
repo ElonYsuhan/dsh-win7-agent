@@ -3417,7 +3417,7 @@ function addUserBubble(content, elapsedMs, sentAt) {
     label.className = 'bubble-elapsed'
     label.textContent = formatUserElapsed(Number.isFinite(elapsedMs) ? elapsedMs : Math.max(0, Date.now() - sentAt))
     if (!Number.isFinite(elapsedMs) && Number.isFinite(sentAt)) label.dataset.startedAt = String(sentAt)
-    body.parentNode.querySelector(".bubble-label").appendChild(label)
+    body.parentNode.insertBefore(label, body)
   }
   if (parts.images.length > 0) {
     const imageBox = document.createElement('div')

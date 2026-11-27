@@ -8088,4 +8088,4 @@ body.resizing-knowledge-list #knowledgeListResize::after {
   contain-intrinsic-size: auto 96px;
 }
 
-.bubble-elapsed { float: right; color: inherit; font-variant-numeric: tabular-nums; }
+.bubble-elapsed { display: block; text-align: end; color: var(--muted); font-size: var(--font-size-caption); font-variant-numeric: tabular-nums; }
