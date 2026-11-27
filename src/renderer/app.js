@@ -1531,7 +1531,7 @@ function renderMessageContent(ctx, index) {
       const entry = ctx.remaining.shift()
       if (entry.html || entry.status) addThinkingBlock(entry.html, entry, ctx.session)
     }
-    if (message.role === 'user') addUserBubble(message.content)
+    if (message.role === 'user') addUserBubble(message.content, message.elapsedMs, message.sentAt)
     if (message.role === 'tool' && message.content && index < ctx.legacyCount) {
       const content = document.createElement('div')
       appendProcessToolResult(content, message.name || '工具', message.content)
@@ -1544,7 +1544,7 @@ function renderMessageContent(ctx, index) {
   }
   if (message.role === 'user') {
     ctx.toolThinking = null
-    addUserBubble(message.content)
+    addUserBubble(message.content, message.elapsedMs, message.sentAt)
   }
   if (message.role === 'assistant' && message.content) {
     ctx.toolThinking = null
@@ -3393,10 +3393,32 @@ function extractUserContent(content) {
   return result
 }
 
-function addUserBubble(content) {
+const activeUserTiming = new Map()
+let userTimingTimer
+function paintUserTiming() {
+  for (const label of document.querySelectorAll('.bubble-elapsed[data-started-at]')) {
+    const elapsed = Math.max(0, Date.now() - Number(label.dataset.startedAt))
+    label.textContent = formatUserElapsed(elapsed)
+  }
+  if (!activeUserTiming.size) { clearInterval(userTimingTimer); userTimingTimer = undefined }
+}
+function formatUserElapsed(milliseconds) {
+  const seconds = Math.floor(milliseconds / 1000)
+  const minutes = Math.floor(seconds / 60)
+  return '已处理 ' + (minutes ? minutes + ' 分 ' : '') + seconds % 60 + ' 秒'
+}
+
+function addUserBubble(content, elapsedMs, sentAt) {
   const parts = extractUserContent(content)
   const { text, files } = splitChatAttachments(parts.text)
   const body = addBubble('user', '')
+  if (Number.isFinite(elapsedMs) || Number.isFinite(sentAt)) {
+    const label = document.createElement('span')
+    label.className = 'bubble-elapsed'
+    label.textContent = formatUserElapsed(Number.isFinite(elapsedMs) ? elapsedMs : Math.max(0, Date.now() - sentAt))
+    if (!Number.isFinite(elapsedMs) && Number.isFinite(sentAt)) label.dataset.startedAt = String(sentAt)
+    body.parentNode.querySelector(".bubble-label").appendChild(label)
+  }
   if (parts.images.length > 0) {
     const imageBox = document.createElement('div')
     imageBox.className = 'user-images'
@@ -4288,8 +4310,27 @@ function settleRun(sessionId, event) {
   liveChatDeliveries.delete(targetId)
   /* finished 里带的是服务器手里的权威消息：断线期间丢掉的增量靠它一次补齐。
      注意别用空数组覆盖 —— 没有 messages 字段（比如 reset）就只摘运行标记。 */
-  if (Array.isArray(event.messages)) updateSessionMessages(targetId, event.messages, event.memory,
-    event.execution?.status === 'cancelled' ? event.execution.id : undefined)
+  const timing = activeUserTiming.get(targetId)
+  activeUserTiming.delete(targetId)
+  if (Array.isArray(event.messages)) {
+    const previous = findSessionById(targetId)?.messages?.filter(message => message.role === 'user') || []
+    const userCount = event.messages.filter(message => message.role === 'user').length
+    let userIndex = 0
+    const messages = event.messages.map(message => {
+      if (message.role !== 'user') return message
+      const prior = previous[userIndex++]
+      const elapsedMs = timing && userIndex === userCount ? Math.max(0, Date.now() - timing)
+        : userCount === previous.length && Number.isFinite(prior?.elapsedMs) ? prior.elapsedMs : message.elapsedMs
+      return Number.isFinite(elapsedMs) ? { ...message, elapsedMs } : message
+    })
+    updateSessionMessages(targetId, messages, event.memory,
+      event.execution?.status === 'cancelled' ? event.execution.id : undefined)
+  }
+  if (targetId === state.currentSessionId && timing) {
+    const label = document.querySelector('.bubble-elapsed[data-started-at="' + timing + '"]')
+    if (label) { label.textContent = formatUserElapsed(Math.max(0, Date.now() - timing)); delete label.dataset.startedAt }
+  }
+  paintUserTiming()
   const completedSession = findSessionById(targetId)
   if (completedSession && event.execution) { completedSession.lastExecution = event.execution; saveSessionStore() }
   removeRun(targetId)
@@ -5477,7 +5518,8 @@ async function sendMessage(options = {}) {
     addBubble('error', '本次消息与附件过大，请减少附件或新建会话；草稿已保留。'); return
   }
   const userContent = buildUserContent(text, images)
-  const optimisticUser = { role: 'user', content: userContent }
+  const sentAt = Date.now()
+  const optimisticUser = { role: 'user', content: userContent, sentAt }
   if (state.currentSessionId === sessionId) endThinking()
   session.messages = session.messages.concat([optimisticUser])
   const recordSentMessage = () => {
@@ -5497,7 +5539,9 @@ async function sendMessage(options = {}) {
     messagesContent().querySelector('.bubble[data-failed-turn]')?.remove()
     messagesContent().querySelector('.bubble[data-workspace-rejection]')?.remove()
   }
-  const userBubble = here() ? addUserBubble(userContent) : null
+  activeUserTiming.set(sessionId, sentAt)
+  if (!userTimingTimer) userTimingTimer = setInterval(paintUserTiming, 250)
+  const userBubble = here() ? addUserBubble(userContent, undefined, sentAt) : null
   if (clearSentDraft(sessionId)) clearedSendDrafts.add(sessionId)
   if (here() && window.agentUI) window.agentUI.clearPlan()
   addRun(sessionId)
@@ -5518,6 +5562,13 @@ async function sendMessage(options = {}) {
     workspaceRejections.delete(sessionId)
     recordSentMessage()
   } catch (error) {
+    activeUserTiming.delete(sessionId)
+    const elapsed = Math.max(0, Date.now() - sentAt)
+    const label = userBubble?.parentNode.querySelector('.bubble-elapsed')
+    if (label) { label.textContent = formatUserElapsed(elapsed); delete label.dataset.startedAt }
+    const last = session?.messages?.[session.messages.length - 1]
+    if (last?.sentAt === sentAt) { delete last.sentAt; last.elapsedMs = elapsed; saveSessionStore() }
+    paintUserTiming()
     if (state.currentSessionId === sessionId) state.liveRun = false
     const message = error && error.message ? String(error.message) : String(error)
     const ipcError = window.dsh.isDesktop && error?.status === undefined ? message : ''

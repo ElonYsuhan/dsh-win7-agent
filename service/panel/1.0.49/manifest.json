@@ -1,0 +1,26 @@
+{
+  "name": "@agent/panel",
+  "version": "1.0.49",
+  "description": "可跨源嵌入的 Agent 聊天组件；会话历史由宿主 IndexedDB 持久化。",
+  "entry": "agent-panel.js",
+  "module": "esm",
+  "dependencies": [],
+  "runtime": {
+    "electron": "22.3.27",
+    "node": "16.17.1",
+    "chromium": "108"
+  },
+  "entryUrlPath": "/panel/1.0.49/agent-panel.js",
+  "files": [
+    {
+      "path": "agent-panel.js",
+      "bytes": 241345,
+      "sha256": "eb0e0380c10b9e5a3401702a6d21fb5e47174fe16a2b78e57a3c0e63ff8ff88d"
+    },
+    {
+      "path": "host-storage.js",
+      "bytes": 11817,
+      "sha256": "76b6f397cfa177a6634225aba9d95bb5d795c8a1041d692ee74096fe7a623b84"
+    }
+  ]
+}

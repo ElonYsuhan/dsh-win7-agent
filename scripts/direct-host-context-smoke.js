@@ -1047,6 +1047,19 @@ async function main() {
     assert(engineAudit.some(row => row.action === 'message.failed' && row.requestId === 'engine_context_empty' && row.error.includes('engine rejected this request')))
     scenario = 'plain'
     console.log('PASS active-turn receipts compact before overflow or after engine rejection while original data and one host call survive')
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, projectId: 'project-a', sceneId: 'project-a', page: { kind: 'scene', ready: true }
+    })).status, 200)
+    const modelCountBeforeModule = modelBodies.length
+    const hostCountBeforeModule = hostCalls.length
+    const moduleReply = await send(historical.route, token.body.token, 'direct_switch_concept', '切换到概念设计')
+    assert.notStrictEqual(moduleReply.failed, true)
+    assert.strictEqual(modelBodies.length, modelCountBeforeModule)
+    assert.strictEqual(hostCalls.length, hostCountBeforeModule + 1)
+    assert.deepStrictEqual(hostCalls.at(-1).command.args,
+      { capabilityId: 'app.navigate', input: { destination: 'concept', projectId: 'project-a' } })
+    assert(Number.isSafeInteger(moduleReply.messages.find(message => message.role === 'user').elapsedMs))
+    console.log('PASS bound page navigation dispatches once without a model request and reports elapsed time')
 
     const oldOwner = clientId
     await closeClient(clientA)

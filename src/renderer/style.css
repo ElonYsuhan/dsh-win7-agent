@@ -8087,3 +8087,5 @@ body.resizing-knowledge-list #knowledgeListResize::after {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }
+
+.bubble-elapsed { float: right; color: inherit; font-variant-numeric: tabular-nums; }

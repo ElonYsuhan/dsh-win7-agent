@@ -204,11 +204,11 @@
   StrCmp $8 "Agent.exe" 0 agent_process_continue
   ; Unknown identities fail closed and are never terminated.
   System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r3) p.r4'
-  StrCmp $4 0 agent_process_list_error
+  StrCmp $4 0 agent_process_retry_identity
   StrCpy $6 1024
   System::Call 'kernel32::QueryFullProcessImageNameW(p r4, i 0, w.r5, *i r6) i.r7'
   System::Call 'kernel32::CloseHandle(p r4)'
-  StrCmp $7 0 agent_process_list_error
+  StrCmp $7 0 agent_process_retry_identity
   StrCmp $5 $R1 agent_process_found
   StrCmp $R2 "" agent_process_continue
   StrCmp $5 $R2 0 agent_process_continue
@@ -223,7 +223,7 @@
     ${EndIf}
     ; Revalidate on the termination handle to prevent PID reuse races.
     System::Call 'kernel32::OpenProcess(i 0x1001, i 0, i r3) p.r4'
-    StrCmp $4 0 agent_process_list_error
+    StrCmp $4 0 agent_process_retry_identity
     StrCpy $6 1024
     System::Call 'kernel32::QueryFullProcessImageNameW(p r4, i 0, w.r5, *i r6) i.r7'
     StrCmp $7 0 agent_process_close_error
@@ -233,7 +233,7 @@
     agent_process_terminate:
     System::Call 'kernel32::TerminateProcess(p r4, i 1) i.r7'
     System::Call 'kernel32::CloseHandle(p r4)'
-    StrCmp $7 0 agent_process_list_error
+    StrCmp $7 0 agent_process_retry_identity
   !endif
   agent_process_continue:
   System::Call 'kernel32::Process32NextW(p r0, p r1) i.r2 ?e'
@@ -250,12 +250,22 @@
   agent_process_close_error:
   System::Call 'kernel32::CloseHandle(p r4)'
   !endif
+  agent_process_retry_identity:
+  ; The process may exit before its entry in the snapshot is inspected.
+  ; Scan a fresh snapshot while preserving the existing fail-closed limit.
+  !insertmacro agentInstallTrace "process identity retry; attempt=$R0; pid=$3"
+  System::Free $1
+  System::Call 'kernel32::CloseHandle(p r0)'
+  IntCmp $R0 20 agent_process_scan_error 0 agent_process_scan_error
+  Sleep 250
+  Goto agent_process_retry
   agent_process_list_error:
   System::Free $1
   agent_process_snapshot_error:
   System::Call 'kernel32::CloseHandle(p r0)'
   agent_process_scan_error:
-  MessageBox MB_OK|MB_ICONSTOP "Unable to safely close or inspect the installed Agent processes. Close them and try again; installation has stopped."
+  !insertmacro agentInstallTrace "process check stopped; attempt=$R0; pid=$3; result=$7"
+  MessageBox MB_OK|MB_ICONSTOP "无法确认旧版 Agent 已退出，安装已停止。请先从 Agent 托盘菜单退出，再重试。日志：$TEMP\Agent-install-trace.txt" /SD IDOK
   SetErrorLevel 2
   Quit
   agent_process_restore:
