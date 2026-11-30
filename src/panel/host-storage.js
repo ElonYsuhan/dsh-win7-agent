@@ -84,7 +84,7 @@ export function createHostStorage(options) {
             if (state.pending.text !== text || JSON.stringify(state.pending.images || []) !== JSON.stringify(list)) throw new Error('上一条消息的结果尚未确认，只能重试原消息。')
             return state.pending
           }
-          state.pending = { text, requestId: id, images: list, history: state.messages.filter(item => item.role !== 'system'), memory: state.memory, after: state.cursor }
+          state.pending = { text, requestId: id, startedAt: Date.now(), images: list, history: state.messages.filter(item => item.role !== 'system'), memory: state.memory, after: state.cursor }
           state.updatedAt = Date.now()
           return state.pending
         }),

@@ -250,6 +250,7 @@
   gap: 8px;
 }
 .panel-bubble-header .panel-bubble-label { margin-bottom: 4px; }
+.panel-bubble-elapsed { color: var(--ap-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .panel-bubble-actions { display: flex; align-items: center; }
 .panel-bubble-copy {
   padding: 1px 8px;

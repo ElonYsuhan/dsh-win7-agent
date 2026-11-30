@@ -7,7 +7,6 @@ const path = require('path')
 const http = require('http')
 const crypto = require('crypto')
 const { createService } = require('../service')
-const { fitRequest, windowFor } = require('../src/main/service/remote-context-budget')
 const { Knowledge } = require('../src/main/knowledge/service')
 function request(port, method, route, token, body) {
   return new Promise((resolve, reject) => {
@@ -19,14 +18,6 @@ function request(port, method, route, token, body) {
   })
 }
 async function main() {
-  const system = { role: 'system', content: '只在授权的宿主范围执行。' }
-  const oldUser = { role: 'user', content: '历史'.repeat(4096) }
-  const oldReply = { role: 'assistant', content: '已完成。' }
-  const current = { role: 'user', content: '查当前项目' }
-  const tools = [{ type: 'function', function: { name: 'get_context', parameters: { type: 'object' } } }]
-  const fitted = fitRequest([system, oldUser, oldReply, current], tools, { maxTokens: 32768 }, 4096)
-  assert.deepStrictEqual(fitted.messages, [system, current])
-  assert.strictEqual(fitted.settings.maxTokens, 1024)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-direct-context-'))
   const key = 'direct-fixture-key-0123456789'
   let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0, slowAborted = 0
@@ -34,17 +25,9 @@ async function main() {
   const skillId = '01-app-builtin/sageflow-work-entry'
   const mcpName = 'mcp__workflow_fixture__echo'
   let extensionCalls = []
-  const captureBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  let metadataRequests = 0
   const model = http.createServer((req, res) => {
-    if (req.url === '/health') {
-      if (scenario === 'metadata-unavailable') {
-        res.writeHead(404); res.end(); return
-      }
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ model: 'fixture-model', slot_ctx: 32768 }))
-      return
-    }
-    if (req.method === 'GET') { res.writeHead(404); res.end(); return }
+    if (req.method === 'GET') { metadataRequests += 1; res.writeHead(404); res.end(); return }
     let raw = ''; req.on('data', chunk => { raw += chunk }); req.on('end', () => {
       const body = JSON.parse(raw)
       if (req.url === '/fixture-mcp') {
@@ -59,6 +42,20 @@ async function main() {
         return
       }
       modelBodies.push(body)
+      const activeResult = body.messages.find(message => message.role === 'tool' && message.tool_call_id === 'active-fixture')
+      const rejectedContext = scenario === 'provider-context-overflow'
+        ? body.messages.some(message => message.role === 'assistant' && String(message.content).includes('historical text '))
+        : scenario === 'provider-context-overflow-after-tool'
+          ? activeResult && body.messages.some(message => message.role === 'tool' && String(message.content).includes('archived payload '))
+          : scenario === 'provider-context-unrecoverable'
+      if (rejectedContext) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        const message = scenario === 'provider-context-overflow-after-tool'
+          ? 'This model\'s maximum context length is 1,048,576 tokens. However, you requested 1,099,393 tokens (1,066,625 in the messages, 32,768 in the completion).'
+          : 'maximum context length exceeded'
+        res.end(JSON.stringify({ error: { message } }))
+        return
+      }
       if (scenario === 'stuck') return
       if (scenario === 'slow') {
         const timer = setTimeout(() => {
@@ -71,8 +68,21 @@ async function main() {
       }
       const headless = body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE'))
       const extension = scenario === 'extensions' && extensionCalls.shift()
+      const priorTools = body.messages.filter(message => message.role === 'tool').length
+      const hostTool = scenario === 'navigate-then-read' ? [
+        ['hesyn_call', { capabilityId: 'app.navigate', input: { destination: 'scene', projectId: 'project-a' } }],
+        ['entity_list', {}]
+      ][priorTools] : scenario === 'project-catalog' && priorTools === 0 && ['hesyn_call', { capabilityId: 'project.list', input: {} }]
       const delta = extension
         ? { tool_calls: [{ index: 0, id: 'extension-' + extension.name, type: 'function', function: { name: extension.name, arguments: JSON.stringify(extension.args) } }] }
+        : hostTool
+        ? { tool_calls: [{ index: 0, id: 'navigate-fixture-' + priorTools, type: 'function', function: {
+          name: 'host__hesyn__' + hostTool[0], arguments: JSON.stringify(hostTool[1])
+        } }] }
+        : scenario === 'provider-context-overflow-after-tool' && !activeResult
+        ? { tool_calls: [{ index: 0, id: 'active-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_call', arguments: '{"capabilityId":"project.list","input":{}}' } }] }
+        : scenario === 'proactive-task-card' && !body.messages.some(message => message.tool_call_id === 'history-read-fixture')
+        ? { tool_calls: [{ index: 0, id: 'history-read-fixture', type: 'function', function: { name: 'history_read', arguments: '{"messageIndex":3,"firstLine":2,"lastLine":3}' } }] }
         : scenario === 'capture' && !body.messages.some(message => message.role === 'tool')
         ? { tool_calls: [{ index: 0, id: 'capture-fixture', type: 'function', function: { name: 'host__hesyn__scene_capture', arguments: '{}' } }] }
         : scenario === 'host-approval' && !body.messages.some(message => message.role === 'tool')
@@ -105,11 +115,22 @@ async function main() {
             const command = JSON.parse(line.slice(6))
             client.commands.push(command)
             if (command.method === 'event') { client.events.push(command.event); continue }
-            // 浏览器宿主只上报上下文，不实现 Node 宿主的 context.get RPC。
-            if (command.method === 'context.get') { client.contextRequests++; continue }
+            if (command.method === 'context.get') {
+              client.contextRequests++
+              if (client.navigationSnapshot)
+                request(port(), 'POST', '/api/v1/direct/tool-result', key, {
+                  clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result: client.navigationSnapshot
+                }).catch(() => {})
+              continue
+            }
             if (command.method === 'tools.call') {
               hostCalls.push({ clientId: id, command })
               if (!client.autoReply) continue
+              if (command.tool === 'hesyn_batch' && client.batchResult) {
+                const result = client.batchResult
+                request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: result.status, result }).catch(() => {})
+                continue
+              }
               if (client.nextToolError) {
                 const error = client.nextToolError
                 client.nextToolError = null
@@ -118,14 +139,17 @@ async function main() {
                 }).catch(() => {})
                 continue
               }
-              const result = command.tool === 'scene_capture'
-                ? { status: 'succeeded', operationId: 'fixture-frame', result: { camera: { heading: 1 }, width: 1, height: 1, file: { mimeType: 'image/png', base64: captureBase64 } } }
-                : command.args?.capabilityId === 'app.navigate'
-                  ? { status: 'succeeded', result: { navigated: true, moduleReady: false } }
+              const result = command.args?.capabilityId === 'app.navigate'
+                ? { status: 'succeeded', ...(client.navigationSnapshot ? { timings: { approvalMs: 12, executionMs: 8 } } : {}), result: {
+                    navigated: true, moduleReady: false,
+                    ...(client.navigationSnapshot ? { path: client.navigationSnapshot.page.path } : {})
+                  } }
                 : command.args?.capabilityId === 'project.list'
-                  ? { status: 'succeeded', result: [{ id: 'project-a', name: '测试项目' }] }
+                  ? { status: 'succeeded', result: client.projectCatalog || [{ id: 'project-a', name: '测试项目' }] }
                 : command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
-              request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
+              const reply = () => request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
+              if (result.timings) setTimeout(reply, 35)
+              else reply()
             }
           }
         })
@@ -191,14 +215,7 @@ async function main() {
     service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true,
       sageflowExtensions: { mcpTools: [mcpName], projectKnowledge: { 'project-a': baseId } }
     } })
-    service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4 })
-    scenario = 'metadata-unavailable'
-    const modelSettings = { ...service.plugins.options.settings.data, model: 'fixture-without-health', contextWindowTokens: 131072 }
-    const verifiedWindow = await windowFor(modelSettings)
-    assert.strictEqual(verifiedWindow, 131072)
-    const shortChat = fitRequest([{ role: 'system', content: '固定的系统提示'.repeat(1200) }, current], tools, modelSettings, verifiedWindow)
-    assert.strictEqual(shortChat.messages.at(-1), current)
-    scenario = 'plain'
+    service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4, maxTokens: 4096 })
     async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, page: { kind: marker }, equipment: [{ name: 'fixture-large-detail'.repeat(256) }] }) }
 
     clientA = await connect(clientId)
@@ -206,10 +223,12 @@ async function main() {
     panelA = await openSession('project-a')
     let first = await send(panelA.route, panelA.token, 'direct_context_first')
     assert.notStrictEqual(first.failed, true); assert(first.messages.some(m => m.role === 'assistant' && m.content === '普通回答正常。'))
+    assert(Number.isSafeInteger(first.messages[0].elapsedMs) && first.messages[0].elapsedMs >= 0)
     assert.strictEqual(clientA.contextRequests, 0); assert.strictEqual(modelBodies.length, 1)
     assert(modelBodies[0].messages.some(m => m.role === 'user' && m.content.includes('first-context')))
     assert(!JSON.stringify(modelBodies[0].messages).includes('fixture-large-detail'))
-    assert(modelBodies[0].max_tokens > 0 && modelBodies[0].max_tokens <= 2048)
+    assert.strictEqual(modelBodies[0].max_tokens, 4096)
+    assert.strictEqual(metadataRequests, 0)
     console.log('PASS published direct context permits ordinary answers without a context.get RPC')
     // 面板令牌来自 Authorization 头：跨源页面写模型设置不再被 ORIGIN_DENIED 拒绝。
     const foreignOrigin = 'http://192.168.50.9:7777'
@@ -223,6 +242,7 @@ async function main() {
     assert.strictEqual((await request(port(), 'POST', panelA.route + '/cancel', panelA.token, {})).status, 200)
     const cancelledRun = await pendingCancel
     assert(cancelledRun.failed === true || (cancelledRun.execution && cancelledRun.execution.status === 'cancelled'), 'cancelled run must finish as failed or cancelled')
+    assert(cancelledRun.messages[0].elapsedMs >= 0)
     assert(Date.now() - cancelStart < 3000, 'cancel must stop the run promptly')
     scenario = 'plain'
     console.log('PASS cancel aborts the in-flight model request promptly')
@@ -256,12 +276,39 @@ async function main() {
     console.log('PASS refreshed context and real direct SSE capability call produce a normal final answer')
     scenario = 'capture'
     const captureMark = modelBodies.length
-    const capture = await send(panelA.route, panelA.token, 'direct_context_capture')
-    assert.notStrictEqual(capture.failed, true)
-    assert(modelBodies[captureMark + 1].messages.some(message => Array.isArray(message.content) &&
-      message.content.some(part => part.image_url?.url === 'data:image/png;base64,' + captureBase64)))
-    assert(!JSON.stringify(capture.messages).includes(captureBase64))
-    console.log('PASS captured image goes to the model as image input without adding image bytes to chat history')
+    const beforeCapture = hostCalls.length
+    await send(panelA.route, panelA.token, 'direct_context_capture')
+    assert(!modelBodies[captureMark].tools.some(tool => tool.function.name === 'host__hesyn__scene_capture'))
+    assert(modelBodies[captureMark + 1].messages.some(message => message.role === 'tool' &&
+      message.content.includes('UNKNOWN_TOOL: host__hesyn__scene_capture')))
+    const connector = service.plugins.requireService('hostConnector')
+    for (const [tool, args] of [
+      ['scene_capture', {}],
+      ['hesyn_call', { capabilityId: 'scene.capture' }],
+      ['hesyn_batch', { operations: [{ capabilityId: 'scene.capture' }] }],
+      ['hesyn_plan', { operations: [{ capabilityId: 'scene.capture' }] }]
+    ]) {
+      await assert.rejects(connector.request('hesyn', { method: 'tools.call', tool, args }, { connectionKey: clientId }), /HOST_CAPABILITY_RETIRED/)
+    }
+    assert.strictEqual(hostCalls.length, beforeCapture)
+    console.log('PASS screenshot verification is unavailable to the model and rejected before direct, batch or plan dispatch')
+
+    const operationsWithPartialResult = [
+      { operationId: 'first-item', capabilityId: 'fixture.add', input: {} },
+      { operationId: 'failed-item', capabilityId: 'fixture.update', input: {} },
+      { operationId: 'waiting-item', capabilityId: 'fixture.remove', input: {} }
+    ]
+    clientA.batchResult = {
+      status: 'partial',
+      results: [{ operationId: 'first-item', status: 'succeeded' }, { operationId: 'failed-item', status: 'failed' }],
+      notStarted: ['waiting-item']
+    }
+    assert.deepStrictEqual(await connector.request('hesyn', {
+      method: 'tools.call', tool: 'hesyn_batch', sessionId: panelA.sessionId, userId: 'direct',
+      args: { operations: operationsWithPartialResult }
+    }, { connectionKey: clientId }), clientA.batchResult)
+    delete clientA.batchResult
+    console.log('PASS partial batches retain successes, failures and unstarted IDs across the Agent bridge')
 
     const historical = await openSession('project-a')
     assert.strictEqual((await context('project-c', 'current-project-c')).status, 200)
@@ -293,11 +340,11 @@ async function main() {
     console.log('PASS global chat reopens project history, follows the exact window and pins tool calls to the turn project')
     assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
       clientId, sceneId: null, page: { kind: 'home', ready: true },
-      visibleProjects: ['a', 'b', 'c'].map((id) => ({ id, name: '测试项目 ' + id }))
+      visibleProjects: ['a', 'b', 'c', ...Array.from({ length: 12 }, (_, index) => 'tail-' + index)]
+        .map((id) => ({ id, name: '测试项目 ' + id }))
     })).status, 200)
     const navigationModels = modelBodies.length
     const navigationCalls = hostCalls.length
-    const navigationStarted = Date.now()
     const opened = await send(historical.route, token.body.token, 'direct_open_third', '是的，进入到第三个项目')
     assert.notStrictEqual(opened.failed, true)
     assert(opened.messages.some(message => message.role === 'assistant' && message.content.includes('测试项目 c')))
@@ -305,8 +352,167 @@ async function main() {
     assert.strictEqual(hostCalls.length, navigationCalls + 1)
     assert.deepStrictEqual(hostCalls[navigationCalls].command.args,
       { capabilityId: 'app.navigate', input: { destination: 'scene', projectId: 'c', projectIndex: 3 } })
-    console.log('PASS ordinal navigation with one simulated host call and no model requests: ' + (Date.now() - navigationStarted) + ' ms')
-    assert.strictEqual((await context('project-a', 'fresh-context')).status, 200)
+    assert(opened.messages[0].elapsedMs >= 0)
+    const last = await send(historical.route, token.body.token, 'direct_open_last', '打开最后一个项目，列表最后一个')
+    assert(last.messages.some(message => message.role === 'assistant' && message.content.includes('第 15 个项目')))
+    assert.strictEqual(hostCalls.length, navigationCalls + 2)
+    assert.deepStrictEqual(hostCalls.at(-1).command.args.input, { destination: 'scene', projectId: 'tail-11', projectIndex: 15 })
+    clientA.projectCatalog = Array.from({ length: 15 }, (_, index) => ({ id: 'fixture-' + index, name: '样例 ' + index }))
+    clientA.projectCatalog[0] = { id: 'a', name: '测试项目 a' }
+    clientA.projectCatalog[13] = { id: 'project-03', name: 'test03' }
+    const named = await send(historical.route, token.body.token, 'direct_open_named', '帮我打开「测试项目 a」')
+    assert(named.messages.some(message => message.role === 'assistant' && message.content.includes('测试项目 a')))
+    assert.deepStrictEqual(hostCalls.at(-1).command.args.input, { destination: 'scene', projectId: 'a' })
+    const bare = await send(historical.route, token.body.token, 'direct_open_bare', '打开test03')
+    assert(bare.messages.some(message => message.role === 'assistant' && message.content.includes('已切到「test03」')))
+    assert.deepStrictEqual(hostCalls.at(-1).command.args.input, { destination: 'scene', projectId: 'project-03' })
+    clientA.projectCatalog[14] = { id: 'duplicate-03', name: 'TEST03' }
+    const ambiguous = await send(historical.route, token.body.token, 'direct_open_ambiguous', '打开 test03')
+    assert(ambiguous.messages.some(message => message.role === 'assistant' && message.content.includes('多个同名项目')))
+    assert.strictEqual(hostCalls.at(-1).command.args.capabilityId, 'project.list')
+    delete clientA.projectCatalog
+    assert.strictEqual(modelBodies.length, navigationModels)
+    const timingRows = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+    for (const [requestId, toolCalls] of [['direct_open_last', 1], ['direct_open_bare', 2]]) {
+      const timing = timingRows.find(row => row.action === 'message.timing' && row.requestId === requestId)
+      assert(timing, 'missing timing for ' + requestId)
+      assert.strictEqual(timing.mode, 'simple')
+      assert.strictEqual(timing.status, 'completed')
+      assert.strictEqual(timing.toolCalls, toolCalls)
+      assert.strictEqual(timing.agentMs, 0)
+      assert.strictEqual(timing.elapsedMs, timing.routingMs + timing.hostMs)
+    }
+    console.log('PASS named and ordinal navigation use the full project list and report per-turn timing without model calls')
+    assert.strictEqual((await context('project-a', 'scene')).status, 200)
+    const returned = await send(historical.route, token.body.token, 'direct_return_home', '回主页')
+    assert(returned.messages.some(message => message.role === 'assistant' && message.content.includes('已切到主页')))
+    assert.deepStrictEqual(hostCalls.at(-1).command.args.input, { destination: 'home' })
+    assert.strictEqual(modelBodies.length, navigationModels)
+    const previousTarget = { hostInstanceId: clientId, sessionId: 'host-test', projectId: null, sceneId: null, contextGeneration: 10, sceneEpoch: 0 }
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: null, page: { kind: 'home', path: '/', ready: true }, target: previousTarget, hostApproval: true
+    })).status, 200)
+    const nextTarget = { ...previousTarget, projectId: 'project-a', sceneId: 'project-a', contextGeneration: 12, sceneEpoch: 1 }
+    clientA.navigationSnapshot = { target: nextTarget, page: { kind: 'scene', path: '/workbench/scene' } }
+    const beforeNavigateAndRead = hostCalls.length
+    scenario = 'navigate-then-read'
+    const followed = await send(historical.route, token.body.token, 'navigate_then_read', '打开项目之后查看当前场景')
+    assert.notStrictEqual(followed.failed, true)
+    const [navigation, nextCall] = hostCalls.slice(beforeNavigateAndRead)
+    assert.deepStrictEqual(navigation.command.target, previousTarget)
+    assert.strictEqual(nextCall.command.tool, 'entity_list')
+    assert.strictEqual(nextCall.command.expectedProjectId, 'project-a')
+    const navigationTiming = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+      .find(row => row.action === 'message.timing' && row.requestId === 'navigate_then_read')
+    assert.strictEqual(navigationTiming.hostApprovalMs, 12)
+    assert.strictEqual(navigationTiming.hostExecutionMs, 8)
+    assert(navigationTiming.hostMs >= navigationTiming.hostApprovalMs + navigationTiming.hostExecutionMs)
+    delete clientA.navigationSnapshot
+    scenario = 'plain'
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: 'project-a', target: nextTarget, hostApproval: true,
+      capabilities: [
+        { id: 'project.list', available: true, permission: 'read', inputSchema: { type: 'object', additionalProperties: false } },
+        { id: 'project.get', available: false, permission: 'read', inputSchema: { type: 'object' } },
+        { id: 'widget.search', available: true, permission: 'read', inputSchema: { type: 'object' } }
+      ]
+    })).status, 200)
+
+    const largeProjectCatalog = Array.from({ length: 24 }, (_, index) => ({
+      id: 'catalog-' + index, name: 'Catalog project ' + index, description: 'sample '.repeat(850)
+    }))
+    assert(JSON.stringify(largeProjectCatalog).length > 120000)
+    const history = [
+      { role: 'user', content: 'oldest user message' },
+      { role: 'assistant', content: 'historical text '.repeat(5000) }
+    ]
+    clientA.projectCatalog = largeProjectCatalog
+    const modelStart = modelBodies.length
+    scenario = 'project-catalog'
+    const listedWithModel = await send(historical.route, token.body.token, 'complete_model_catalog', '这些项目各自的描述是什么？', undefined, history)
+    assert.notStrictEqual(listedWithModel.failed, true)
+    const toolMessage = modelBodies.at(-1).messages.find(message => message.role === 'tool')
+    assert.strictEqual(modelBodies.length, modelStart + 2)
+    const projectContext = modelBodies[modelStart].messages.find(message => message.role === 'user' && message.content.includes('projectCapabilities'))
+    assert(projectContext.content.includes('"projectCapabilities":[{"id":"project.list","inputSchema":{"type":"object","additionalProperties":false}}]'))
+    assert.deepStrictEqual(JSON.parse(toolMessage.content).result, largeProjectCatalog)
+    assert.deepStrictEqual(modelBodies.at(-1).messages.slice(1, 3), history)
+    const called = hostCalls.length
+    const description = await send(historical.route, token.body.token, 'direct_project_description', '查看「Catalog project 23」的项目描述')
+    assert(description.messages.some(message => message.role === 'assistant' && message.content ===
+      '「Catalog project 23」的项目描述：' + largeProjectCatalog[23].description.trim()))
+    assert.strictEqual(hostCalls.length, called + 1)
+    assert.strictEqual(hostCalls.at(-1).command.args.capabilityId, 'project.list')
+    assert.strictEqual(modelBodies.length, modelStart + 2)
+    delete clientA.projectCatalog
+    scenario = 'provider-context-overflow'
+    const resumedContext = await send(historical.route, token.body.token, 'provider_context_retry', '继续分析', undefined, history)
+    assert.notStrictEqual(resumedContext.failed, true)
+    assert.deepStrictEqual(resumedContext.messages.slice(0, history.length), history)
+    assert.strictEqual(modelBodies.length, modelStart + 4)
+    assert(modelBodies.at(-1).messages.some(message => message.role === 'user' && message.content.includes('继续分析')))
+    assert(!modelBodies.at(-1).messages.some(message => message.role === 'assistant' && String(message.content).includes('historical text '.repeat(100))))
+
+    scenario = 'provider-context-overflow-after-tool'
+    const archivedReceipt = JSON.stringify({
+      operationId: 'archived-update', status: 'succeeded', result: { id: 'test-project', detail: 'archived payload '.repeat(8500) }
+    })
+    const archivedHistory = [
+      { role: 'user', content: '先前的测试操作' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'archived-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_call', arguments: '{"capabilityId":"project.update","input":{}}' } }] },
+      { role: 'tool', tool_call_id: 'archived-fixture', content: archivedReceipt }
+    ]
+    const recoveryModelStart = modelBodies.length, recoveryHostStart = hostCalls.length
+    const afterTool = await send(historical.route, token.body.token, 'provider_context_active_turn', '继续查测试项目', undefined, archivedHistory)
+    assert.notStrictEqual(afterTool.failed, true)
+    assert.strictEqual(modelBodies.length, recoveryModelStart + 3)
+    assert.strictEqual(hostCalls.length, recoveryHostStart + 1)
+    const latestRequest = modelBodies.at(-1).messages
+    const oldTool = latestRequest.find(message => message.role === 'tool' && message.tool_call_id === 'archived-fixture')
+    assert(oldTool.content.includes('"operationId":"archived-update"') && oldTool.content.includes('"status":"succeeded"'))
+    assert(!oldTool.content.includes('archived payload '))
+    const currentTool = modelBodies[recoveryModelStart + 1].messages.find(message => message.role === 'tool' && message.tool_call_id === 'active-fixture')
+    assert.deepStrictEqual(latestRequest.find(message => message.role === 'tool' && message.tool_call_id === 'active-fixture'), currentTool)
+    assert.strictEqual(afterTool.messages.find(message => message.tool_call_id === 'archived-fixture').content, archivedReceipt)
+
+    scenario = 'provider-context-unrecoverable'
+    const finalContextStart = modelBodies.length
+    const contextFailure = await send(historical.route, token.body.token, 'provider_context_error', '继续分析', undefined, [])
+    assert.strictEqual(contextFailure.failed, true)
+    assert(contextFailure.messages.some(message => typeof message.content === 'string' && message.content.includes('模型的上下文容量不足')))
+    assert.strictEqual(modelBodies.length, finalContextStart + 1)
+
+    const oldLog = ['开始编译', 'npm run typecheck', 'src/example.ts:12 error TS2322: Type mismatch',
+      ...Array.from({ length: 1200 }, () => '旧编译详细日志 diagnostic details')].join('\n')
+    const recentTurns = [1, 2, 3].flatMap(value => [
+      { role: 'user', content: '最近任务输入第' + value + '轮，原文保留。' },
+      { role: 'assistant', content: '最近任务回答第' + value + '轮，原文保留。' }
+    ])
+    const cardHistory = [
+      { role: 'user', content: '修复测试编译错误。\n必须保留旧配置。' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'old-build-fixture', type: 'function', function: { name: 'host__hesyn__hesyn_call', arguments: '{"capabilityId":"project.list","input":{}}' } }] },
+      { role: 'tool', tool_call_id: 'old-build-fixture', content: oldLog },
+      { role: 'assistant', content: '已完成依赖检查。\n下一步修复类型错误。' },
+      ...recentTurns
+    ]
+    scenario = 'proactive-task-card'
+    service.plugins.options.settings.update({ contextWindowTokens: 8192, maxTokens: 1024 })
+    const cardStart = modelBodies.length, cardHostStart = hostCalls.length
+    const cardResult = await send(historical.route, token.body.token, 'proactive_context_card', '继续处理记录中的编译错误', undefined, cardHistory)
+    service.plugins.options.settings.update({ contextWindowTokens: 131072, maxTokens: 4096 })
+    assert.notStrictEqual(cardResult.failed, true)
+    assert.strictEqual(modelBodies.length, cardStart + 2)
+    assert.strictEqual(hostCalls.length, cardHostStart)
+    const cardRequest = modelBodies[cardStart].messages
+    const card = cardRequest.find(message => message.role === 'user' && message.content.includes('任务进度卡'))
+    for (const snippet of ['修复测试编译错误', '必须保留旧配置', '已完成依赖检查', '下一步修复类型错误', '历史消息 3，第 3 行', 'TS2322']) assert(card.content.includes(snippet), snippet)
+    assert.deepStrictEqual(cardRequest.slice(2, 2 + recentTurns.length), recentTurns)
+    assert(!cardRequest.some(message => typeof message.content === 'string' && message.content.includes('旧编译详细日志 diagnostic details')))
+    const read = modelBodies.at(-1).messages.find(message => message.tool_call_id === 'history-read-fixture')
+    assert.strictEqual(JSON.parse(read.content).text, 'npm run typecheck\nsrc/example.ts:12 error TS2322: Type mismatch')
+    assert.deepStrictEqual(cardResult.messages.slice(0, cardHistory.length), cardHistory)
+    scenario = 'plain'
+    console.log('PASS automatic task card keeps three original turns, recalls exact log lines, and retries context rejection without repeating tools')
 
     const oldOwner = clientId
     await closeClient(clientA)
@@ -360,7 +566,7 @@ async function main() {
       const url = new URL(req.url, 'http://127.0.0.1')
       if (req.method === 'GET' && url.pathname === '/api/v1/host/capabilities') {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ capabilities: [{ id: 'scene.read', hostName: 'scene_read' }] }))
+        res.end(JSON.stringify({ capabilities: [{ id: 'scene.read', hostName: 'scene_read' }, { id: 'scene.capture', hostName: 'scene_capture' }] }))
         return
       }
       if (req.method === 'POST' && url.pathname === '/api/v1/host/sessions/host-session/operations') {
@@ -392,7 +598,10 @@ async function main() {
     assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, { clientId, sceneId: 'project-a', hostApi })).status, 200)
     const hostCapabilities = await request(port(), 'GET', panelA.route + '/host/capabilities', panelA.token)
     assert.strictEqual(hostCapabilities.status, 200, JSON.stringify(hostCapabilities.body))
-    assert.strictEqual(hostCapabilities.body.capabilities[0].hostName, 'scene_read')
+    assert.deepStrictEqual(hostCapabilities.body.capabilities, [{ id: 'scene.read', hostName: 'scene_read' }])
+    const retired = await request(port(), 'POST', panelA.route + '/host/call', panelA.token, { capabilityId: 'scene.capture', input: {} })
+    assert.strictEqual(retired.status, 410, JSON.stringify(retired.body))
+    assert.strictEqual(hostApiCalls.length, 0)
     const hostCall = await request(port(), 'POST', panelA.route + '/host/call', panelA.token, { capabilityId: 'scene.read', input: { limit: 1 }, confirmed: true })
     assert.strictEqual(hostCall.status, 200, JSON.stringify(hostCall.body))
     assert.strictEqual(hostCall.body.status, 'succeeded')
@@ -661,12 +870,15 @@ async function main() {
     const target = { sessionId: 'host-authorization', hostInstanceId: clientId, projectId: 'project-a', sceneId: 'project-a', sceneEpoch: 0, contextGeneration: 1 }
     assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
       clientId, sceneId: 'project-a', target, hostApproval: true,
+      chatApproval: { sessionId: created.body.sessionId, mode: 'full' },
       capabilities: [{ id: 'project.list', available: true }]
     })).status, 200)
     const modelCount = modelBodies.length
+    clientA.projectCatalog = largeProjectCatalog.map(({ id, name }) => ({ id, name }))
     const listed = await send(globalRoute, globalPanel.body.token, 'global_fast_list_projects', '列出所有项目')
-    assert(listed.messages.some(message => message.role === 'assistant' && message.content.includes('测试项目')))
+    assert(listed.messages.some(message => message.role === 'assistant' && message.content.includes('「Catalog project 23」')))
     assert.strictEqual(modelBodies.length, modelCount)
+    delete clientA.projectCatalog
     scenario = 'host-approval'
     const beforeDelegation = hostCalls.length
     const delegated = await send(globalRoute, globalPanel.body.token, 'global_host_approval', '更新测试项目名称')
@@ -677,13 +889,23 @@ async function main() {
     console.log('PASS project list bypasses the model and eligible writes reach the bound host without Agent approval')
     const generalPrompt = modelBodies.at(-1).messages.find(message => message.role === 'system').content
     assert(generalPrompt.includes('当前工作模式：一般操作'))
+    assert(generalPrompt.includes('当前 SageFlow 权限：完全权限'))
     assert(generalPrompt.includes('# SageFlow 工作入口'))
     assert(!generalPrompt.includes('SAVED_WORKFLOWS_JSON:'))
     scenario = 'plain'
     await send(globalRoute, globalPanel.body.token, 'global_complex_work', '设计一个包含复核的工作流')
     const complexPrompt = modelBodies.at(-1).messages.find(message => message.role === 'system').content
     assert(complexPrompt.includes('当前工作模式：复杂流程'))
+    assert(complexPrompt.includes('当前 SageFlow 权限：完全权限'))
     assert(complexPrompt.includes('SAVED_WORKFLOWS_JSON:'))
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: 'project-a', target, hostApproval: true,
+      chatApproval: { sessionId: crypto.randomUUID(), mode: 'full' }
+    })).status, 200)
+    await send(globalRoute, globalPanel.body.token, 'global_other_session_approval', '询问权限模式')
+    const otherSessionPrompt = modelBodies.at(-1).messages.find(message => message.role === 'system').content
+    assert(otherSessionPrompt.includes('当前 SageFlow 权限：用户确认'))
+    console.log('PASS SageFlow approval prompt follows the setting for the same chat only')
 
     const extensionRoute = globalRoute + '/extensions'
     const catalog = await request(port(), 'GET', extensionRoute, globalPanel.body.token)

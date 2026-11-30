@@ -2,6 +2,19 @@
 
 const crypto = require('crypto')
 const { VERSION, MAX_HOST_RESULT_BYTES } = require('../../contracts/host-integration')
+const { delegatesHesynApproval, retiredHesynScreenshot } = require('../../flow/service-policy')
+
+function navigationContext(previous, input, receipt, snapshot) {
+  const target = snapshot?.target
+  const projectId = ['scene', 'concept', 'presentation'].includes(input?.destination) ? input.projectId : null
+  if (!target || target.hostInstanceId !== previous.hostInstanceId || target.sessionId !== previous.sessionId ||
+      target.projectId !== projectId || target.sceneId !== projectId ||
+      snapshot.page?.kind !== input?.destination || typeof receipt.path !== 'string' ||
+      snapshot.page.path !== receipt.path.split(/[?#]/, 1)[0] ||
+      !Number.isSafeInteger(target.sceneEpoch) || target.sceneEpoch < 0 ||
+      !Number.isSafeInteger(target.contextGeneration) || target.contextGeneration < previous.contextGeneration) return null
+  return target
+}
 
 module.exports = {
   name: 'service/host-connector',
@@ -41,6 +54,7 @@ module.exports = {
     const service = {
       async register(hostId, rawTools) {
         const definitions = require('../../contracts/host-integration').tools(rawTools)
+          .filter(tool => hostId !== 'hesyn' || !retiredHesynScreenshot(tool.name))
         const previous = registrations.get(hostId) || []
         for (const dispose of previous) await dispose()
         const disposers = []
@@ -55,14 +69,28 @@ module.exports = {
                 const binding = context.agent && context.agent.serviceBinding
                 if (!binding || binding.hostId !== hostId) throw Error('HOST_SESSION_NOT_BOUND')
                 const target = context.agent.hostOperationContext
-                const delegated = hostId === 'hesyn' && target?.hostApproval === true && !context.settings?.unattended &&
-                  (tool.name === 'hesyn_call' || (tool.name === 'hesyn_plan' && target.hostPlan && context.agent.sageflowWorkMode === 'complex'))
+                const connectionKey = target?.clientId || binding.clientId || ''
+                const delegated = hostId === 'hesyn' && !context.settings?.unattended &&
+                  delegatesHesynApproval(tool.name, target, context.agent.sageflowWorkMode)
                 const timeoutMs = delegated ? 120000 : 30000
                 const result = await service.request(hostId, {
                   method: 'tools.call', sessionId: binding.id, userId: binding.userId, tool: tool.name, args,
                   expectedProjectId: target?.projectId, deadline: Date.now() + timeoutMs,
                   ...(delegated ? { hostApproval: true, target: target.windowTarget } : {})
-                }, { signal: context.signal, connectionKey: target?.clientId || binding.clientId || '', timeoutMs })
+                }, { signal: context.signal, connectionKey, timeoutMs, onTiming: target?.onHostTiming })
+                if (hostId === 'hesyn' && target?.windowTarget && tool.name === 'hesyn_call' &&
+                    args.capabilityId === 'app.navigate' && result?.result?.navigated === true) {
+                  const snapshot = await service.request(hostId, {
+                    method: 'context.get', sessionId: binding.id, userId: binding.userId
+                  }, { signal: context.signal, connectionKey, timeoutMs: 3000 }).catch(() => null)
+                  const next = navigationContext(target.windowTarget, args.input, result.result, snapshot)
+                  if (!next) return JSON.stringify({ ...result, navigationContextReady: false })
+                  // Only the authenticated navigation receipt can move this turn to another target.
+                  target.projectId = next.projectId
+                  target.windowTarget = next
+                  target.readCapabilities = new Set((Array.isArray(snapshot.capabilities) ? snapshot.capabilities : [])
+                    .filter(item => item?.permission === 'read' && item.available === true).map(item => item.id))
+                }
                 return typeof result === 'string' ? result : JSON.stringify(result)
               }
             }))
@@ -94,6 +122,12 @@ module.exports = {
         return true
       },
       async request(hostId, command, options) {
+        const args = command.args
+        if (hostId === 'hesyn' && command.method === 'tools.call' &&
+            (retiredHesynScreenshot(command.tool) || retiredHesynScreenshot(args?.capabilityId) ||
+              (Array.isArray(args?.operations) && args.operations.some(operation => retiredHesynScreenshot(operation?.capabilityId))))) {
+          throw Error('HOST_CAPABILITY_RETIRED: 场景截图验证已停用，请使用执行回执和状态回读。')
+        }
         const key = (options && options.connectionKey) || ''
         const stream = connection(hostId, key)
         if (!stream || stream.destroyed) throw Error('HOST_OFFLINE')
@@ -111,7 +145,8 @@ module.exports = {
             operationId,
             ...(key ? { connectionKey: key } : {}) }
           repo.save()
-          repo.audit('host.call.prepared', { hostId, sessionId: command.sessionId, userId: command.userId, callId: id, tool: command.tool })
+          repo.audit('host.call.prepared', { hostId, sessionId: command.sessionId, userId: command.userId, callId: id, tool: command.tool,
+            ...(typeof command.args?.capabilityId === 'string' ? { capabilityId: command.args.capabilityId.slice(0, 80) } : {}) })
         }
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -133,7 +168,8 @@ module.exports = {
           const signal = options && options.signal
           if (signal && signal.aborted) { clearTimeout(timer); reject(Error('ABORTED')); return }
           const finish = fn => value => { if (signal) signal.removeEventListener('abort', abort); fn(value) }
-          pending.set(id, { hostId, connectionKey: key, mutating, timer, plan: command.tool === 'hesyn_plan',
+          pending.set(id, { hostId, connectionKey: key, mutating, timer,
+            hasItemReceipts: command.tool === 'hesyn_plan' || command.tool === 'hesyn_batch', onTiming: options?.onTiming,
             resolve: finish(resolve), reject: finish(reject) })
           if (signal) signal.addEventListener('abort', abort, { once: true })
           if (mutating) { repo.data.calls[id].status = 'running'; repo.save() }
@@ -155,7 +191,7 @@ module.exports = {
         if (call) {
           if (result.status === 'succeeded' && !digest) throw Error('HOST_RESULT_INVALID')
           if (call.status === 'uncertain' && result.status === 'uncertain' && call.resultHash === digest) return
-          if (['succeeded', 'failed', 'rejected'].includes(call.status)) {
+          if (['succeeded', 'failed', 'rejected', 'partial'].includes(call.status)) {
             if (call.status !== result.status || (call.resultHash || undefined) !== digest) throw Error('HOST_RESULT_CONFLICT')
             return
           }
@@ -165,12 +201,14 @@ module.exports = {
           try {
             repo.save()
             const timings = result.result?.timings
+            const dispatchMs = Math.max(0, Date.now() - call.at)
+            const measured = Number.isSafeInteger(timings?.approvalMs) && timings.approvalMs >= 0 &&
+              Number.isSafeInteger(timings?.executionMs) && timings.executionMs >= 0
             repo.audit('host.call.result', { hostId, sessionId: call.sessionId, callId: result.id,
               ...(call.operationId ? { operationId: call.operationId } : {}), status: result.status,
-              dispatchMs: Math.max(0, Date.now() - call.at),
-              ...(Number.isSafeInteger(timings?.approvalMs) && timings.approvalMs >= 0 &&
-                Number.isSafeInteger(timings?.executionMs) && timings.executionMs >= 0
-                ? { approvalMs: timings.approvalMs, executionMs: timings.executionMs } : {}) })
+              dispatchMs,
+              ...(measured ? { approvalMs: timings.approvalMs, executionMs: timings.executionMs } : {}) })
+            if (measured && item?.onTiming) item.onTiming(timings, dispatchMs)
           } catch (error) { if (item) { pending.delete(result.id); clearTimeout(item.timer); item.reject(Error('HOST_RESULT_UNCERTAIN')) } throw error }
         }
         if (!item) return
@@ -182,7 +220,7 @@ module.exports = {
           hostError = detail.code + ': ' + detail.message
         }
         const suffix = hostError ? ': ' + hostError.slice(0, 2000) : ''
-        if ((result.status === 'succeeded' || (item.plan && Array.isArray(result.result?.results))) && hasResult) item.resolve(result.result)
+        if ((result.status === 'succeeded' || (item.hasItemReceipts && Array.isArray(result.result?.results))) && hasResult) item.resolve(result.result)
         else if (result.status === 'rejected') item.reject(Error('HOST_CALL_REJECTED' + suffix))
         else if (result.status === 'failed') item.reject(Error('HOST_CALL_FAILED' + suffix))
         else if (result.status === 'partial') item.reject(Error('HOST_RESULT_PARTIAL' + suffix))

@@ -148,13 +148,13 @@ class Agent {
     return this.contextService.buildContextView(systemContent, this.messages, this.memory)
   }
 
-  buildRequestMessages(systemContent) {
+  buildRequestMessages(systemContent, messages = this.messages) {
     return this.contextService.buildPayloadMessages({
       systemContent,
-      messages: this.messages,
+      messages,
       memory: this.serviceBinding ? null : this.memory,
       resolveImage: (part) => this.resolveImage(part),
-      toolResultChars: 60000
+      toolResultChars: this.directChat && !this.settings.data.unattended ? Infinity : 60000
     })
   }
 

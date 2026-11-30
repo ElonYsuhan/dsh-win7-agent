@@ -3,6 +3,7 @@
 const not = (value) => value ? false : true
 const defaultPolicy = require('../agent/permission-policy')
 const defaultContracts = require('../contracts')
+const { delegatesHesynApproval, requiresHesynPlan, hesynPlanStepAllowed } = require('../flow/service-policy')
 
 class ToolRegistry {
   constructor(policy, contracts, authorize) {
@@ -119,10 +120,17 @@ class ToolRegistry {
     if (tool.available && !tool.available(context || {})) return 'DENIED: ' + name + ': client capability unavailable'
     const mode = settings.permissionMode || 'workspace'
     const permission = tool.permission || 'write'
-    if (context.agent?.sageflowWorkMode === 'complex' && tool.plugin === 'service/host-connector' &&
-        permission !== 'read' && name !== 'host__hesyn__hesyn_plan' &&
-        !(name === 'host__hesyn__hesyn_call' && context.agent.hostOperationContext?.readCapabilities?.has(args?.capabilityId)))
-      return 'DENIED: 复杂任务的宿主写入必须先提交原子操作清单'
+    const workMode = context?.agent?.sageflowWorkMode
+    const host = context?.agent?.hostOperationContext
+    const planRequired = requiresHesynPlan(host, workMode)
+    if ((planRequired || workMode === 'complex') && tool.plugin === 'service/host-connector' && permission !== 'read') {
+      if (name === 'host__hesyn__hesyn_plan') {
+        if (planRequired && !args.operations.every(hesynPlanStepAllowed))
+          return 'DENIED: 该清单包含当前工作入口不支持的操作。清单支持项目元数据、导航和非军事场景的字幕。'
+      } else if (!(name === 'host__hesyn__hesyn_call' && host?.readCapabilities?.has(args?.capabilityId))) {
+        return 'DENIED: 当前工作模式的宿主写入必须先提交原子操作清单并由用户确认'
+      }
+    }
     // 唯一的权限闸口：deny 直接拒绝，ask 先走审批，allow 才落到工具本体
     let decision = this.policy.decideToolPermission(permission, mode, args || {}, settings)
     if (decision === 'allow' && permission !== 'read' && context && context.agent && context.agent.serviceBinding) decision = 'ask'
@@ -130,9 +138,8 @@ class ToolRegistry {
       return 'DENIED: ' + name + ' is blocked by read-only permission'
     }
     if (decision === 'ask' && !settings.unattended && tool.plugin === 'service/host-connector' &&
-        context?.agent?.hostOperationContext?.hostApproval === true &&
-        (name === 'host__hesyn__hesyn_call' || (name === 'host__hesyn__hesyn_plan' &&
-          context.agent.hostOperationContext.hostPlan === true && context.agent.sageflowWorkMode === 'complex')))
+        name.startsWith('host__hesyn__') &&
+        delegatesHesynApproval(name.slice('host__hesyn__'.length), context?.agent?.hostOperationContext, context?.agent?.sageflowWorkMode))
       decision = 'allow'
     if (decision === 'ask' && settings.unattended && !context?.agent?.workflowToolApproval) return 'DENIED: unattended ' + name + ' requires human approval'
     if (decision === 'ask') {

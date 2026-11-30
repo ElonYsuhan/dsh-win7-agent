@@ -702,6 +702,7 @@ class AgentPanelElement extends HTMLElement {
     this._messageBodyLimit = Number.isSafeInteger(snapshot.messageBodyMaxBytes) && snapshot.messageBodyMaxBytes >= 131072 && snapshot.messageBodyMaxBytes <= 256 * 1024 * 1024 ? snapshot.messageBodyMaxBytes : MESSAGE_BODY_LIMIT
     this._supportsHistoryRef = snapshot.historyCheckpoint === true
     this._running = Boolean(snapshot.running)
+    this._phase = this._running ? snapshot.phase : ''
     this._activeRequestId = typeof snapshot.requestId === 'string' ? snapshot.requestId : ''
     // 只恢复仍在进行的实例；已结束/已停止的实例不再在重连后凭空出现在会话底部。
     if (snapshot.workflowRun && ['pending', 'running', 'waiting', 'paused'].includes(String(snapshot.workflowRun.status || ''))) this._workflowStarted(snapshot.workflowRun)
@@ -1298,6 +1299,7 @@ class AgentPanelElement extends HTMLElement {
   }
 
   _stopTransport() {
+    clearInterval(this._elapsedTimer)
     const wake = this._wakeStream
     this._wakeStream = null
     this._liveEvents = false
@@ -2696,7 +2698,9 @@ class AgentPanelElement extends HTMLElement {
     return error && error.message ? error.message : '请求失败，请检查网络后重试。'
   }
   _renderStatus() {
-    this._setStatus(this._blocked ? '需要核对' : (this._running ? '正在生成…' : (this._ready ? '' : '正在连接')))
+    const phase = { routing: 'Agent 正在接收指令', model: 'Agent 正在处理', host: '等待 SageFlow 回执',
+      tool: '等待 Agent 工具结果', approval: '等待确认' }[this._phase]
+    this._setStatus(this._blocked ? '需要核对' : (this._running ? (phase || '正在处理…') : (this._ready ? '' : '正在连接')))
     this._updateControls()
   }
   _updateControls() {
@@ -2715,6 +2719,7 @@ class AgentPanelElement extends HTMLElement {
   }
 
   _paint(state, settledTurn = false) {
+    clearInterval(this._elapsedTimer)
     this._state = state
     this._cursor = state.cursor
     // 重绘前记录阅读位置：用户不在底部时保持原位，只有贴底时才继续跟随新消息。
@@ -2771,6 +2776,8 @@ class AgentPanelElement extends HTMLElement {
       const files = message.role === 'user' ? userAttachments(userTextOf(message.content)) : []
       if (!text && !images.length && !surfaces.length && !files.length) continue
       const bubble = this._bubble(message.role, text, false, images)
+      if (message.role === 'user' && Number.isFinite(message.elapsedMs) && message.elapsedMs >= 0)
+        this._showElapsed(bubble, message.elapsedMs)
       this._appendFileCards(bubble, files)
       bubbles.push({ index, el: bubble })
       for (const part of surfaces) {
@@ -2787,6 +2794,11 @@ class AgentPanelElement extends HTMLElement {
       // 待确认消息按普通用户气泡展示；不在正文拼提示，避免干扰实际内容。
       const bubble = this._bubble('user', visibleUserText(state.pending.text), false, pendingImages)
       this._appendFileCards(bubble, userAttachments(state.pending.text))
+      if (Number.isFinite(state.pending.startedAt)) {
+        const tick = () => this._showElapsed(bubble, Math.max(0, Date.now() - state.pending.startedAt), true)
+        tick()
+        if (this.isConnected && !this._suspended) this._elapsedTimer = setInterval(tick, 250)
+      }
     }
     for (const element of transient) {
       if (element.dataset.transientWorkflowSuggestion &&
@@ -2948,6 +2960,19 @@ class AgentPanelElement extends HTMLElement {
       })
       bubble.appendChild(button)
     }
+  }
+
+  _showElapsed(bubble, milliseconds, running = false) {
+    const header = bubble.querySelector('.panel-bubble-header')
+    let label = header.querySelector('.panel-bubble-elapsed')
+    if (!label) {
+      label = uiNode('span', 'panel-bubble-elapsed')
+      header.appendChild(label)
+    }
+    const seconds = Math.floor(milliseconds / 1000)
+    const duration = seconds < 60 ? seconds + ' 秒' : Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
+    const text = (running ? '处理中 ' : '耗时 ') + (milliseconds < 1000 && !running ? '< 1 秒' : duration)
+    if (label.textContent !== text) label.textContent = text
   }
 
   _bubble(role, text, streaming, images) {

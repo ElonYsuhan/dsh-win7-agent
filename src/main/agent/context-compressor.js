@@ -284,6 +284,139 @@ function isContextLengthError(error) {
   return /(maximum context length|context length|context_length|too many tokens|reduce the length|maximum context|context window|context overflow)/i.test(text)
 }
 
+function summarizeToolReceipt(content) {
+  const value = safeParse(content)
+  if (!value || typeof value !== 'object') return ''
+  function fields(record) {
+    const result = {}
+    for (const key of ['operationId', 'capabilityId', 'status', 'planId', 'id', 'revision', 'updatedAt']) {
+      if (typeof record?.[key] === 'string' || Number.isSafeInteger(record?.[key])) result[key] = record[key]
+    }
+    if (typeof record?.error?.code === 'string') result.error = { code: record.error.code }
+    return result
+  }
+  if (Array.isArray(value)) return JSON.stringify({ resultCount: value.length })
+  const summary = fields(value)
+  if (value.result && typeof value.result === 'object') {
+    if (Array.isArray(value.result)) summary.resultCount = value.result.length
+    else summary.result = fields(value.result)
+  }
+  if (Array.isArray(value.results)) summary.results = value.results.map(fields)
+  if (Array.isArray(value.notStarted)) summary.notStarted = value.notStarted
+  return Object.keys(summary).length ? JSON.stringify(summary) : ''
+}
+
+function directTaskCard(history) {
+  const goals = [], progress = [], errors = [], next = []
+  const constraints = new Map()
+  for (const [index, message] of history.entries()) {
+    const lines = contentToText(message.content).split(/\r?\n/)
+    const reference = line => '〔历史消息 ' + (index + 1) + '，第 ' + line + ' 行〕'
+    if (message.role === 'tool') {
+      const receipt = summarizeToolReceipt(message.content)
+      if (receipt) progress.push(reference(1) + ' ' + clip(receipt, 800))
+      if (!receipt || lines.length > 1)
+        for (const [line, text] of lines.entries()) {
+          if (/\berror\b|\bfatal\b|\bfailed\b|\bexception\b|报错|失败/i.test(text))
+            errors.push(reference(line + 1) + ' ' + clip(text.trim(), 320))
+        }
+      continue
+    }
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    const first = lines.findIndex(line => line.trim())
+    if (message.role === 'user' && first >= 0 && !/^(?:继续|好的|收到|确认|ok|continue)[。！!\s]*$/i.test(lines[first].trim()))
+      goals.push(reference(first + 1) + ' ' + clip(lines[first].trim(), 280))
+    for (const [line, value] of lines.entries()) {
+      const text = value.trim()
+      if (!text) continue
+      const isConstraint = message.role === 'user' &&
+        /必须|禁止|不要|仅限|只能|约束|保留|\bmust\b|\bnever\b|\bonly\b/i.test(text)
+      const isProgress = message.role === 'assistant' &&
+        /已完成|已保存|已执行|已修复|已通过|验证通过|未完成|失败|\bcompleted\b|\bfailed\b/i.test(text)
+      const isNext = /下一步|接下来|剩余|待处理|\bnext steps?\b|\bTODO\b/i.test(text)
+      if (isConstraint) constraints.set(text, reference(line + 1) + ' ' + text)
+      if (isProgress || isNext) {
+        const entry = reference(line + 1) + ' ' + clip(text, 280)
+        if (isProgress) progress.push(entry)
+        if (isNext) next.push(entry)
+      }
+    }
+  }
+  const section = (title, lines, count) =>
+    title + '\n' + (lines.length ? (count ? lines.slice(-count) : lines).map(line => '- ' + line).join('\n') : '- 旧记录未明确写明。')
+  return [
+    '任务进度卡（整理自较早对话，仅供参考）',
+    section('要做什么', goals, 4),
+    section('有哪些限制', [...constraints.values()]),
+    section('做到哪了', progress, 8),
+    ...(errors.length ? [section('关键报错', errors, 6)] : []),
+    section('下一步', next, 4),
+    '原始记录可用 history_read 按历史消息编号和行号读取。按本轮用户意图继续，已完成或结果未明的操作先核对回执。'
+  ].join('\n\n')
+}
+
+function compactDirectHistory(history, keepRecentTurns = 3) {
+  let through = history.length
+  if (keepRecentTurns > 0) {
+    let remaining = keepRecentTurns
+    while (through > 0) {
+      if (history[--through].role === 'user' && --remaining === 0) break
+    }
+  }
+  if (!through) return null
+  const messages = [{ role: 'user', content: directTaskCard(history.slice(0, through)) }, ...history.slice(through)]
+  if (estimateMessagesTokens(messages) >= estimateMessagesTokens(history)) return null
+  return { messages, through }
+}
+
+function readDirectHistory(messages, { messageIndex, firstLine, lastLine }) {
+  const message = messages[messageIndex]
+  if (!message || message.role === 'system') throw Error('未找到该历史消息。')
+  const lines = contentToText(message.content).split(/\r?\n/)
+  if (firstLine > lines.length || lastLine < firstLine) throw Error('行号范围无效，共 ' + lines.length + ' 行。')
+  return {
+    messageIndex,
+    role: message.role,
+    firstLine,
+    lastLine: Math.min(lastLine, lines.length),
+    totalLines: lines.length,
+    text: lines.slice(firstLine - 1, lastLine).join('\n')
+  }
+}
+
+// Construct a smaller provider view only after a context-length rejection.
+// The caller keeps the original messages and the entire active turn.
+function recoverDirectHistory(history, previous, request, error) {
+  if (!history.length) return null
+  const available = previous?.messages || history
+  if (!previous?.toolResultsReduced) {
+    const sizes = /maximum context length is ([\d,]+) tokens.*?requested ([\d,]+) tokens\s*\(([\d,]+) in the messages/i.exec(error.message)
+    const [limit, requested, input] = sizes ? sizes.slice(1).map(value => Number(value.replace(/,/g, ''))) : []
+    let remaining = input > 0 && requested > limit
+      ? Math.ceil(estimateMessagesTokens(request) * (requested - limit) / input)
+      : Infinity
+    const candidates = available.flatMap((message, index) => {
+      if (message.role !== 'tool' || typeof message.content !== 'string') return []
+      const originalIndex = previous?.through ? previous.through + index : index + 1
+      const content = '[旧工具结果，历史消息 ' + originalIndex + '，可用 history_read 回查] ' + summarizeToolReceipt(message.content)
+      if (content.length >= message.content.length) return []
+      const saving = estimateTextTokens(message.content) - estimateTextTokens(content)
+      return saving > 0 ? [{ index, content, saving }] : []
+    }).sort((a, b) => b.saving - a.saving)
+    if (candidates.length) {
+      const messages = available.slice()
+      for (const { index, content, saving } of candidates) {
+        messages[index] = { ...messages[index], content }
+        remaining -= saving
+        if (remaining <= 0) break
+      }
+      return { messages, through: previous?.through || 0, toolResultsReduced: true }
+    }
+  }
+  const compacted = compactDirectHistory(history, 0)
+  return compacted && estimateMessagesTokens(compacted.messages) < estimateMessagesTokens(available) ? compacted : null
+}
+
 module.exports = {
   estimateTextTokens,
   estimateContentTokens,
@@ -298,5 +431,8 @@ module.exports = {
   buildLocalMemory,
   buildContextView,
   buildPayloadMessages,
-  isContextLengthError
+  isContextLengthError,
+  compactDirectHistory,
+  readDirectHistory,
+  recoverDirectHistory
 }

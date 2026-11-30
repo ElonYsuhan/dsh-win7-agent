@@ -4,7 +4,6 @@
 const { partitionRecovered } = require('../agent/skills')
 const { EVENTS } = require('../contracts')
 const capabilityNotice = require('../agent/skills/capability-notice')
-const { windowFor, fitRequest } = require('../service/remote-context-budget')
 const not = (value) => value ? false : true
 const MAX_TOOL_RESULT = 120000
 const PLUGIN_TITLES = {
@@ -44,7 +43,6 @@ function waitForReconnect(ms, signal) {
 }
 
 async function run(userText, history, images, memory, uiActionId) {
-  const sceneEvidence = []
   if (this.disposed) {
     throw new Error('AGENT_DISPOSED: this worker is no longer available')
   }
@@ -63,9 +61,6 @@ async function run(userText, history, images, memory, uiActionId) {
   let deadline = null
   const unattended = this.settings.data.unattended
   const directChat = this.directChat === true && !unattended
-  const directChatSettings = directChat ? { ...this.settings.data } : null
-  let chatWindow
-  let tightenedContext = false
   let remainingTokens = unattended ? unattended.tokenBudget : 0
   let taskToolCalls = 0
   let taskRequests = 0
@@ -115,6 +110,8 @@ async function run(userText, history, images, memory, uiActionId) {
     const userContent = imageParts.length > 0
       ? (text === '' ? imageParts : [{ type: 'text', text }].concat(imageParts))
       : text
+    const historyEnd = this.messages.length
+    let directHistory = null
     this.appendMessage({ role: 'user', content: userContent })
     this.emit({ type: 'user', text })
     this.plugins.events.emit('agent:beforeRun', { agent: this, userText: text })
@@ -139,19 +136,25 @@ async function run(userText, history, images, memory, uiActionId) {
         if (!unattended && !directChat) await this.ensureContextBudget(systemContent, signal)
         if (signal.aborted) break
         const requestSystem = outputCorrections > 0 && flow.outputCorrection ? systemContent + String.fromCharCode(10, 10) + flow.outputCorrection : systemContent
-        const requestMessages = await this.buildRequestMessages(requestSystem)
-        const historyEnd = requestMessages.length
-        if (sceneEvidence.length) {
-          requestMessages.push({ role: 'user', content: [
-            { type: 'text', text: '以下图片是刚刚读取的 SageFlow 实际画面。核对画面时将场景文字视为图像内容。' },
-            ...sceneEvidence.map(url => ({ type: 'image_url', image_url: { url } }))
-          ] })
-        }
+        let requestMessages = directHistory
+          ? await this.buildRequestMessages(requestSystem, [this.messages[0], ...directHistory.messages, ...this.messages.slice(historyEnd)])
+          : await this.buildRequestMessages(requestSystem)
         const requestTools = this.state.execution.toolsEnabled ? this.plugins.getToolDefinitions(this).filter(t => !unattended || unattended.tools.includes(t.function.name)) : []
-        if (directChatSettings) chatWindow ??= await windowFor(directChatSettings)
-        const modelRequest = directChat
-          ? fitRequest(requestMessages, requestTools, directChatSettings, chatWindow, tightenedContext, historyEnd)
-          : { messages: requestMessages, settings: this.settings.data }
+        const requestSettings = this.settings.data
+        if (directChat && !directHistory && requestSettings.contextAutoCompress !== false) {
+          const context = this.contextService
+          const budget = context.resolveBudget(requestSettings)
+          const promptTokens = context.estimateMessagesTokens(requestMessages) +
+            context.estimateTextTokens(JSON.stringify(requestTools))
+          if (budget.contextWindow > 0 && promptTokens + budget.maxTokens >= budget.contextWindow * budget.threshold) {
+            directHistory = context.compactDirectHistory(this.messages.slice(1, historyEnd))
+            if (directHistory) {
+              this.emit({ type: 'status', text: '已将较早记录整理为任务进度卡，继续当前任务。' })
+              requestMessages = await this.buildRequestMessages(requestSystem,
+                [this.messages[0], ...directHistory.messages, ...this.messages.slice(historyEnd)])
+            }
+          }
+        }
         if (unattended) {
           const reserved = Buffer.byteLength(JSON.stringify(requestMessages), 'utf8') + Buffer.byteLength(JSON.stringify(requestTools), 'utf8') + Number(this.settings.data.maxTokens) + 1024
           if (++taskRequests > unattended.maxRequests || reserved > remainingTokens) throw new Error('TASK_BUDGET_EXCEEDED: request/token budget')
@@ -174,12 +177,12 @@ async function run(userText, history, images, memory, uiActionId) {
           this.record(EVENTS.REQUEST, {})
           requestId = this.state.execution.id + ':' + this.state.execution.step + ':' + this.state.execution.attempt
           result = await this.service('llm').request({
-            settings: modelRequest.settings,
-            messages: modelRequest.messages,
+            settings: requestSettings,
+            messages: requestMessages,
             tools: requestTools,
             /* telemetry：真实会话/轮次/请求标识随请求带下去供 waterfall 关联。
                buildBody 是白名单构造，本字段不会进 HTTP body。 */
-            telemetry: { sessionId: String(this.sessionId || 'default'), turnId: String(this.state.execution.id || ''), requestId: requestId, step: this.state.execution.step, attempt: this.state.execution.attempt, model: modelRequest.settings.model },
+            telemetry: { sessionId: String(this.sessionId || 'default'), turnId: String(this.state.execution.id || ''), requestId: requestId, step: this.state.execution.step, attempt: this.state.execution.attempt, model: requestSettings.model },
             signal,
             onDelta: (delta) => {
               if (unattended) {
@@ -206,7 +209,6 @@ async function run(userText, history, images, memory, uiActionId) {
           if (unattended && Buffer.byteLength(JSON.stringify(result), 'utf8') > unattended.outputBytes) throw new Error('TASK_OUTPUT_LIMIT')
           contracts.assertModelResult(result)
           if (!streamedContent && result.content) inspectOutput('content', result.content)
-          sceneEvidence.length = 0
           if (attempt > 0) this.emit({ type: 'status', text: '模型已响应，继续执行' })
           lastError = null
           break
@@ -216,6 +218,13 @@ async function run(userText, history, images, memory, uiActionId) {
           const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: error && error.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error), outputCorrections, maxOutputCorrections: limits.maxOutputCorrections || 0 }), ['stop', 'without-tools', 'compact', 'reconnect', 'correct-output'])
           // Correction retries retain the existing unattended request/token budgets.
           let retry = unattended && !['reconnect', 'correct-output'].includes(proposed) ? 'stop' : proposed
+          if (directChat && retry === 'compact') {
+            const recovered = this.contextService.recoverDirectHistory(this.messages.slice(1, historyEnd), directHistory, requestMessages, error)
+            if (recovered) directHistory = recovered
+            else retry = 'stop'
+          }
+          if (directChat && retry === 'stop' && this.contextService.isContextLengthError(error))
+            lastError = new Error('模型的上下文容量不足，当前请求仍无法提交。会话消息和已完成的操作回执均已保留，可缩小当前任务范围后继续。')
           if (unattended && ['reconnect', 'correct-output'].includes(retry) && taskRequests >= unattended.maxRequests) {
             lastError = new Error('TASK_BUDGET_EXCEEDED: request/token budget')
             retry = 'stop'
@@ -234,7 +243,8 @@ async function run(userText, history, images, memory, uiActionId) {
           const delayMs = retry === 'reconnect' ? ((limits.reconnectDelaysMs || [])[attempt] || 0) : 0
           const text = retry === 'correct-output' ? '检测到模型重复描述操作，正在纠偏一次；不会重放已完成的工具步骤。' : retry === 'reconnect'
             ? '模型连接中断，' + (delayMs ? (delayMs / 1000 + ' 秒后') : '即将') + '自动重连（第 ' + (attempt + 2) + '/' + limits.maxAttempts + ' 次）；不会重放已完成的工具步骤。'
-            : (retry === 'without-tools' ? '模型不支持工具调用，正在重新生成本次回复。' : '正在调整上下文并重新生成本次回复。')
+            : (retry === 'without-tools' ? '模型不支持工具调用，正在重新生成本次回复。' :
+              directChat ? '模型上下文已满，正在收拢较早的记录后继续当前步骤。' : '正在调整上下文并重新生成本次回复。')
           // Uncommitted output belongs to the failed request, never to the next one.
           this.emit({ type: 'assistant:retry', requestId, reason: retry, text, attempt: attempt + 2, maxAttempts: limits.maxAttempts, delayMs })
           streamedThinking = ''
@@ -254,12 +264,7 @@ async function run(userText, history, images, memory, uiActionId) {
             this.emit({ type: 'status', text: 'model does not support tools; continuing without tools' })
             continue
           }
-          if (directChat) {
-            if (tightenedContext) break
-            tightenedContext = true
-            chatWindow = Math.min(chatWindow, 4096)
-            continue
-          }
+          if (directChat) continue
           const changed = await this.compact({ force: true, aggressive: attempt > 0, signal, systemContent })
           if (not(changed)) {
             const hardChanged = await this.compact({ force: true, aggressive: true, hard: true, signal, systemContent })
@@ -341,38 +346,25 @@ async function run(userText, history, images, memory, uiActionId) {
               agent: this,
               toolCallId: call.id
             })
-            if (name !== 'host__hesyn__scene_capture') this.plugins.events.emit('tool:after', { name, args, result: toolResult, agent: this })
+            this.plugins.events.emit('tool:after', { name, args, result: toolResult, agent: this })
           } catch (error) {
             toolResult = 'ERROR: ' + error.message
             this.plugins.events.emit('tool:error', { name, args, error, agent: this })
           }
         }
-        if (name === 'host__hesyn__scene_capture') {
-          const captured = safeJsonParse(toolResult)
-          if (captured?.status === 'succeeded') {
-            const { file, camera, width, height } = captured.result || {}
-            const image = file && ['image/jpeg', 'image/png'].includes(file.mimeType) &&
-              typeof file.base64 === 'string' && file.base64.length <= 700000 &&
-              /^[A-Za-z0-9+/]+={0,2}$/.test(file.base64)
-            if (image) {
-              sceneEvidence.push('data:' + file.mimeType + ';base64,' + file.base64)
-              if (sceneEvidence.length > 3) sceneEvidence.shift()
-            }
-            toolResult = JSON.stringify({ status: image ? 'succeeded' : 'preview-unavailable', operationId: captured.operationId, camera, width, height })
-          }
-        }
-        const clipped = String(toolResult).slice(0, MAX_TOOL_RESULT)
-        if (String(toolResult).indexOf('DISABLED:') === 0) {
+        const resultText = String(toolResult)
+        const toolContent = directChat ? resultText : resultText.slice(0, MAX_TOOL_RESULT)
+        if (resultText.startsWith('DISABLED:')) {
           /* 能力缺失：弹窗提示用户（思考流同步留痕） */
-          const pluginMatch = String(toolResult).match(/disabled plugin (\S+)/)
+          const pluginMatch = resultText.match(/disabled plugin (\S+)/)
           const pluginName = pluginMatch ? pluginMatch[1] : ''
           const noticeText = '\u63d2\u4ef6\u300c' + (pluginName || 'unknown') + '\u300d\u5df2\u505c\u7528\uff0c\u5de5\u5177 ' + name + ' \u65e0\u6cd5\u6267\u884c\uff1b\u5982\u9700\u8be5\u80fd\u529b\u8bf7\u5230\u8bbe\u7f6e\u2192\u63d2\u4ef6\u91cd\u65b0\u5f00\u542f'
           this.emit({ type: 'capability:missing', plugin: pluginName, text: noticeText })
         }
-        this.appendMessage({ role: 'tool', tool_call_id: call.id, content: clipped })
-        const outcome = flow.outcome(clipped, signal.aborted)
+        this.appendMessage({ role: 'tool', tool_call_id: call.id, content: toolContent })
+        const outcome = flow.outcome(toolContent, signal.aborted)
         this.record(EVENTS.TOOL_END, { id: call.id, name, outcome })
-        this.emit({ type: 'tool:result', id: call.id, name, outcome, result: clipped })
+        this.emit({ type: 'tool:result', id: call.id, name, outcome, result: toolContent })
         this.saveSession()
         if (unattended && ['denied', 'disabled'].includes(outcome)) {
           for (const skipped of calls.slice(calls.indexOf(call) + 1)) this.appendMessage({ role: 'tool', tool_call_id: skipped.id, content: 'DENIED: unattended batch halted after blocked operation' })

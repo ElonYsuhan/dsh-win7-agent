@@ -5,6 +5,7 @@
 const http = require('http')
 const https = require('https')
 const crypto = require('crypto')
+const { retiredHesynScreenshot } = require('../flow/service-policy')
 
 const TERMINAL = new Set(['succeeded', 'replayed', 'failed', 'rejected', 'partial', 'uncertain', 'cancelled'])
 
@@ -86,13 +87,16 @@ class HesynHostApi {
   async capabilities() {
     const response = await requestJson(this._url('/api/v1/host/capabilities', { sessionId: this.sessionId }), { timeoutMs: this.timeoutMs })
     if (response.status !== 200) throw Object.assign(new Error('HOST_API_CAPABILITIES_FAILED'), { status: response.status })
-    return response.body
+    const body = response.body
+    if (!Array.isArray(body?.capabilities)) return body
+    return { ...body, capabilities: body.capabilities.filter(item => !retiredHesynScreenshot(item?.id) && !retiredHesynScreenshot(item?.hostName)) }
   }
 
   async call(capabilityId, input, options) {
     const settings = options || {}
     const id = String(capabilityId || '')
     if (!/^[A-Za-z][A-Za-z0-9_.-]{0,159}$/.test(id)) throw new Error('HOST_API_CAPABILITY_INVALID')
+    if (retiredHesynScreenshot(id)) throw Object.assign(new Error('HOST_CAPABILITY_RETIRED: 场景截图验证已停用，请使用执行回执和状态回读。'), { status: 410 })
     const operationId = settings.operationId || crypto.randomBytes(12).toString('hex')
     const body = {
       instructionId: settings.instructionId || operationId,
