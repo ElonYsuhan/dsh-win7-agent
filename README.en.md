@@ -96,6 +96,8 @@ Loopback, private IP literals, single-label hostnames, `.local`, `.home.arpa` an
 
 HTTPS model requests use CONNECT and retain target TLS certificate and hostname verification. A proxy can read plaintext HTTP model traffic, so do not use it for sensitive information. Configure trusted intranet proxies, models and certificates; do not disable certificate verification.
 
+Local Ollama chat sizes the context from the messages and tool definitions. Automatic sizing starts at 4,096 tokens, grows up to 32,768 tokens, and respects a smaller configured window. The output limit respects both the configured budget and the remaining context. Agent reports a failed turn when the model returns only reasoning without a reply or a tool call.
+
 ### Reconnecting a conversation's model request
 
 Within an Agent conversation, transient connection loss, TLS handshake disconnects, interrupted response streams, timeouts and HTTP 408/502/503/504 trigger up to five automatic retries by default (at most six requests per model step, with waits of 1, 2, 4, 8 and 16 seconds; request durations are additional). The conversation shows reconnect progress and can be stopped. Whole-turn deadlines and unattended request, token and output budgets still apply. Authentication, certificate and proxy configuration errors and HTTP 429 are not automatically retried. Exhausting the limit ends the current turn with a message, while retaining the conversation and completed tool results so work can continue after the network recovers.

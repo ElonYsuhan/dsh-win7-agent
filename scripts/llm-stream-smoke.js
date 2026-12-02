@@ -100,6 +100,39 @@ async function runCase(mode, baseURL) {
   }
 }
 
+async function ollamaBudgetCase() {
+  const payloads = []
+  const server = http.createServer((request, response) => {
+    let body = ''
+    request.setEncoding('utf8')
+    request.on('data', chunk => { body += chunk })
+    request.on('end', () => {
+      payloads.push(JSON.parse(body))
+      const output = payloads.length === 3
+        ? { message: { thinking: 'thinking only' }, done: true, done_reason: 'length' }
+        : { message: { content: 'OK' }, done: true, done_reason: 'stop' }
+      response.end(JSON.stringify(output) + '\n')
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const settings = { baseURL: 'http://127.0.0.1:' + server.address().port + '/11434', model: 'mock', contextWindowTokens: 1131072, maxTokens: 32768 }
+    const messages = [{ role: 'user', content: 'hello' }]
+    const tools = [{ type: 'function', function: { name: 'lookup', description: 'example '.repeat(7500), parameters: { type: 'object' } } }]
+    await requestChat({ settings, messages, maxTokens: 64 })
+    await requestChat({ settings, messages, tools })
+    let error
+    try {
+      await requestChat({ settings: { ...settings, contextWindowTokens: 8192 }, messages, tools })
+    } catch (caught) { error = caught }
+    check('Ollama：短请求保留小窗口并遵守单次输出上限', payloads[0].options?.num_ctx === 4096 && payloads[0].options?.num_predict === 64)
+    check('Ollama：按工具定义扩展窗口，限制在自动预算内', payloads[1].options?.num_ctx === 32768 &&
+      payloads[1].options?.num_predict > 2048 && payloads[1].options?.num_predict < 32768 && payloads[1].tools.length === 1)
+    check('Ollama：尊重设定的较小窗口，推理耗尽时明确报错', payloads[2].options?.num_ctx === 8192 &&
+      /OLLAMA_EMPTY_REPLY/.test(error?.message || ''))
+  } finally { await new Promise(resolve => server.close(resolve)) }
+}
+
 /* 命令输出那条链路同样中招：子进程 stdout 默认是 Buffer，chunk 边界切开中文就是黑菱形。
    这里直接 spawn 一个「把每个汉字拆成两次 write」的小程序，走我们自己的解码。 */
 function spawnChunkedCommand() {
@@ -184,6 +217,7 @@ async function main() {
   /* isOllamaSettings 认URL 里带 11434；origin 取的是 host:port，所以路径里挂个 11434
      就能让它走 Ollama 原生分支，同时请求仍落到下面这个假服务端上。 */
   await runCase('ollama', (port) => 'http://127.0.0.1:' + port + '/11434')
+  await ollamaBudgetCase()
   await streamLifecycleCase('openai',false)
   await streamLifecycleCase('ollama',false)
   await streamLifecycleCase('openai',true)

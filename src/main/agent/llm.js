@@ -1,6 +1,7 @@
 'use strict'
 
 const { request: networkRequest } = require('./network-proxy')
+const { estimateMessagesTokens, estimateTextTokens } = require('./context-compressor')
 
 const not = (value) => value ? false : true
 
@@ -567,6 +568,22 @@ function normalizeOllamaToolCalls(raw) {
   return calls
 }
 
+function ollamaTokenOptions(options) {
+  const settings = options.settings
+  const configuredWindow = Math.floor(Number(settings.contextWindowTokens))
+  const maxWindow = configuredWindow > 0 ? Math.min(32768, configuredWindow) : 32768
+  const configuredOutput = Math.floor(Number(options.maxTokens ?? settings.maxTokens))
+  const maxOutput = configuredOutput > 0 ? configuredOutput : 2048
+  const promptTokens = estimateMessagesTokens(options.messages) +
+    estimateTextTokens(JSON.stringify(options.tools || []))
+  // Leave space for the model's chat template and differences in tokenization.
+  const reservedInput = Math.ceil(promptTokens * 1.2) + 128
+  const desired = reservedInput + Math.min(maxOutput, 2048)
+  let window = Math.min(4096, maxWindow)
+  while (window < desired && window < maxWindow) window = Math.min(window * 2, maxWindow)
+  return { num_ctx: window, num_predict: Math.max(1, Math.min(maxOutput, window - reservedInput)) }
+}
+
 function requestOllamaChat(options) {
   const settings = options.settings
   const signal = options.signal
@@ -577,7 +594,8 @@ function requestOllamaChat(options) {
     model: settings.model,
     messages: toNativeMessages(options.messages),
     stream: true,
-    think: settings.thinking === true
+    think: settings.thinking === true,
+    options: ollamaTokenOptions(options)
   }
   if (Array.isArray(options.tools) && options.tools.length > 0) payload.tools = options.tools
   const body = JSON.stringify(payload)
@@ -645,8 +663,12 @@ function requestOllamaChat(options) {
         for (const call of normalized) toolCalls.push(call)
       }
       if (parsedLine.done === true) {
-        if (parsedLine.done_reason === 'length' && toolCalls.length > 0) finish(incompleteToolCallError(content.join('')))
-        else finish(null, { content: content.join(''), toolCalls: toolCalls, usage: normalizeUsage(usageRaw), ...(parsedLine.done_reason ? { finishReason: parsedLine.done_reason } : {}) })
+        const text = content.join('')
+        if (parsedLine.done_reason === 'length' && toolCalls.length > 0) finish(incompleteToolCallError(text))
+        else if (!text.trim() && toolCalls.length === 0) finish(new Error(parsedLine.done_reason === 'length'
+          ? 'OLLAMA_EMPTY_REPLY: 模型达到生成上限，未返回正文。请缩短输入或调整模型生成上限后重试。'
+          : 'OLLAMA_EMPTY_REPLY: 模型未返回正文或工具调用。'))
+        else finish(null, { content: text, toolCalls: toolCalls, usage: normalizeUsage(usageRaw), ...(parsedLine.done_reason ? { finishReason: parsedLine.done_reason } : {}) })
         if (responseRef && typeof responseRef.destroy === 'function') responseRef.destroy()
       }
     }
