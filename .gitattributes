@@ -2,7 +2,7 @@
 ui/generative-ui/licenses/**/LICENSE text eol=lf
 # AgentPanel 的构建摘要按原始字节校验；源码与版本化产物必须保持 LF。
 src/panel/** text eol=lf
-service/panel/** -text
+service/panel/** -text -whitespace
 src/renderer/markdown.js text eol=lf
 src/renderer/highlight.js text eol=lf
 # Vendored Cordis bytes are checked against their pinned upstream digest.
