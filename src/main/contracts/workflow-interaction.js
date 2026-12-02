@@ -2,10 +2,11 @@
 const TYPES=['handle','review','approve'],ID=/^[A-Za-z0-9_-]{1,80}$/
 function configuration(raw){
  if(raw===undefined)return undefined
- if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).some(k=>!['version','type','returnTo'].includes(k))||raw.version!==1||!TYPES.includes(raw.type))throw Error('请选择有效的人工交互类型')
+ if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).some(k=>!['version','type','returnTo','rejectAction'].includes(k))||raw.version!==1||!TYPES.includes(raw.type))throw Error('请选择有效的人工交互类型')
  const returnTo=raw.returnTo===undefined?'previous-human':raw.returnTo
  if(typeof returnTo!=='string'||returnTo!=='previous-human'&&!ID.test(returnTo))throw Error('驳回目标无效')
- return{version:1,type:raw.type,returnTo}
+ if(raw.rejectAction!==undefined&&!['return','terminate'].includes(raw.rejectAction))throw Error('驳回处理方式无效')
+ return{version:1,type:raw.type,returnTo,...(raw.rejectAction?{rejectAction:raw.rejectAction}:{})}
 }
 function modes(node){const config=configuration(node.interaction);if(!config)return Array.isArray(node.humanModes)?node.humanModes:[node.humanKind||'review'];return[config.type==='approve'?'approval':config.type==='review'?'read':'review',...(Array.isArray(node.humanModes)&&node.humanModes.includes('upload')?['upload']:[])]}
 function reachable(graph,id,reverse=false){const found=new Set([id]);let changed=true;while(changed){changed=false;for(const edge of graph.edges){const from=reverse?edge.to:edge.from,to=reverse?edge.from:edge.to;if(found.has(from)&&!found.has(to)){found.add(to);changed=true}}}return[...found]}

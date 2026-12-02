@@ -1,0 +1,13 @@
+{
+  "status": "awaiting_confirmation",
+  "error_code": "",
+  "message": "请核对提取清单；确认后将 scenario_id 和 confirmed_scenario_hash 重跑",
+  "scenario_id": "scenario_1",
+  "scenario_hash": "h1",
+  "source_text_hash": "s1",
+  "source_hash_basis": "original_text",
+  "scenario_version": "2.0",
+  "plan_json": "{\"scenarioVersion\": \"2.0\"}",
+  "issues_json": "[]",
+  "error_message": ""
+}

@@ -2,7 +2,7 @@
 ;(function(){
  const $=id=>document.getElementById(id)
  const runSummaries=new Map()
- const runLabels={pending:'等待执行',running:'执行中',waiting:'待人工处理',paused:'已暂停',succeeded:'已完成',failed:'执行失败',cancelled:'已停止',interrupted:'已中断',skipped:'已跳过'}
+ const runLabels={pending:'等待执行',running:'执行中',waiting:'待人工处理',paused:'已暂停',succeeded:'已完成',failed:'执行失败',cancelled:'已停止',interrupted:'已中断',skipped:'已跳过',partial:'部分完成',uncertain:'结果待核对','business-failure':'业务失败'}
  let syncing=null,syncAgain=false,mountedRuns=[]
  const element=(tag,text,cls)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node}
  function runRefs(session){
@@ -72,12 +72,15 @@
   view.loading=window.dsh.workflowRequest('detail',{id:view.id}).then(result=>{
    if(!mountedRuns.includes(view)||state.currentSessionId!==view.sessionId||!view.host.isConnected||result.sequence<=view.sequence)return
    view.sequence=result.sequence;view.title.textContent=result.name
-   view.status.textContent=runLabels[result.status]||result.status
+   const outcome=typeof result.outcome==='string'?result.outcome:result.outcome?.status
+   view.status.textContent=runLabels[outcome]||runLabels[result.status]||result.status
    if(result.error)view.status.textContent+='：'+result.error
    view.summary.textContent='执行记录 · 已完成 '+result.steps.filter(step=>step.status==='succeeded').length+' / '+result.steps.length+' 步'
    view.records.textContent=''
-   for(const step of result.steps){const row=element('li',step.title+' · '+(runLabels[step.status]||step.status));if(step.output||step.error){const details=element('details'),summary=element('summary','查看结果'),output=element('pre',String(step.error||step.output).slice(0,4000));details.append(summary,output);row.append(details)}view.records.append(row)}
-   const waiting=result.status==='waiting'&&result.steps.find(step=>step.status==='waiting'),taskId=waiting?waiting.taskId:''
+   for(const step of result.steps){const row=element('li',step.title+' · '+(runLabels[step.status]||step.status));if(step.output||step.error||step.data!==undefined){const details=element('details'),summary=element('summary','查看结果'),output=element('pre',step.data===undefined?String(step.error||step.output).slice(0,64000):JSON.stringify(step.data,null,2).slice(0,64000));details.append(summary,output);if(step.error&&step.data!==undefined)details.append(element('p',step.error));row.append(details)}view.records.append(row)}
+   const external=result.status==='waiting'&&result.steps.find(step=>step.status==='waiting'&&step.waitKind==='external')
+   if(external)view.status.textContent='等待外部任务：'+external.title
+   const waiting=result.status==='waiting'&&result.steps.find(step=>step.status==='waiting'&&step.waitKind!=='external'),taskId=waiting?waiting.taskId:''
    view.nodeId=waiting?waiting.id:''
    const changedTask=view.taskId!==taskId
    if(changedTask){

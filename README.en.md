@@ -6,6 +6,8 @@ After approval, the host awaits each listed operation in order and can normalize
 
 [简体中文](README.md) | [English](README.en.md)
 
+External V2 workflows now support typed start inputs, controlled REST, offline trusted Python, same-run human approval, and recoverable asynchronous queries. See [workflow integration](docs/WORKFLOWS.md#外部-v2-工作流2026-11-30) for configuration and the example. Isolated Gateway tests, production-service integration, and actual Windows 7 validation are tracked separately.
+
 Before each HESYN model request, remote chat checks history, tool schemas, and reserved output against the context window in the current model settings. Older turns can become a task card, and growing tool results within the active turn can become summaries retaining object IDs, revisions, and key errors. Full originals remain available for recall. Context rejection recovery shrinks the request and continues the current step.
 
 Desktop chat loads older history in batches and skips offscreen history layout and painting. Workflow cards stay at their launch position. Completed legacy runs without a position appear with the oldest history batch. Session saves coalesce nearby changes and report storage limits.

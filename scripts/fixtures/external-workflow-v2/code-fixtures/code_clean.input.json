@@ -1,0 +1,3 @@
+{
+  "llm_output": "{\"project\":{\"name\":\"test\"},\"entities\":[{\"key\":\"e1\",\"role\":\"radar\",\"lon\":120,\"lat\":30}],\"camera\":{\"lon\":120,\"lat\":30}}"
+}

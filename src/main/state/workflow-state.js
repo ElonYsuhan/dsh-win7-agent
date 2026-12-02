@@ -1,7 +1,7 @@
 'use strict'
 const {id,scheduledTrigger}=require('../contracts/workflows'),Artifacts=require('../contracts/workflow-artifacts'),Interaction=require('../contracts/workflow-interaction')
 const Materials=require('../contracts/workflow-materials'),Branch=require('../contracts/workflow-branch')
-const terminal=['succeeded','failed','cancelled','interrupted']
+const terminal=['succeeded','failed','cancelled','interrupted','partial','uncertain']
 function reduce(previous,event){
  if(event.version!==1||!Number.isFinite(event.at)||event.sequence!==(previous?previous.sequence+1:1))throw Error('WORKFLOW_EVENT_INVALID')
  if(!previous){if(event.type!=='created')throw Error('WORKFLOW_FIRST_EVENT');id(event.run.id);if(event.run.trigger)scheduledTrigger(event.run.trigger);if(event.run.materials){Materials.list(event.run.materials);if(event.run.materials.some((f,i)=>f.ref!==event.run.id+'/materials/'+i||typeof f.text!=='string'||f.text.length>16000))throw Error('流程实例资料快照无效')}if(event.run.plannedArtifacts!==undefined)Artifacts.initial(event.run.plannedArtifacts,event.run.workflow);return {...event.run,sequence:1,status:'pending',steps:event.run.plan.map(key=>({id:key,title:event.run.workflow.nodes.find(n=>n.id===key).title,status:'pending',timeline:[],attempts:[]}))}}
@@ -24,7 +24,7 @@ function reduce(previous,event){
   delete next.replayGuard;delete next.error
  }else if(event.type==='retry-requested'){
   if(!['failed','interrupted','paused','waiting'].includes(previous.status)||!step||!Array.isArray(event.affected)||!event.affected.includes(step.id))throw Error('WORKFLOW_TRANSITION')
-  for(const key of event.affected){const item=next.steps.find(s=>s.id===key);if(!item)throw Error('WORKFLOW_NODE_TRANSITION');item.status='pending';delete item.output;delete item.data;delete item.error;delete item.taskId;delete item.waitReason;delete item.artifact;delete item.artifacts;delete item.endedAt;delete item.assistance;delete item.route;delete item.skipReason;item.timeline.push({at:event.at,phase:'run',message:'用户确认重新执行，此步及下游旧结果失效'})}
+  for(const key of event.affected){const item=next.steps.find(s=>s.id===key);if(!item)throw Error('WORKFLOW_NODE_TRANSITION');item.status='pending';delete item.externalWait;delete item.output;delete item.data;delete item.error;delete item.taskId;delete item.waitReason;delete item.artifact;delete item.artifacts;delete item.endedAt;delete item.assistance;delete item.route;delete item.skipReason;item.timeline.push({at:event.at,phase:'run',message:'用户确认重新执行，此步及下游旧结果失效'})}
   // New retries explicitly declare every previously executed external step that
   // must be checked again. Older facts without this field retain replay compatibility.
   if(event.external!==undefined){
@@ -48,14 +48,29 @@ function reduce(previous,event){
    const node=previous.workflow.nodes.find(n=>n.id===step.id),incoming=previous.workflow.edges.filter(e=>e.to===step.id),parents=incoming.map(e=>previous.steps.find(s=>s.id===e.from)),selected=incoming.filter((e,i)=>Branch.edgeActive(parents[i],e))
    if(parents.some(s=>!s||!['succeeded','skipped'].includes(s.status))||(node.type==='merge'?selected.length!==1:selected.length!==incoming.length))throw Error('不能执行未选择或尚未就绪的路径')
   }
-  if(step.attempts.length>=10)throw Error('节点最多允许10次执行尝试')
-  step.status='running';delete step.partial;delete step.partialData;if(step.returnValues!==undefined)step.partialData=step.returnValues;step.startedAt=event.at;step.input=event.input||'';step.inputData=event.data;step.attempt=(step.attempt||0)+1
-  step.attempts.push({number:step.attempt,status:'running',startedAt:event.at,input:step.input})
+  if(!step.externalWait&&step.attempts.length>=10)throw Error('节点最多允许10次执行尝试')
+  step.status='running';delete step.partial;delete step.partialData;if(step.returnValues!==undefined)step.partialData=step.returnValues;step.startedAt=event.at;step.input=event.input||'';step.inputData=event.data;step.attempt=step.externalWait?step.attempt:(step.attempt||0)+1
+  if(!step.externalWait)step.attempts.push({number:step.attempt,status:'running',startedAt:event.at,input:step.input})
   log('start','节点开始，已接收输入',{input:step.input,attempt:step.attempt})
  }else if(event.type==='node-progress'){
   if(!step||step.status!=='running'||previous.status!=='running')throw Error('WORKFLOW_NODE_TRANSITION')
   if(event.sessionId)step.agentSessionId=event.sessionId
   log('run',event.message||'处理中',{...(event.result?{output:event.result}:{}),...(event.tool?{tool:event.tool}:{}),...(event.sessionId?{sessionId:event.sessionId}:{})})
+ }else if(event.type==='external-wait'){
+  if(!step||previous.status!=='running'||step.status!=='running')throw Error('WORKFLOW_NODE_TRANSITION')
+  next.status='waiting';step.status='waiting';step.waitKind='external';step.externalWait=event.externalWait;if(event.data!==undefined)step.data=event.data;if(event.output!==undefined)step.output=event.output
+  log('run','外部任务仍在运行，等待下次查询')
+ }else if(event.type==='external-resumed'){
+  if(!step||previous.status!=='waiting'||step.status!=='waiting'||step.waitKind!=='external')throw Error('WORKFLOW_NODE_TRANSITION')
+  next.status='running';step.status='pending'
+ }else if(event.type==='human-rejected'){
+  if(!step||previous.status!=='waiting'||step.status!=='waiting'||step.taskId!==event.taskId)throw Error('WORKFLOW_NODE_TRANSITION')
+  const definition=previous.workflow.nodes.find(node=>node.id===step.id)
+  if(definition.interaction?.rejectAction!=='terminate')throw Error('此人工节点不能终止流程')
+  next.status='cancelled';next.outcome='cancelled';next.error=event.conclusion;next.endedAt=event.at
+  step.status='cancelled';step.decision='reject';step.conclusion=event.conclusion;step.endedAt=event.at
+  if(attempt())Object.assign(attempt(),{status:'cancelled',decision:'reject',conclusion:event.conclusion,endedAt:event.at})
+  for(const item of next.steps)if(item.status==='pending')item.status='skipped'
  }else if(event.type==='node-waiting'){
   if(!step||step.status!=='running'||previous.status!=='running')throw Error('WORKFLOW_NODE_TRANSITION')
   id(event.taskId);next.status='waiting';next.pauseRequested=false;step.status='waiting';step.taskId=event.taskId;step.waitReason=event.reason||'';step.waitKind=event.kind||'human';if(event.output!==undefined)step.partial=event.output;if(event.data!==undefined)step.partialData=event.data;if(event.sessionId)step.agentSessionId=event.sessionId
@@ -112,13 +127,13 @@ function reduce(previous,event){
   const definition=previous.workflow.nodes.find(n=>n.id===step.id)
   if(event.status==='succeeded'&&definition.type==='condition')step.route=Branch.selection(definition,event.route)
   else if(event.route!==undefined)throw Error('分支选择只能由条件节点成功事件记录')
-  Object.assign(step,{status:event.status,output:event.output||'',error:event.error||'',artifact:event.artifact||'',artifacts:Artifacts.records(event.artifacts||[]),endedAt:event.at});if(event.data!==undefined)step.data=event.data;if(event.sessionId)step.agentSessionId=event.sessionId
+  Object.assign(step,{status:event.status,output:event.output||'',error:event.error||'',artifact:event.artifact||'',artifacts:Artifacts.records(event.artifacts||[]),endedAt:event.at});if(event.data!==undefined)step.data=event.data;if(event.meta)step.meta=event.meta;if(event.errorCode)step.errorCode=event.errorCode;if(event.errorDetails)step.errorDetails=event.errorDetails;if(event.sessionId)step.agentSessionId=event.sessionId
   if(attempt())Object.assign(attempt(),{...(step.route?{route:step.route}:{}),status:event.status,output:event.output||'',data:event.data,error:event.error||'',artifact:event.artifact||'',artifacts:Artifacts.records(event.artifacts||[]),endedAt:event.at,sessionId:event.sessionId||''})
   if(step.route)log('run','选择分支：'+step.route.name+(step.route.default?'（默认）':''),{route:step.route})
   log('end',event.status==='succeeded'?'节点完成':event.status==='cancelled'?'节点已停止':'节点执行失败',{output:step.output,error:step.error,artifact:step.artifact})
  }else if(event.type==='finished'){
   if(!terminal.includes(event.status))throw Error('WORKFLOW_TERMINAL_INVALID')
-  next.status=event.status;next.error=event.error||'';next.endedAt=event.at;next.pauseRequested=false
+  next.status=event.status;if(event.outcome)next.outcome=event.outcome;next.error=event.error||'';next.endedAt=event.at;next.pauseRequested=false
   for(const item of next.steps){if(['running','waiting'].includes(item.status)){item.status=event.status==='interrupted'?'interrupted':event.status==='cancelled'?'cancelled':'failed';item.endedAt=event.at;if(item.attempts.length)Object.assign(item.attempts[item.attempts.length-1],{status:item.status,endedAt:event.at});item.timeline.push({at:event.at,phase:'end',message:event.error||'执行已停止'})}else if(item.status==='pending')item.status='skipped'}
  }else throw Error('WORKFLOW_EVENT_UNKNOWN')
  return next

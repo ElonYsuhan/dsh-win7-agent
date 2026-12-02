@@ -2,18 +2,19 @@
 const path=require('path'),crypto=require('crypto'),C=require('../../contracts/workflows'),P=require('../../flow/workflow-policy'),Schema=require('../../contracts/workflow-schema'),Templates=require('../../contracts/workflow-templates'),Artifacts=require('../../contracts/workflow-artifacts'),Processing=require('../../contracts/workflow-processing'),Interaction=require('../../contracts/workflow-interaction'),Design=require('../../contracts/workflow-node-design'),{Repository}=require('../../workflows/repository')
 const Materials=require('../../contracts/workflow-materials')
 const randomId=()=>crypto.randomBytes(12).toString('hex')
-module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','workflowAgent','workflowDesigner','knowledge','licensing'],apply(ctx){
+module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','workflowAgent','workflowDesigner','knowledge','licensing','workflowConnectors','workflowPython'],apply(ctx){
  let repo,closed=false,closing=false,emit=()=>{}
- const active=new Map(),jobs=new Set()
+ const active=new Map(),jobs=new Set(),waitingTimers=new Map()
  const owner=binding=>crypto.createHash('sha256').update(JSON.stringify([binding.hostId,binding.userId,binding.projectId||binding.id])).digest('hex')
  const visible=(workflow,binding)=>!workflow.remoteOwner||Boolean(binding&&workflow.remoteOwner===owner(binding))
  function saveDefinition(raw,binding){
   const r=ready(),old=r.definitions.find(w=>w.id===raw.id)
   if(binding&&old&&old.remoteOwner!==owner(binding))throw Error('当前项目不能编辑此流程，请另存为新流程')
-  if(binding&&(raw.materials?.length||raw.nodes?.some(node=>node.type==='rest')))throw Error('远程草稿请使用宿主或 MCP 工具，并在人工节点上传资料')
+  if(binding&&(raw.materials?.length||raw.nodes?.some(node=>['rest','rest_wait'].includes(node.type)&&!node.rest?.connectorId)))throw Error('远程草稿请使用宿主或 MCP 工具，并在人工节点上传资料')
   const previousNodes=new Map((old?.nodes||[]).map(node=>[node.id,node]))
   const nodes=Array.isArray(raw.nodes)?raw.nodes.map((node,index)=>node&&node.pos===undefined?{...node,pos:previousNodes.get(node.id)?.pos||(binding?[48+index*292,120]:undefined)}:node):raw.nodes
   const graph=C.validate({...raw,nodes},ctx.workflowNodes.definitions)
+  for(const node of graph.nodes)if(node.type==='python')node.python.sourceSha256=ctx.workflowPython.snapshot(node).sourceSha256
   if(binding){
    const catalog=ctx.workflowAgent.catalogForSession(binding.id),tools=new Map(catalog.tools.map(tool=>[tool.name,tool])),skills=new Set(catalog.skills.map(skill=>skill.id))
    for(const node of graph.nodes){
@@ -41,8 +42,21 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
   notify();return next
  }
  const notify=()=>{try{emit({type:'workflows:changed'})}catch(_){}}
- function ready(){if(closed)throw Error('WORKFLOW_CLOSED');if(!repo){const settings=ctx.agentConfig.settings;if(!settings||!settings.file)throw Error('WORKFLOW_HOME_UNAVAILABLE');const candidate=new Repository(path.dirname(settings.file));candidate.open();repo=candidate}return repo}
+ function ready(){if(closed)throw Error('WORKFLOW_CLOSED');if(!repo){const settings=ctx.agentConfig.settings;if(!settings||!settings.file)throw Error('WORKFLOW_HOME_UNAVAILABLE');const candidate=new Repository(path.dirname(settings.file));candidate.open();repo=candidate;for(const index of candidate.runs.values()){const run=candidate.getRun(index.id);const step=run.steps.find(item=>item.externalWait&&item.status==='waiting');if(run.status==='waiting'&&step)scheduleExternal(run.id,step)}}return repo}
  function record(id,event){const result=ready().append(id,event);notify();return result}
+ function scheduleExternal(id,step){
+  clearTimeout(waitingTimers.get(id))
+  const timer=setTimeout(()=>{
+   waitingTimers.delete(id)
+   if(closing||closed)return
+   const current=ready().getRun(id),pending=current.steps.find(item=>item.id===step.id)
+   if(current.status!=='waiting'||pending.status!=='waiting'||!pending.externalWait)return
+   if(active.size>=2){scheduleExternal(id,{...pending,externalWait:{...pending.externalWait,nextAt:Date.now()+100}});return}
+   const next=record(id,{type:'external-resumed',nodeId:step.id})
+   launch(next)
+  },Math.max(0,step.externalWait.nextAt-Date.now()))
+  waitingTimers.set(id,timer)
+ }
  function settleUnselected(id){
   const snapshot=ready().getRun(id)
   for(const key of snapshot.plan){const current=ready().getRun(id),step=current.steps.find(s=>s.id===key);if(step.status!=='pending')continue;const node=current.workflow.nodes.find(n=>n.id===key);if(P.activation(current.workflow,current.steps,node).state==='skipped')record(id,{type:'node-skipped',nodeId:key})}
@@ -81,8 +95,8 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
     if(current.externalConfirm&&current.externalConfirm.includes(key)){record(run.id,{type:'external-checkpoint',nodeId:key});return}
     const incoming=activation.incoming.slice().sort((a,b)=>(a.slot||0)-(b.slot||0)),inputs=Array.from({length:node.inputs?node.inputs.length:2},(_,slot)=>{const edge=incoming.find(e=>(e.slot||0)===slot);return edge?(values.get(edge.from)||''):''}),mapped=P.mapped(node,current.steps)
     let input=incoming.map(e=>values.get(e.from)||'').join('\n')
-    if(Object.keys(node.bindings||{}).length){if(node.inputSchema&&node.type!=='human')Schema.validate(mapped,node.inputSchema,'节点输入');input=JSON.stringify(mapped)}
-    else if(node.inputSchema&&node.type!=='human')Schema.validate(mapped,node.inputSchema,'节点输入')
+    if(Object.keys(node.bindings||{}).length){if(node.inputSchema&&node.type!=='human'&&node.type!=='start')Schema.validate(mapped,node.inputSchema,'节点输入');input=JSON.stringify(mapped)}
+    else if(node.inputSchema&&node.type!=='human'&&node.type!=='start')Schema.validate(mapped,node.inputSchema,'节点输入')
     const materialContext=Materials.context(run.materials);if(materialContext&&['start','input','ai','evaluate','agent','human'].includes(node.type)&&!input.includes(materialContext))input+=(input?'\n\n':'')+materialContext
     const before=current.steps.find(s=>s.id===key);if(before.assistance)input+='\n\n上次中间结论：'+(before.partial||'')+'\n人工补充：'+before.assistance
     const expected=run.workflow.nodes.flatMap(n=>(n.deliverable&&n.deliverable.files||[]).filter(f=>f.nodeId===key).map(f=>f.path));if(expected.length&&['agent','ai'].includes(node.type))input+='\n\n本步骤必须实际生成以下交付文件（相对于当前工作目录）：'+expected.join('、')+'。不得只描述文件已创建；若没有写文件能力，明确报告无法完成。';
@@ -97,29 +111,44 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
      if(resources.nodeVersions&&resources.nodeVersions[node.type]!==String((ctx.workflowNodes.definitions.find(d=>d.type===node.type)||{}).version||'1'))throw Error('节点扩展版本已变更，请创建新实例')
      let workspaceRoot;const files=P.inputFiles(run.workflow,started.steps,key,run.materials||[])
      if(['agent','tool'].includes(node.type)||run.workflow.nodes.some(n=>(n.deliverable&&n.deliverable.files||[]).some(f=>f.nodeId===key))){sessionId='wf_'+run.id+'_'+crypto.createHash('sha256').update(key+':'+step.attempt).digest('hex').slice(0,16);workspaceRoot=ready().workspace(run.id,key,step.attempt,input,files)}
-     const raw=await ctx.workflowNodes.execute({node,input,inputs,files:Design.fileMetadata(files),signal:controller.signal,settings:ctx.agentConfig.settings.data,resources,workspaceRoot,sessionId,serviceSessionId:run.serviceSessionId,onProgress:(message,extra={})=>{if(progressCount++>=100)return;record(run.id,{type:'node-progress',nodeId:key,message:String(message).slice(0,1000),...(extra.tool?{tool:String(extra.tool).slice(0,80)}:{}),...(extra.result?{result:String(extra.result).slice(0,1500)}:{}),...(extra.sessionId?{sessionId:String(extra.sessionId).slice(0,80)}:{})})}})
-     text=typeof raw==='object'&&raw!==null?String(raw.output||''):String(raw)
+     if(run.serviceSessionId&&['rest','rest_wait','python'].includes(node.type))ctx.workflowAgent.catalogForSession(run.serviceSessionId)
+     const raw=await ctx.workflowNodes.execute({node,input,inputs,files:Design.fileMetadata(files),signal:controller.signal,settings:ctx.agentConfig.settings.data,resources,workspaceRoot,sessionId,runId:run.id,startInputs:node.type==='start'&&run.inputs?run.inputs:undefined,correlation:{workflowRunId:run.id,workflowStepId:key,attempt:step.attempt,requestId:run.id+'_'+key+'_'+step.attempt},serviceSessionId:run.serviceSessionId,onProgress:(message,extra={})=>{if(progressCount++>=100)return;record(run.id,{type:'node-progress',nodeId:key,message:String(message).slice(0,1000),...(extra.tool?{tool:String(extra.tool).slice(0,80)}:{}),...(extra.result?{result:String(extra.result).slice(0,1500)}:{}),...(extra.sessionId?{sessionId:String(extra.sessionId).slice(0,80)}:{})})}})
+     text=typeof raw==='object'&&raw!==null?String(raw.output===undefined?JSON.stringify(raw.data):raw.output):String(raw)
      if(raw&&raw.sessionId)sessionId=raw.sessionId
      if(controller.signal.aborted)throw Error('ABORTED')
-     if(Buffer.byteLength(text)>128*1024)throw Error('节点输出超过128KB')
+     if(Buffer.byteLength(text)>(['python','rest','rest_wait'].includes(node.type)?400000:128*1024))throw Error('节点输出超过声明上限')
      totalBytes+=Buffer.byteLength(text);if(totalBytes>1024*1024)throw Error('单次流程累计输出超过1MB')
      if(raw&&raw.needsHuman){record(run.id,{type:'node-waiting',nodeId:key,taskId:randomId(),kind:'agent',reason:String(raw.reason),output:text,sessionId});return}
-     resultData=Schema.parse(text,node.outputSchema)
+     const structured=Boolean(raw&&Object.prototype.hasOwnProperty.call(raw,'data'))||Boolean(node.outputSchema)
+     resultData=raw&&Object.prototype.hasOwnProperty.call(raw,'data')?Schema.boundedData(raw.data):Schema.parse(text,node.ai?.rawText?null:node.outputSchema);if(node.outputSchema)Schema.validate(resultData,node.outputSchema,'节点输出')
+     if(node.type==='rest_wait'){
+      const wait=node.wait;if(!wait)throw Error('缺少等待规则')
+      if(resultData.error||resultData.httpStatus<200||resultData.httpStatus>=300)throw Error('外部任务查询失败：'+(resultData.error?.code||resultData.httpStatus))
+      const previous=step.externalWait,queries=(previous?.queries||0)+1,firstAt=previous?.firstAt||Date.now()
+      const status=Schema.pathValue(resultData,wait.statusPath)
+      if(wait.pending.includes(status)){
+       if(queries>=wait.maxQueries||Date.now()-firstAt>=wait.timeoutMs)throw Error('外部任务等待超时，原任务标识已保留')
+       const suspended=record(run.id,{type:'external-wait',nodeId:key,externalWait:{queries,firstAt,nextAt:Date.now()+wait.intervalMs,status}})
+       scheduleExternal(run.id,suspended.steps.find(item=>item.id===key));return
+      }
+     }
      if(node.type==='condition')resultData=mapped
      if(node.type==='merge'){const source=started.steps.find(s=>s.id===incoming[0].from);resultData=source.data===undefined?{text}:source.data}
      if(['condition','merge'].includes(node.type)&&node.outputSchema)Schema.validate(resultData,node.outputSchema,'节点输出')
      if(node.type==='evaluate'&&resultData&&['revise','fail'].includes(resultData.verdict)){record(run.id,{type:'node-waiting',nodeId:key,taskId:randomId(),kind:'evaluation',reason:'评估未通过，请人工审阅问题，修改上游或明确给出处理结论',output:text,data:resultData});return}
      if(['output','end'].includes(node.type)){artifacts=ready().deliveries(ready().getRun(run.id),node,text,step.attempt);artifact=artifacts[0].file}
-     values.set(key,text);record(run.id,{type:'node-finished',nodeId:key,status:'succeeded',output:text,...(resultData!==null?{data:resultData}:{}),...(route?{route}:{}),artifact,artifacts,sessionId});if(route)settleUnselected(run.id)
-    }catch(error){record(run.id,{type:'node-finished',nodeId:key,status:controller.signal.aborted?'cancelled':'failed',output:String(error.partial||text).slice(0,64000),sessionId:error.sessionId||sessionId,error:error.message});throw error}
+     values.set(key,text);record(run.id,{type:'node-finished',nodeId:key,status:'succeeded',output:text,...(raw&&raw.meta?{meta:Schema.boundedData(raw.meta)}:{}),...(structured||resultData!==null?{data:resultData}:{}),...(route?{route}:{}),artifact,artifacts,sessionId});if(route)settleUnselected(run.id)
+    }catch(error){record(run.id,{type:'node-finished',nodeId:key,status:controller.signal.aborted?'cancelled':'failed',output:String(error.partial||text).slice(0,64000),sessionId:error.sessionId||sessionId,error:error.message,...(error.code?{errorCode:error.code}:{}),...(error.python?{errorDetails:Schema.boundedData(error.python)}:{})});throw error}
    }
    if(ready().getRun(run.id).pauseRequested){record(run.id,{type:'paused'});return}
    if(!ready().getRun(run.id).steps.some(s=>['end','output'].includes(run.workflow.nodes.find(n=>n.id===s.id).type)&&s.status==='succeeded'))throw Error('所选分支未到达结束节点，请检查分支汇合连线')
-   record(run.id,{type:'finished',status:'succeeded'})
+   const ending=ready().getRun(run.id).steps.find(step=>step.status==='succeeded'&&['end','output'].includes(run.workflow.nodes.find(node=>node.id===step.id).type))
+   const outcome=run.workflow.nodes.find(node=>node.id===ending.id).outcome||'succeeded'
+   record(run.id,{type:'finished',status:outcome,outcome})
   }catch(error){record(run.id,{type:'finished',status:controller.signal.aborted&&!expired?'cancelled':'failed',error:expired?'自动执行超过10分钟时限':error.message})}
   finally{clearTimeout(timer);active.delete(run.id)}
  }
- function startRun(raw,trigger,binding){ctx.licensing.assert('workflow');const r=ready(),workflow=r.definitions.find(w=>w.id===C.id(raw.id));if(!workflow||(!visible(workflow,binding)&&binding))throw Error('WORKFLOW_NOT_FOUND');if(workflow.remoteOwner&&!binding)throw Error('此流程必须从所属远程项目启动');const serviceSessionId=binding&&C.id(binding.id);if(binding&&workflow.nodes.some(node=>node.type==='rest'))throw Error('远程流程请通过宿主或 MCP 调用外部服务');if(raw.revision!==undefined&&raw.revision!==workflow.revision)throw Error('流程版本已更新，请重新确认后执行');if(trigger&&workflow.revision!==trigger.revision)throw Error('流程已修改，请重新保存定时设置');const scheduledId=trigger?crypto.createHash('sha256').update('task:'+trigger.taskRunId).digest('hex').slice(0,24):null;if(scheduledId&&r.runs.has(scheduledId))return r.getRun(scheduledId);if(trigger&&[...r.runs.values()].some(run=>run.workflowId===workflow.id&&['pending','running','waiting','paused'].includes(run.status)))throw Error('该流程已有未结束的实例');C.validate(workflow,ctx.workflowNodes.definitions);P.validateInteractions(workflow,P.plan(workflow));if(workflow.nodes.some(n=>['agent','tool'].includes(n.type))&&raw.confirmed!==true)throw Error('请先确认流程步骤、Agent 工具白名单和执行限额');capacity();if(r.runs.size>=2000)throw Error('运行记录达到2000条上限');const resources={...ctx.workflowAgent.snapshot(workflow.nodes,serviceSessionId),nodeVersions:Object.fromEntries(ctx.workflowNodes.definitions.map(d=>[d.type,String(d.version||'1')]))},id=scheduledId||randomId(),plannedArtifacts=r.drafts(id,workflow),materials=r.materials.snapshot(workflow.materials||[],id,r.dir),run=record(id,{type:'created',run:{id,...(trigger?{trigger}:{}),...(serviceSessionId?{serviceSessionId}:{}),plannedArtifacts,materials,workflowId:workflow.id,name:workflow.name,revision:workflow.revision,workflow:JSON.parse(JSON.stringify(workflow)),confirmed:raw.confirmed===true,resources,plan:P.plan(workflow),createdAt:Date.now()}});launch(run);return run}
+ function startRun(raw,trigger,binding){ctx.licensing.assert('workflow');const r=ready(),workflow=r.definitions.find(w=>w.id===C.id(raw.id));if(!workflow||(!visible(workflow,binding)&&binding))throw Error('WORKFLOW_NOT_FOUND');if(workflow.remoteOwner&&!binding)throw Error('此流程必须从所属远程项目启动');const serviceSessionId=binding&&C.id(binding.id);if(binding&&workflow.nodes.some(node=>['rest','rest_wait'].includes(node.type)&&!node.rest?.connectorId))throw Error('远程流程请通过宿主或 MCP 调用外部服务');if(raw.revision!==undefined&&raw.revision!==workflow.revision)throw Error('流程版本已更新，请重新确认后执行');if(trigger&&workflow.revision!==trigger.revision)throw Error('流程已修改，请重新保存定时设置');const scheduledId=trigger?crypto.createHash('sha256').update('task:'+trigger.taskRunId).digest('hex').slice(0,24):null;if(scheduledId&&r.runs.has(scheduledId))return r.getRun(scheduledId);if(trigger&&[...r.runs.values()].some(run=>run.workflowId===workflow.id&&['pending','running','waiting','paused'].includes(run.status)))throw Error('该流程已有未结束的实例');C.validate(workflow,ctx.workflowNodes.definitions);P.validateInteractions(workflow,P.plan(workflow));if(workflow.nodes.some(n=>['agent','tool'].includes(n.type))&&raw.confirmed!==true)throw Error('请先确认流程步骤、Agent 工具白名单和执行限额');capacity();if(r.runs.size>=2000)throw Error('运行记录达到2000条上限');const start=workflow.nodes.find(node=>node.type==='start'),inputs=raw.inputs===undefined?{}:Schema.boundedData(raw.inputs);if(!inputs||typeof inputs!=='object'||Array.isArray(inputs))throw Error('流程输入必须为对象');if(start?.inputSchema)Schema.validate(inputs,start.inputSchema,'流程启动输入');const python=Object.fromEntries(workflow.nodes.filter(node=>node.type==='python').map(node=>[node.id,ctx.workflowPython.snapshot(node)]));const connectors=ctx.workflowConnectors.snapshot(workflow.nodes,Boolean(binding));const resources={python,connectors,...ctx.workflowAgent.snapshot(workflow.nodes,serviceSessionId),nodeVersions:Object.fromEntries(ctx.workflowNodes.definitions.map(d=>[d.type,String(d.version||'1')]))},id=scheduledId||randomId(),plannedArtifacts=r.drafts(id,workflow),materials=r.materials.snapshot(workflow.materials||[],id,r.dir),run=record(id,{type:'created',run:{id,...(trigger?{trigger}:{}),...(serviceSessionId?{serviceSessionId}:{}),plannedArtifacts,materials,...(raw.inputs!==undefined||start?.inputSchema?{inputs:JSON.parse(JSON.stringify(inputs))}:{}),workflowId:workflow.id,name:workflow.name,revision:workflow.revision,workflow:JSON.parse(JSON.stringify(workflow)),confirmed:raw.confirmed===true,resources,plan:P.plan(workflow),createdAt:Date.now()}});launch(run);return run}
  const envelopeFor=(run,step,textLimit)=>Design.envelope(run.workflow.nodes.find(n=>n.id===step.id),step,P.inputFiles(run.workflow,run.steps,step.id,run.materials||[]),textLimit)
  async function importMaterial(raw){
    if(raw.source==='knowledge'){const exported=await ctx.knowledge.workflowFile(raw);return ready().materials.store(exported)}
@@ -138,10 +167,11 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
   simulate:raw=>ctx.workflowDesigner.simulate(raw),
   cancelDesign:raw=>ctx.workflowDesigner.cancelDesign(raw),
   capabilitiesFor(binding){return ctx.workflowAgent.catalogForSession(binding?.id)},
+  externalCapabilitiesFor(binding){return{connectors:ctx.workflowConnectors.catalog(Boolean(binding)),pythonScripts:ctx.workflowPython.catalog()}},
   visibleDefinitions(binding){return ready().definitions.filter(workflow=>visible(workflow,binding))},
   saveForSession(raw,binding){return saveDefinition(raw,binding)},
   attach(fn){emit=typeof fn==='function'?fn:()=>{}},
-  list(){const r=ready();return{workflows:r.definitions,runs:Array.from(r.runs.values()).sort((a,b)=>b.createdAt-a.createdAt).map(({steps,workflow,resources,plan,plannedArtifacts,...run})=>({...run,deliveryCount:run.deliveryCount===undefined?Artifacts.deliverables({plannedArtifacts,steps}).filter(a=>a.status!=='skipped').length:run.deliveryCount,artifactCount:run.artifactCount===undefined?steps.reduce((n,s)=>n+(s.artifacts?s.artifacts.length:s.artifact?1:0),0):run.artifactCount,stepCount:steps.length,completed:steps.filter(s=>s.status==='succeeded').length,currentStep:(steps.find(s=>['running','waiting'].includes(s.status))||{}).title||''})),nodes:ctx.workflowNodes.definitions,templates:Templates.catalog,capabilities:ctx.workflowAgent.catalog()}},
+  list(){const r=ready();return{workflows:r.definitions,runs:Array.from(r.runs.values()).sort((a,b)=>b.createdAt-a.createdAt).map(({steps,workflow,resources,plan,plannedArtifacts,inputs,...run})=>({...run,deliveryCount:run.deliveryCount===undefined?Artifacts.deliverables({plannedArtifacts,steps}).filter(a=>a.status!=='skipped').length:run.deliveryCount,artifactCount:run.artifactCount===undefined?steps.reduce((n,s)=>n+(s.artifacts?s.artifacts.length:s.artifact?1:0),0):run.artifactCount,stepCount:steps.length,completed:steps.filter(s=>s.status==='succeeded').length,currentStep:(steps.find(s=>['running','waiting'].includes(s.status))||{}).title||''})),nodes:ctx.workflowNodes.definitions,templates:Templates.catalog,capabilities:ctx.workflowAgent.catalog()}},
   canStart(){return!closing&&!closed&&active.size<2},
   hasActive(raw){const id=C.id(raw.id);return[...ready().runs.values()].some(run=>run.workflowId===id&&['pending','running','waiting','paused'].includes(run.status))},
   template(raw){return C.validate(Templates.create(raw.id),ctx.workflowNodes.definitions)},
@@ -188,6 +218,9 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
    if(node.outputSchema&&!agentWait&&!returning)Schema.validate(formData,node.outputSchema,'人工输出')
    capacity()
    // 业务驳回是真实的流程动作：退回目标节点及下游全部回到待处理，历史与产物版本保留。
+   if(interaction&&payload.decision==='reject'&&interaction.rejectAction==='terminate'){
+    record(run.id,{type:'human-rejected',nodeId:step.id,taskId:step.taskId,conclusion:payload.conclusion});return{ok:true,terminated:true}
+   }
    if(interaction&&payload.decision==='reject'){
     if(payload.files.length)throw Error('驳回只填写原因，不需要上传附件')
     const target=P.returnTarget(run.workflow,node,run.plan);if(!target)throw Error('找不到可退回的上游人工环节')
@@ -209,7 +242,7 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
    if(run.externalConfirm&&run.externalConfirm.length)return resumeExternal(run,raw)
    if(run.steps.some(s=>s.decision==='reject'&&s.status==='succeeded'))throw Error('请先重试未通过的人工节点并重新确认')
    capacity();const next=record(run.id,{type:'resumed'});launch(next);return{ok:true}},
-  retry(raw){ctx.licensing.assert('workflow');const r=ready(),run=r.getRun(C.id(raw.id)),node=run&&run.workflow.nodes.find(n=>n.id===C.id(raw.nodeId));if(!run||!node||active.has(run.id)||!['failed','interrupted','paused','waiting'].includes(run.status))throw Error('当前实例不能重试');const step=run.steps.find(s=>s.id===node.id);if(!step||['pending','skipped'].includes(step.status))throw Error('请选择已执行过的节点');if((step.attempt||0)>=10)throw Error('节点最多允许10次执行尝试');if(['agent','rest','tool'].includes(node.type)&&raw.confirmExternal!==true)throw Error('请先核查外部操作及中间结果，再明确确认重试');capacity();const affected=P.descendants(run.workflow,node.id).filter(key=>run.steps.some(s=>s.id===key)),external=Interaction.replayNodes(run,affected).filter(key=>!(key===node.id&&raw.confirmExternal===true));const next=record(run.id,{type:'retry-requested',nodeId:node.id,affected,external,confirmedExternal:raw.confirmExternal===true});launch(next);return{ok:true}},
+  retry(raw){ctx.licensing.assert('workflow');const r=ready(),run=r.getRun(C.id(raw.id)),node=run&&run.workflow.nodes.find(n=>n.id===C.id(raw.nodeId));if(!run||!node||active.has(run.id)||!['failed','interrupted','paused','waiting'].includes(run.status))throw Error('当前实例不能重试');const step=run.steps.find(s=>s.id===node.id);if(!step||['pending','skipped'].includes(step.status))throw Error('请选择已执行过的节点');if((step.attempt||0)>=10)throw Error('节点最多允许10次执行尝试');if(['agent','rest','rest_wait','tool','python'].includes(node.type)&&raw.confirmExternal!==true)throw Error('请先核查外部操作及中间结果，再明确确认重试');capacity();const affected=P.descendants(run.workflow,node.id).filter(key=>run.steps.some(s=>s.id===key)),external=Interaction.replayNodes(run,affected).filter(key=>!(key===node.id&&raw.confirmExternal===true));const next=record(run.id,{type:'retry-requested',nodeId:node.id,affected,external,confirmedExternal:raw.confirmExternal===true});launch(next);return{ok:true}},
   context(raw){
    const r=ready(),run=raw.runId?r.getRun(C.id(raw.runId)):null,workflow=run?run.workflow:r.definitions.find(w=>w.id===C.id(raw.workflowId))
    if(!workflow||raw.runId&&!run||raw.workflowId&&workflow.id!==raw.workflowId)throw Error('流程或实例不存在或引用不匹配')
@@ -220,13 +253,13 @@ module.exports={name:'core/workflows',inject:['agentConfig','workflowNodes','wor
   },
   detail(raw){const r=ready();let run=r.getRun(C.id(raw.id));if(!run)throw Error('WORKFLOW_RUN_NOT_FOUND');if(run.plannedArtifacts===undefined)run=record(run.id,{type:'deliveries-initialized',deliverables:r.drafts(run.id,run.workflow)});return{...run,deliverables:Artifacts.deliverables(run),processingViews:Object.fromEntries(run.steps.map(s=>[s.id,Processing.view(run.workflow.nodes.find(n=>n.id===s.id),s.waitKind||'human')])),interactionViews:Object.fromEntries(run.workflow.nodes.filter(n=>n.interaction).map(n=>[n.id,P.interactionView(run,n)])),artifacts:Artifacts.current(run),dataProtocol:{name:'NodeDataEnvelope',version:1},steps:run.steps.map(s=>({...s,envelope:envelopeFor(run,s),...(s.artifact?{artifactPath:s.artifacts&&s.artifacts.length?path.join(r.dir,'artifacts',run.id,s.artifacts[0].file):r.artifactFile(run.id,s.id,s.attempt||1)}:{})}))}},
   async artifact(raw){const r=ready(),run=r.getRun(C.id(raw.id));if(!run)throw Error('WORKFLOW_RUN_NOT_FOUND');if(raw.preview){const {item,target}=r.artifactEntry(run,raw.artifactId);return {...await require('../../knowledge/file-preview').preview(target),title:item.name,status:item.status}}return r.readArtifact(run,raw.artifactId,raw.offset===undefined?0:raw.offset)},
-  stop(raw){const id=C.id(raw.id),entry=active.get(id);if(entry)entry.controller.abort();else{const run=ready().runs.get(id);if(run&&['waiting','paused'].includes(run.status))record(id,{type:'finished',status:'cancelled',error:'用户停止了流程'})}return{ok:true}},
+  stop(raw){const id=C.id(raw.id),entry=active.get(id);clearTimeout(waitingTimers.get(id));waitingTimers.delete(id);if(entry)entry.controller.abort();else{const run=ready().runs.get(id);if(run&&['waiting','paused'].includes(run.status))record(id,{type:'finished',status:'cancelled',error:'用户停止了流程'})}return{ok:true}},
   async stopServiceRuns(ownsSession){
    const entries=[...active.values()].filter(entry=>entry.sessionId&&ownsSession(entry.sessionId))
    for(const entry of entries)entry.controller.abort()
    await Promise.allSettled(entries.map(entry=>entry.job))
   },
-  async close(){if(closed||closing)return;closing=true;for(const entry of active.values())entry.controller.abort();await Promise.allSettled([...jobs]);closed=true;if(repo)repo.close()}
+  async close(){if(closed||closing)return;closing=true;for(const timer of waitingTimers.values())clearTimeout(timer);waitingTimers.clear();for(const entry of active.values())entry.controller.abort();await Promise.allSettled([...jobs]);closed=true;if(repo)repo.close()}
  }
  ctx.provide('workflows',service);ctx.effect(()=>()=>service.close())
 }}

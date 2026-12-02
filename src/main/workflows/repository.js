@@ -8,7 +8,7 @@ class Repository{
  save(){const file=path.join(this.dir,'definitions.json'),tmp=file+'.tmp',data=JSON.stringify({version:1,workflows:this.definitions,history:this.history.slice(-100)});if(fs.existsSync(file))fs.copyFileSync(file,file+'.bak');const fd=fs.openSync(tmp,'w');try{fs.writeFileSync(fd,data);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}fs.renameSync(tmp,file)}
  archive(definition){if(!definition)return null;const entry={workflow:JSON.parse(JSON.stringify(definition)),archivedAt:Date.now()};this.history.push(entry);if(this.history.length>100)this.history=this.history.slice(-100);return entry}
  revisions(id){return [{workflow:this.definitions.find(w=>w.id===id)||null,current:true},...this.history.filter(entry=>entry.workflow&&entry.workflow.id===id).map(entry=>({workflow:entry.workflow,current:false,archivedAt:entry.archivedAt}))].filter(item=>item.workflow)}
- append(id,event){C.id(id);const prior=this.getRun(id),fact={...event,version:1,sequence:prior?prior.sequence+1:1,at:Date.now()},state=S.reduce(prior,fact),fd=fs.openSync(path.join(this.dir,'runs',id+'.jsonl'),'a');try{fs.writeSync(fd,JSON.stringify(fact)+'\n');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}this.dropDetail(id);this.runs.set(id,this.index(state));return state}
+ append(id,event){C.id(id);const prior=this.getRun(id),fact={...event,version:1,sequence:prior?prior.sequence+1:1,at:Date.now()},state=S.reduce(prior,fact),fd=fs.openSync(path.join(this.dir,'runs',id+'.jsonl'),'a');try{fs.writeSync(fd,JSON.stringify(fact)+'\n');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}this.dropDetail(id);this.runs.set(id,this.index(state));if(!['pending','running'].includes(state.status))this.cacheDetail(id,state);return state}
  index(state){
   if(['pending','running'].includes(state.status))return state
   const {id,workflowId,name,revision,status,sequence,createdAt,startedAt,endedAt,error,trigger,serviceSessionId}=state
@@ -21,12 +21,11 @@ class Repository{
   return state
  }
  dropDetail(id){const old=this.details.get(id);if(old){this.detailBytes-=old.bytes;this.details.delete(id)}}
+ cacheDetail(id,state){const bytes=JSON.stringify(state).length*2;if(bytes<=8*1024*1024){while(this.details.size&&(this.detailBytes+bytes>8*1024*1024||this.details.size>=8))this.dropDetail(this.details.keys().next().value);this.details.set(id,{state,bytes});this.detailBytes+=bytes}return state}
  getRun(id){
   const indexed=this.runs.get(id);if(!indexed||indexed.workflow)return indexed
   const cached=this.details.get(id);if(cached){this.details.delete(id);this.details.set(id,cached);return cached.state}
-  const state=this.readRun(id,false),bytes=JSON.stringify(state).length*2
-  if(bytes<=8*1024*1024){while(this.details.size&&(this.detailBytes+bytes>8*1024*1024||this.details.size>=8))this.dropDetail(this.details.keys().next().value);this.details.set(id,{state,bytes});this.detailBytes+=bytes}
-  return state
+  return this.cacheDetail(id,this.readRun(id,false))
  }
  upload(run,task,files){
   C.id(run);C.id(task)

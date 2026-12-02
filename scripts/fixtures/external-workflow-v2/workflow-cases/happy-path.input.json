@@ -1,0 +1,16 @@
+{
+  "testCaseId": "happy-path",
+  "requirement": "仅用于 SageAgent 工作流测试，不对应真实场景或真实项目。",
+  "projectId": "test-project-001",
+  "plan": {
+    "scenarioVersion": "2.0",
+    "scenario": {"name": "stub-test", "durationHours": 1, "sourceText": "测试输入"},
+    "keyPoints": [],
+    "forces": [],
+    "operations": []
+  },
+  "confirmedScenarioHash": "sha256:test-plan-hash",
+  "confirmedSourceTextHash": "sha256:test-source-hash",
+  "specId": "spec_test_001",
+  "runKey": "workflow-run-fixture-001"
+}

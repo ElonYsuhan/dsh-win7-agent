@@ -16,8 +16,9 @@ function bindings(raw,node,workflow){
  if(!object(source)||Object.keys(source).length>24)throw Error('输入映射最多24个字段')
  const result={}
  for(const [field,b]of Object.entries(source)){
-  if(!Schema.safe(field)||!object(b)||Object.keys(b).some(k=>!['nodeId','path'].includes(k))||typeof b.nodeId!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(b.nodeId)||b.nodeId===node.id||b.path!==undefined&&(typeof b.path!=='string'||b.path.length>200||b.path&&b.path.split('.').some(k=>!Schema.safe(k))))throw Error('输入字段映射无效')
+  if(!Schema.safe(field)||!object(b)||Object.keys(b).some(k=>!['nodeId','path'].includes(k))||typeof b.nodeId!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(b.nodeId)||b.nodeId===node.id||b.path!==undefined&&(typeof b.path!=='string'||b.path.length>200))throw Error('输入字段映射无效')
   if(workflow){const sourceNode=(workflow.nodes||[]).find(n=>n.id===b.nodeId),upstream=Interaction.reachable(workflow,node.id,true);if(!sourceNode||!upstream.includes(b.nodeId))throw Error('输入映射必须来自本流程上游节点')}
+  Schema.pathSegments(b.path||'')
   result[field]={nodeId:b.nodeId,path:b.path||''}
  }
  return result

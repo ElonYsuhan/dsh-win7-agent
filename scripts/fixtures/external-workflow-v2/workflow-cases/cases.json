@@ -1,0 +1,25 @@
+{
+  "cases": [
+    {"id":"happy-path","description":"REST freeze then Human approval then compile/build succeeds","mode":"success","expected":{"compileCalls":1,"buildCalls":1,"finalStatus":"succeeded"}},
+    {"id":"human-reject","description":"Rejected Human task must not continue to compile/build","mode":"success","expected":{"compileCalls":0,"buildCalls":0,"finalStatus":"cancelled-or-rejected"}},
+    {"id":"invalid-input","description":"External service returns structured validation failure","mode":"invalid-input","expected":{"finalStatus":"failed","successArtifact":false}},
+    {"id":"confirmation-required","description":"Compile rejects missing/mismatched confirmation hash","mode":"confirmation-required","expected":{"finalStatus":"blocked-or-failed","buildCalls":0}},
+    {"id":"partial-success","description":"Build writes but verification fails","mode":"partial-success","expected":{"finalStatus":"partial","renderedAsSuccess":false}},
+    {"id":"running","description":"Build returns an asynchronous task which must be polled","mode":"running","expected":{"finalStatus":"succeeded-after-polls","duplicateSubmit":false}},
+    {"id":"uncertain-write","description":"Connection outcome is uncertain after a possible external write","mode":"uncertain-write","expected":{"automaticNewOperationRetry":false,"requiresReconciliation":true}},
+    {"id":"revision-conflict","description":"External API returns a revision conflict","mode":"revision-conflict","expected":{"blindRetry":false,"conflictVisible":true}},
+    {"id":"malformed-json","description":"Service sends malformed JSON","mode":"malformed-json","expected":{"finalStatus":"failed","parseErrorVisible":true}},
+    {"id":"server-error","description":"Service returns a deterministic 503","mode":"server-error","expected":{"finalStatus":"failed","errorCode":"STUB_UNAVAILABLE"}},
+    {"id":"slow-response","description":"Service exceeds client timeout","mode":"slow-response","expected":{"timeoutVisible":true,"workflowNotSucceeded":true}},
+    {"id":"connection-drop","description":"Service drops the connection","mode":"connection-drop","expected":{"networkFailureVisible":true,"blindRetry":false}},
+    {"id":"duplicate-request","description":"Repeat the same request/idempotency key","mode":"duplicate-request","expected":{"newExternalOperation":false}}
+  ],
+  "chatHumanAssertions": [
+    "Waiting appears in the originating Chat.",
+    "Submitting approval continues the same runId.",
+    "Submitting rejection prevents downstream side-effect requests.",
+    "Expired or duplicate taskId is rejected.",
+    "Refresh/reconnect restores the authoritative waiting task."
+  ],
+  "note": "Scenario mode is selected by including testCaseId in the JSON request body. The stub does not implement SageAgent Chat or Human UI; those assertions require Electron browser tests."
+}

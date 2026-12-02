@@ -1,0 +1,6 @@
+{
+  "http_body": "{\"projects\":[{\"id\":\"1\",\"projectId\":\"p-1\",\"name\":\"Alpha\",\"updatedAt\":\"2026-11-20T07:00:00Z\"}]}",
+  "http_status": 200,
+  "start_project_id": "p-1",
+  "start_project_name": ""
+}

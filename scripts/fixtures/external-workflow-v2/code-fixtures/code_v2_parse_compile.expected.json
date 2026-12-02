@@ -1,0 +1,17 @@
+{
+  "status": "compiled",
+  "error_code": "",
+  "compile_id": "compile_1",
+  "spec_id": "spec_1",
+  "spec_hash": "h2",
+  "plan_hash": "h1",
+  "scenario_id": "scenario_1",
+  "source_text_hash": "",
+  "source_hash_basis": "",
+  "scenario_version": "",
+  "errors_json": "[]",
+  "operations_json": "{}",
+  "checks_json": "[]",
+  "warnings_json": "[]",
+  "error_message": ""
+}

@@ -243,6 +243,9 @@ function makeEl(tag) {
     scrollTo() {},
     get textContent() { return this._text },
     set textContent(v) { this._text = String(v); this.children = []; this.childNodes = [] },
+    /* 输入框的 innerText/textContent 必须指向同一份文字；真实 DOM 不是两套草稿。 */
+    get innerText() { return this.textContent },
+    set innerText(v) { this.textContent = v },
     /* innerHTML 读取必须真把子节点拼出来：app.js 里「思考过程」是用
        `content.innerHTML` 存进 session.processHtml 的，旧实现只回放曾经赋值的字符串，
        于是 appendChild 攒出来的内容在测试里恒为空串 —— 任何 processHtml 断言都是假绿。 */
@@ -274,6 +277,14 @@ function getEl(id) {
   'contextWindowTokens', 'contextAutoCompress', 'keepRecentMessages', 'requestTimeoutSeconds', 'themeLabel',
   'workspacePath', 'messages', 'messagesInner', 'input', 'composerAttachments',
   'dirBrowserModal'].forEach(getEl)
+
+// index.html has one composer action, whose icon switches between send and stop.
+const composerActionFixture = getEl('send')
+composerActionFixture.tagName = 'BUTTON'
+composerActionFixture.className = 'send-button'
+const composerIconFixture = makeEl('span')
+composerIconFixture.setAttribute('data-icon', 'send')
+composerActionFixture.appendChild(composerIconFixture)
 
 // Dynamic capability tabs delegate events through the real tab-list container.
 const capabilityTabs = makeEl('div'); capabilityTabs.className = 'capability-tabs'
@@ -885,7 +896,9 @@ const concurrencyStatic = {
     && appSrc.indexOf('sendMessage({ queued: next })') !== -1,
   /* 别的会话在跑不再藏发送按钮（多实例下本会话照发） */
   rendererSendNotBlocked: appSrc.indexOf("send.classList.toggle('hidden', running)") === -1
-    && appSrc.indexOf('send.disabled = false') !== -1,
+    && appSrc.indexOf('send.disabled = !hasDraft && !running') !== -1
+    && appSrc.indexOf("send.classList.toggle('stop', stopping)") !== -1
+    && htmlSrc.indexOf('id="stop"') === -1,
   /* 设置页能改并发上限（POOL_BUSY 的提示让用户来这里调） */
   settingsUiHasLimit: htmlSrc.indexOf('id="maxConcurrentRuns"') !== -1
     && appSrc.indexOf("byId('maxConcurrentRuns').value = settings.maxConcurrentRuns || 8") !== -1
@@ -931,8 +944,8 @@ const pageStatic = {
        中文文案不进静态守卫：注释里一提就自伤，文案回归交给下面的动态断言兜。 */
     && appSrc.indexOf('otherRunningCount') === -1
     && appSrc.indexOf('others === 0') === -1
-    /* 池满也**不**禁用发送（禁了像 bug）；照样 send.disabled = false */
-    && appSrc.indexOf('send.disabled = false') !== -1,
+    /* 池满仍允许有草稿时发送；空草稿且空闲才禁用同一个按钮。 */
+    && concurrencyStatic.rendererSendNotBlocked,
   /* 会话/偏好 storage 双写（会话记录跟端口解耦，2026-09-20）：
      加载 = 服务端优先、空 store 才用 localStorage（保存时自动迁移上去）；
      保存 = localStorage 照旧（同步兜底）+ in-flight 合并 PUT。
@@ -1612,7 +1625,9 @@ const checks = `
     htmlSrc.indexOf('data-settings-panel="environment"') === -1
       && htmlSrc.indexOf('data-settings-tab="environment"') === -1
       && /data-settings-panel="general"[^]{0,20000}id="taskServiceSettings"/.test(htmlSrc)
-      && /data-settings-panel="general"[^]{0,20000}id="agentServiceToggle"/.test(htmlSrc))
+      && /data-settings-panel="general"[^]{0,20000}id="agentServicePanel"/.test(htmlSrc)
+      && /id="agentServicePanel"[^]{0,500}id="agentServiceState"/.test(htmlSrc)
+      && htmlSrc.indexOf('id="agentServiceToggle"') === -1)
   /* 五点反馈（2026-10-17 19:45）：能力中心改名与排版 / 两处滚动 / 气泡不溢出 / 空状态按项目给建议 */
   ok('设置里的模块改叫「能力中心」', htmlSrc.indexOf('id="taskServiceSettings"') !== -1
     && htmlSrc.indexOf('\u6267\u884c\u73af\u5883') === -1)
@@ -1936,6 +1951,7 @@ const checks = `
 
   /* ⑤ 事件路由：别的会话的 finished 写回它自己，不碰当前会话的运行态 */
   sessionStore.project_a[1].messages = []
+  composerInputEl.innerText = ''
   state.runs = { s1: true, s2: true }
   applyRunState()
   await handleEvent({ type: 'finished', sessionId: 's2', messages: [{ role: 'user', content: '远端会话的消息' }], memory: null })
@@ -1945,9 +1961,9 @@ const checks = `
   ok('别的会话收尾后，本会话的「在跑」不受影响',
     state.runs.s1 === true && state.runs.s2 !== true && currentRunning() === true,
     JSON.stringify(state.runs))
-  ok('别的会话收尾不会把本会话的停止按钮收走',
-    document.getElementById('stop').className.indexOf('hidden') === -1,
-    document.getElementById('stop').className)
+  ok('别的会话收尾不会把本会话的单按钮停止状态收走',
+    document.getElementById('send').classList.contains('stop') && !document.getElementById('send').disabled,
+    document.getElementById('send').className)
   await handleEvent({ type: 'finished', sessionId: 's1', messages: [], memory: null })
   ok('本会话收尾后运行账本清空', currentRunning() === false, JSON.stringify(state.runs))
 
@@ -1956,9 +1972,9 @@ const checks = `
   window.__dshRunningSessions = []
   await selectSession('s1')
   await new Promise((resolve) => setTimeout(resolve, 0))
-  ok('切换会话把脏「在跑」纠正回来（发送按钮回来、停止按钮收走）',
+  ok('切换会话把脏「在跑」纠正回来（单按钮退出停止态，空草稿禁用发送）',
     currentRunning() === false && document.getElementById('send').className.indexOf('hidden') === -1
-      && document.getElementById('stop').className.indexOf('hidden') !== -1,
+      && !document.getElementById('send').classList.contains('stop') && document.getElementById('send').disabled,
     'runs=' + JSON.stringify(state.runs) + ' send=[' + document.getElementById('send').className + ']')
   state.runs = {}
   applyRunState()
@@ -2011,18 +2027,18 @@ const checks = `
 
   /* 动态：输入框上方那条提示**只在并发池满、且本会话发得出去时**才出现。
      别的会话在跑 = 正常并发（多实例池），不再提示、也不再挡发送；
-     本会话在跑才收起发送钮。 */
+     本会话运行时，有草稿优先发送，无草稿才显示停止。 */
   const hintEl = document.getElementById('composerRunHint')
   const sendEl = document.getElementById('send')
-  const stopEl = document.getElementById('stop')
+  composerInputEl.innerText = '并发发送草稿'
   state.currentSessionId = 's1'
   state.runLimit = 3
   state.runs = { session_other: true }
   applyRunState()
   ok('别的会话在跑、池没满：不提示（正常并发，提示了是噪音）+ 发送按钮留在原地',
     hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') === -1
-      && stopEl.className.indexOf('hidden') !== -1,
-    'hint=[' + hintEl.className + '] send=[' + sendEl.className + '] stop=[' + stopEl.className + ']')
+      && !sendEl.classList.contains('stop') && !sendEl.disabled,
+    'hint=[' + hintEl.className + '] send=[' + sendEl.className + ']')
   state.runs = { session_a: true, session_b: true, session_c: true }
   applyRunState()
   ok('并发池满（3/3）：提示条出来说实话「再发会被拒」（后端 503 不排队）',
@@ -2033,19 +2049,24 @@ const checks = `
     'hint=[' + hintEl.className + '] ' + hintEl.textContent)
   ok('池满也不禁用发送（禁了像 bug），本会话空闲照样能点',
     sendEl.className.indexOf('hidden') === -1 && sendEl.disabled === false
-      && stopEl.className.indexOf('hidden') !== -1,
+      && !sendEl.classList.contains('stop'),
     'send=[' + sendEl.className + '] disabled=' + sendEl.disabled)
   state.runs = { s1: true }
   applyRunState()
-  ok('只有本会话在跑：仍可发送后续消息或停止',
+  ok('本会话在跑且有草稿：单按钮优先发送后续消息',
     hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') === -1
-      && stopEl.className.indexOf('hidden') === -1,
+      && !sendEl.classList.contains('stop') && !sendEl.disabled && sendEl.title === '排队发送',
     'hint=[' + hintEl.className + '] send=[' + sendEl.className + ']')
+  composerInputEl.innerText = ''
+  applyRunState()
+  ok('本会话在跑且无草稿：同一按钮切换为可点击的停止图标',
+    sendEl.classList.contains('stop') && !sendEl.disabled && sendEl.title === '停止回复'
+      && sendEl.querySelector('[data-icon]').getAttribute('data-icon') === 'stop')
   state.runs = { s1: true, session_a: true, session_b: true }
   applyRunState()
   ok('池满但本会话自己也在跑：不提示「再发会被拒」（他按的是停止，这句不成立）',
     hintEl.className.indexOf('hidden') !== -1 && sendEl.className.indexOf('hidden') === -1
-      && stopEl.className.indexOf('hidden') === -1,
+      && sendEl.classList.contains('stop') && !sendEl.disabled,
     'hint=[' + hintEl.className + ']')
   state.runLimit = 0
   state.runs = { session_a: true, session_b: true, session_c: true, session_d: true }
@@ -2055,8 +2076,9 @@ const checks = `
   state.runLimit = 3
   state.runs = {}
   applyRunState()
-  ok('全都空闲：提示条收起、发送按钮回来', hintEl.className.indexOf('hidden') !== -1
-    && sendEl.className.indexOf('hidden') === -1 && stopEl.className.indexOf('hidden') !== -1)
+  ok('全都空闲且无草稿：提示条收起，单按钮为禁用的发送图标', hintEl.className.indexOf('hidden') !== -1
+    && sendEl.className.indexOf('hidden') === -1 && !sendEl.classList.contains('stop') && sendEl.disabled
+    && sendEl.querySelector('[data-icon]').getAttribute('data-icon') === 'send')
 
   /* ================= 会话/偏好 storage 双写（跟端口解耦） =================
      localStorage 按 origin（协议+主机+端口）隔离，端口一换就是新空间 ——
@@ -2687,22 +2709,24 @@ const checks = `
 
   state.currentSessionId = 's1'
   state.runs = { s1: true, s2: true }
+  composerInputEl.innerText = ''
+  clearComposerAttachments()
   applyRunState()
   window.__stopCalls = []
   window.__resetCalls = []
   updateThinking('取消前的思考记录')
   scheduleWaitingHint()
   const stoppedThinking = state.currentThinkingDetails
-  stopEl.click()
+  sendEl.click()
   await new Promise((resolve) => setTimeout(resolve, 0))
   ok('点停止把「当前会话」的 id 发下去（真实回调，不是源码断言）',
     window.__stopCalls.length === 1 && window.__stopCalls[0] === 's1',
     JSON.stringify(window.__stopCalls))
   ok('停本会话不会顺手动到并行的 s2（A 停止不影响 B）',
     state.runs.s1 !== true && state.runs.s2 === true, JSON.stringify(state.runs))
-  ok('停止后按钮回到「发送」态（只针对本会话）',
-    sendEl.className.indexOf('hidden') === -1 && stopEl.className.indexOf('hidden') !== -1,
-    'send=[' + sendEl.className + '] stop=[' + stopEl.className + ']')
+  ok('停止后同一按钮回到空草稿的禁用发送态（只针对本会话）',
+    sendEl.className.indexOf('hidden') === -1 && !sendEl.classList.contains('stop') && sendEl.disabled,
+    'send=[' + sendEl.className + ']')
 
   ok('点停止立即清理思考动画和等待定时器，保留过程内容',
     !stoppedThinking.classList.contains('thinking-active') && state.waitingTimer === null
@@ -2805,7 +2829,7 @@ const checks = `
   const runningFirstId = state.currentSessionId
   ok('首次直接聊天运行中可停止，账本使用自动会话 id',
     Boolean(runningFirstId) && currentRunning()
-      && stopEl.className.indexOf('hidden') === -1 && sendEl.className.indexOf('hidden') === -1,
+      && sendEl.classList.contains('stop') && !sendEl.disabled && sendEl.className.indexOf('hidden') === -1,
     'running=' + runningFirstId)
   finishFirstSend(true)
   await firstPending
@@ -3174,7 +3198,8 @@ const checks = `
     currentRunning() && streamBody() === null && findSessionById('reconnect-stream').processHtml.indexOf('done.txt') !== -1
       && findSessionById('reconnect-stream').processHtml.indexOf('自动重连') !== -1)
   ok('重连时状态提示可见且仍能停止',
-    document.getElementById('statusLine').textContent.indexOf('自动重连') !== -1 && !document.getElementById('stop').classList.contains('hidden'))
+    document.getElementById('statusLine').textContent.indexOf('自动重连') !== -1
+      && document.getElementById('send').classList.contains('stop') && !document.getElementById('send').disabled)
   await handleEvent({ type: 'assistant:delta', sessionId: 'reconnect-stream', requestId: 'turn:2:2', text: '新的回复' })
   ok('重连后的正文不拼接旧请求片段', streamBody() && streamBody().dataset.raw === '新的回复')
   await handleEvent({ type: 'assistant:retry', sessionId: 'reconnect-background', requestId: 'other:2:1', text: '后台自动重连' })

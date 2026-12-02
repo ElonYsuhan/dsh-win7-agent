@@ -1,0 +1,4 @@
+{
+  "body": "{\"scenarioId\":\"scenario_1\",\"scenarioHash\":\"h1\",\"sourceTextHash\":\"s1\",\"sourceHashBasis\":\"original_text\",\"scenarioVersion\":\"2.0\",\"plan\":{\"scenarioVersion\":\"2.0\"}}",
+  "status_code": 200
+}

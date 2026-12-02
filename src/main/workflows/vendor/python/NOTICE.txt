@@ -1,0 +1,19 @@
+CPython 3.8.10 Windows x64 embeddable distribution
+Source https://www.python.org/ftp/python/3.8.10/python-3.8.10-embed-amd64.zip
+Archive SHA-256 abbe314e9b41603dde0a823b76f5bbbe17b3de3e5ac4ef06b759da5466711271
+Official release-page MD5 3acb1d7d9bde5a79f840167b166bb633
+License and notices are preserved in win32-x64/LICENSE.txt.
+
+Python 3.8 is the official CPython line supporting Windows 7. It reached end of
+life on 2024-10-07 and receives no security fixes. This legacy payload must be
+enabled only for trusted workflow scripts. The Worker has the current user's
+OS permissions, with bounded process lifetime, output and memory. It is not an
+untrusted-code sandbox. No interpreter, pip package or script is downloaded at
+runtime. Product configuration declares the trusted script source and digest.
+
+Modern Windows startup and Node 16 execution tests are separate from Win7 SP1
+x64 target-machine acceptance. Win7 target-machine validation is not performed.
+
+Sources
+https://www.python.org/downloads/release/python-3810/
+https://docs.python.org/3/using/windows.html

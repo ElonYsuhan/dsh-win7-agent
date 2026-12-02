@@ -8,3 +8,5 @@ src/renderer/highlight.js text eol=lf
 # Vendored Cordis bytes are checked against their pinned upstream digest.
 src/main/runtime/vendor/cordis/** text eol=lf
 src/renderer/vendor/cordis/** text eol=lf
+# The embedded Python distribution is verified byte-for-byte against its manifest.
+src/main/workflows/vendor/python/win32-x64/** -text -whitespace

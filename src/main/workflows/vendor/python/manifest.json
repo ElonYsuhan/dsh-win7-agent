@@ -1,0 +1,178 @@
+{
+  "formatVersion": 1,
+  "implementation": "CPython",
+  "version": "3.8.10",
+  "target": "win32-x64",
+  "source": "https://www.python.org/ftp/python/3.8.10/python-3.8.10-embed-amd64.zip",
+  "archiveSha256": "abbe314e9b41603dde0a823b76f5bbbe17b3de3e5ac4ef06b759da5466711271",
+  "officialArchiveMd5": "3acb1d7d9bde5a79f840167b166bb633",
+  "license": "Python Software Foundation License Version 2",
+  "licenseFile": "win32-x64/LICENSE.txt",
+  "support": {
+    "windowsMinimum": "Windows 7 SP1 x64",
+    "win7MachineTest": "not performed",
+    "securityMaintenance": "Python 3.8 reached end of life on 2024-10-07"
+  },
+  "files": [
+    {
+      "path": "LICENSE.txt",
+      "size": 32628,
+      "sha256": "f830ec5b33c5ce41bf667d7fb4e395c5ee6fe20a108baebc99be565f0ef0907d"
+    },
+    {
+      "path": "_asyncio.pyd",
+      "size": 64688,
+      "sha256": "6e25aa5931f175b971dfd05aab7a24cef29edd8f4b524341c414d0577c07a200"
+    },
+    {
+      "path": "_bz2.pyd",
+      "size": 87216,
+      "sha256": "ce4ef8ed1e72c1d3a6082d500a17a009eb6e8ed15022bf3b68a22291858feced"
+    },
+    {
+      "path": "_ctypes.pyd",
+      "size": 127152,
+      "sha256": "820e840759eed12e19f3c485fd819b065b49d9dc704ae3599a63077416d63324"
+    },
+    {
+      "path": "_decimal.pyd",
+      "size": 268976,
+      "sha256": "30eea56a4d1dd78f9d65fcb6168ab189cfa8098c38aad47ee770756a056749ca"
+    },
+    {
+      "path": "_elementtree.pyd",
+      "size": 179888,
+      "sha256": "00d68d3879ab410601e7e8fb2348d4995cec2ee78b3a07ea59520d35f9953bb4"
+    },
+    {
+      "path": "_hashlib.pyd",
+      "size": 47280,
+      "sha256": "a30cf1a40e0b09610e34be187f1396ac5a44dcfb27bc7ff9b450d1318b694c1b"
+    },
+    {
+      "path": "_lzma.pyd",
+      "size": 163504,
+      "sha256": "9209ccc60115727b192bf7771551040ca6fdd50f9bf8c3d2eacbfd424e8245e4"
+    },
+    {
+      "path": "_msi.pyd",
+      "size": 40624,
+      "sha256": "52f3adf011b2e6da14e0ae5d13637d35f98951d0c0077d3b4a70ed514dc68b6b"
+    },
+    {
+      "path": "_multiprocessing.pyd",
+      "size": 30384,
+      "sha256": "54c28dcf2f2a72fc854f49c76fb021bbf2b53675fe5b5ed021c61efe9467197b"
+    },
+    {
+      "path": "_overlapped.pyd",
+      "size": 46768,
+      "sha256": "5f92c163b9fe6abb0f8b106a972f6a86f84271b2e32c67f95737387c85719837"
+    },
+    {
+      "path": "_queue.pyd",
+      "size": 29360,
+      "sha256": "67e4e888559ea2c62ff267b58d7a7e95c2ec361703b5aa232aa8b2a1f96a2051"
+    },
+    {
+      "path": "_socket.pyd",
+      "size": 80048,
+      "sha256": "87832a3b89e2ada8f704a8f066013660d591d9ce01ce901cc57a3b973f0858ba"
+    },
+    {
+      "path": "_sqlite3.pyd",
+      "size": 89264,
+      "sha256": "9ae23d679a929d47b252ce14c9b2763a2913bbf17b0f52a8fd4b47aba0def0a2"
+    },
+    {
+      "path": "_ssl.pyd",
+      "size": 155824,
+      "sha256": "0a721fc230eca278a69a2006e13dfa00e698274281378d4df35227e1f68ea3e0"
+    },
+    {
+      "path": "libcrypto-1_1.dll",
+      "size": 3406016,
+      "sha256": "296426e7ce11bc3d1cfa9f2aeb42f60c974da4af3b3efbeb0ba40e92e5299fdf"
+    },
+    {
+      "path": "libffi-7.dll",
+      "size": 32792,
+      "sha256": "f60dd9f2fcbd495674dfc1555effb710eb081fc7d4cae5fa58c438ab50405081"
+    },
+    {
+      "path": "libssl-1_1.dll",
+      "size": 690368,
+      "sha256": "fddd0da02dcd41786e9aa04ba17ba391ce39dae6b1f54cfa1e2bb55bc753fce9"
+    },
+    {
+      "path": "pyexpat.pyd",
+      "size": 192176,
+      "sha256": "5caf51f12406bdb980db1361fab79c51be8cac0a2a0071a083adf4d84f423e95"
+    },
+    {
+      "path": "python.cat",
+      "size": 549153,
+      "sha256": "ccc86f1982155098c04452427dc22b35c7fa5c377307e0a3a365a7472234a0e8"
+    },
+    {
+      "path": "python.exe",
+      "size": 101552,
+      "sha256": "5275c42f7359fa2c7ec473be3240e57d5ce5b9301a26bd2e98e89bb9db074581"
+    },
+    {
+      "path": "python3.dll",
+      "size": 59568,
+      "sha256": "074b06ae1d0a0b5c26f0ce097c91e2f24a5d38b279849115495fc40c6c10117e"
+    },
+    {
+      "path": "python38._pth",
+      "size": 79,
+      "sha256": "df1f2a305dea16f99a05fffe0cb5fabf453aae7ab8924f7bd6cc440719e2e966"
+    },
+    {
+      "path": "python38.dll",
+      "size": 4211376,
+      "sha256": "2f3e368f5bcc1dda5e951682008a509751e6395f7328fd0f02c4e1a11f67c128"
+    },
+    {
+      "path": "python38.zip",
+      "size": 2465341,
+      "sha256": "613e0d63b54ed995273eda446eb09e51066e486f1e72b94f1c338a83dca3a021"
+    },
+    {
+      "path": "pythonw.exe",
+      "size": 100016,
+      "sha256": "a409db42d754c311d19921fbbf458c1abadc5142330cdb7f3c6016e97fa1116d"
+    },
+    {
+      "path": "select.pyd",
+      "size": 27824,
+      "sha256": "fcc2e09a2355a5546922874fb4cac92ee00a33c0ed6adbc440d128d1e9f4ec28"
+    },
+    {
+      "path": "sqlite3.dll",
+      "size": 1504944,
+      "sha256": "53aa551e62267b887017a95fe14a610c2bb3b53c4be62ddc4dc3548df3720a68"
+    },
+    {
+      "path": "unicodedata.pyd",
+      "size": 1097904,
+      "sha256": "d8091e62c74e1b2b648086f778c3c41ce01f09661a75ea207d3fea2cf26a8762"
+    },
+    {
+      "path": "vcruntime140.dll",
+      "size": 96144,
+      "sha256": "92d50f7c4055718812cd3d823aa2821d6718eb55d2ab2bac55c2e47260c25a76"
+    },
+    {
+      "path": "vcruntime140_1.dll",
+      "size": 36752,
+      "sha256": "922124ba0821aa864a0261ed88bd25f8e40f94c24d00d389e23cd9ab2bfc6ba4"
+    },
+    {
+      "path": "winsound.pyd",
+      "size": 30384,
+      "sha256": "2ee475dc2325dd8e5784e799a98cb3cdd3f3e2ad808aae04d4efaf36e48b6c41"
+    }
+  ]
+}

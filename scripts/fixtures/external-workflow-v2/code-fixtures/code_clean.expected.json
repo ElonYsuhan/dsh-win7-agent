@@ -1,0 +1,4 @@
+{
+  "spec_json": "{\"project\": {\"name\": \"test\"}, \"entities\": [{\"key\": \"e1\", \"role\": \"radar\", \"lon\": 120, \"lat\": 30}], \"camera\": {\"lon\": 120, \"lat\": 30}}",
+  "llm_text": "{\"project\":{\"name\":\"test\"},\"entities\":[{\"key\":\"e1\",\"role\":\"radar\",\"lon\":120,\"lat\":30}],\"camera\":{\"lon\":120,\"lat\":30}}"
+}

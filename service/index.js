@@ -182,7 +182,7 @@ async function createService(options) {
     if (Object.keys(seed).length) settings.update(seed)
   }
   const assets = shared ? null : new AssetStore(path.join(home, 'assets'))
-  const plugins = shared ? options.plugins : new PluginHost({ settings, workspaceRoot: settings.data.workspacePath, serviceRepository: repo, serviceOnly: true, ...(config.licensingHome ? { licensing: { home: config.licensingHome } } : {}), corePlugins: {
+  const plugins = shared ? options.plugins : new PluginHost({ workflowConnectors: config.workflowConnectors, workflowCredentials: config.workflowCredentials, workflowPython: config.workflowPython, settings, workspaceRoot: settings.data.workspacePath, serviceRepository: repo, serviceOnly: true, ...(config.licensingHome ? { licensing: { home: config.licensingHome } } : {}), corePlugins: {
     'core/sessions': require('../src/main/service/memory-sessions'),
     'core/memory-store': { name: 'core/memory-store', apply() {} }
   } })
@@ -1320,7 +1320,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
             nodes: (workflow.nodes || []).map(node => ({ id: node.id, title: node.title, type: node.type }))
           })),
           runs: (list.runs || []).filter(run => run.serviceSessionId === id).slice(0, 50),
-          capabilities: workflowAgent.catalog(workflowSession(binding)), nodes: list.nodes.filter(node => !node.legacy && node.type !== 'rest').map(({ type, name }) => ({type, name}))
+          capabilities: workflowAgent.catalog(workflowSession(binding)), externalCapabilities: workflows.externalCapabilitiesFor(binding), nodes: list.nodes.filter(node => !node.legacy && (!['rest','rest_wait'].includes(node.type) || plugins.requireService('workflowConnectors').catalog(true).length)).map(({ type, name }) => ({type, name}))
         })
         return
       }
@@ -1352,7 +1352,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
         if (!input || typeof input.workflowId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(input.workflowId)) throw problem(400, 'WORKFLOW_ID_INVALID')
         if (input.confirmed !== true) throw problem(400, 'WORKFLOW_CONFIRM_REQUIRED')
         let run
-        try { run = workflows.runForSession({ id: input.workflowId, revision: input.revision, confirmed: true }, binding) }
+        try { run = workflows.runForSession({ id: input.workflowId, revision: input.revision, confirmed: true, inputs: input.inputs }, binding) }
         catch (error) { throw problem(400, error.message) }
         repo.event(id, { type: 'workflow:run', run: { runId: run.id, status: run.status, name: run.name } })
         repo.audit('workflow.started', { sessionId: id, userId: binding.userId, workflowId: input.workflowId, runId: run.id })

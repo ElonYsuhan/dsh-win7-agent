@@ -5,7 +5,8 @@
  // 创建入口收敛成一个分段按钮：主体直接新建流程，右侧下拉才展开另一种创建方式。
  const createEntry={host:$('workflowCreate'),main:$('workflowNew'),toggle:$('workflowCreateToggle'),menu:$('workflowCreateMenu')}
  let mapCollapsed=false,executionViewport=null,executionMapCleanup=()=>{}
- const labels={paused:'已暂停',pending:'等待执行',running:'执行中',waiting:'待人工处理',succeeded:'已结束',failed:'失败',cancelled:'已停止',interrupted:'已中断',skipped:'未执行'}
+ const labels={paused:'已暂停',pending:'等待执行',running:'执行中',waiting:'待人工处理',succeeded:'已结束',failed:'失败',cancelled:'已停止',interrupted:'已中断',skipped:'未执行',partial:'部分完成',uncertain:'结果待核对','business-failure':'业务失败'}
+ const NODE_CONFIG_FIELDS=['interaction','inputSchema','outputSchema','bindings','skills','agent','tool','deliverable','processing','branch','python','wait','ai','startContext','outcome']
  const FALLBACK_NODES=[
   {type:'input',name:'文本输入',description:'提供初始文本'},
   {type:'ai',name:'AI 处理',description:'调用当前配置的内网模型'},
@@ -19,7 +20,9 @@
   input:'提供流程的初始输入文本。',
   start:'流程起点，可填写初始文本或运行目标。',
   end:'流程终点，汇总上游内容并保存为实例产物。',
-  rest:'填写 HTTP/HTTPS 接口地址与方法；POST、PUT、PATCH 的节点内容为 JSON 请求体，支持 {{inputN}}，留空发送 {input}。当前不配置接口凭据；失败不自动重试。',
+  rest:'填写受控连接器和相对接口路径，或使用宿主允许的 HTTP/HTTPS 地址；请求体可从结构化字段绑定。写请求失败不自动重试。',
+  rest_wait:'查询已存在的外部任务，只执行 GET 状态查询；不会重复提交任务。',
+  python:'使用宿主已登记的离线 Python 脚本，通过结构化输入输出传递数据。',
   evaluate:'填写评估标准。使用当前模型给出依据、结论、风险和建议；不代替人工审批。',
   ai:'输入 AI 处理指令；默认自动附加上游输入，也可在指令中用 {{input}}、{{input1}}、{{input2}} 指定引用位置。',
   template:'使用 {{input}} 引用全部上游内容，或用 {{input1}}、{{input2}} 分别引用输入1、输入2端口。',
@@ -372,7 +375,7 @@ function drawNodeCard(n,ctx,size,selected,hovered){
   }catch(e){if(!controller.signal.aborted)body.textContent=e.message}
  }
  function executionState(step){return step&&step.status==='succeeded'?'done':step&&['running','waiting'].includes(step.status)?'active':step&&['failed','interrupted','cancelled'].includes(step.status)?'error':'pending'}
- function executionLabel(step){return step&&step.status==='waiting'?'执行中 · 待人工处理':step&&step.status==='succeeded'?'已结束':step&&['interrupted','cancelled'].includes(step.status)?labels[step.status]:step&&step.status==='skipped'?'未选择 · 已跳过':step&&step.status==='pending'?'待执行':labels[step&&step.status]||'待执行'}
+ function executionLabel(step){return step&&step.status==='waiting'?(step.waitKind==='external'?'执行中 · 等待外部任务':'执行中 · 待人工处理'):step&&step.status==='succeeded'?'已结束':step&&['interrupted','cancelled'].includes(step.status)?labels[step.status]:step&&step.status==='skipped'?'未选择 · 已跳过':step&&step.status==='pending'?'待执行':labels[step&&step.status]||'待执行'}
  // Execution cards are DOM elements, so they need their own viewport rather
  // than the editor's LiteGraph wheel handler. Keep only the current run's view.
  function attachExecutionViewport(scroll,stage,width,height,result,positions,nodeWidth){
@@ -472,7 +475,7 @@ function drawNodeCard(n,ctx,size,selected,hovered){
    }
    records.append(list);propertyContent.append(records)
   }
-  const task=node('section',undefined,'workflow-current-task'),waiting=result.steps.find(s=>s.status==='waiting'),waitingEntry=waiting&&result.workflow.nodes.find(n=>n.id===waiting.id)
+  const task=node('section',undefined,'workflow-current-task'),external=result.steps.find(s=>s.status==='waiting'&&s.waitKind==='external'),waiting=result.steps.find(s=>s.status==='waiting'&&s.waitKind!=='external'),waitingEntry=waiting&&result.workflow.nodes.find(n=>n.id===waiting.id)
   const taskHead=node('div',undefined,'workflow-task-heading'),taskTitle=node('div');taskTitle.append(node('h3',waiting?(waiting.id===runSelection?'当前待办':'当前待办 · '+waiting.title):'当前待办'))
   taskHead.append(taskTitle);task.append(taskHead)
 
@@ -481,13 +484,14 @@ function drawNodeCard(n,ctx,size,selected,hovered){
    const analyze=button('在会话中处理',()=>window.workflowChat.openRun(result));analyze.prepend(glyph('customize'));analyze.className='workflow-analyze-action';taskHead.append(analyze)
    if(waiting.id!==runSelection){const locate=button('',()=>{runSelection=waiting.id;pinnedSelection=false;detailSignature='';renderDetail()},'定位当前待办节点：'+waiting.title);locate.className='workflow-locate-action';locate.append(glyph('wf-fit'));taskTitle.classList.add('workflow-current-task-title');taskTitle.append(locate)}
    const taskActions=renderHumanForm(result,waitingEntry,waiting,task);if(taskActions)right.append(taskActions)
-  }else task.append(node('p',result.status==='running'?'系统正在自动处理，无需人工操作。':result.status==='pending'?'等待执行。':'此实例当前没有待办。','muted'))
+  }else task.append(node('p',external?'正在查询已有外部任务：'+external.title+'，无需人工操作。':result.status==='running'?'系统正在自动处理，无需人工操作。':result.status==='pending'?'等待执行。':'此实例当前没有待办。','muted'))
   if(step&&step.output)propertyContent.append(button('复制结果',()=>copyText(step.output)))
   workbenchBody.append(task,history);renderArtifacts(result,workbenchBody)
  }
  function filePayload(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve({name:file.name,data:String(reader.result).split(',')[1]||''});reader.onerror=()=>reject(Error('文件读取失败：'+file.name));reader.readAsDataURL(file)})}
 function buildHumanTask(options){
  const {entry,interaction,modes,schema,view,step,flowView,formId}=options
+ const terminate=interaction&&interaction.rejectAction==='terminate'
  const form=node('form'),inputLabel=node('label',undefined,'workflow-upload-field'),uploadHeading=node('span','附件'+(modes.includes('upload')?'（必填）':'（可选）'),'workflow-field-label'),zone=node('span',undefined,'workflow-upload-zone'),zoneText=node('span',undefined,'workflow-upload-copy'),files=node('input')
  form.id=formId
  files.type='file';files.multiple=true;files.required=modes.includes('upload')&&!((step&&step.returnFiles)||[]).length;files.setAttribute('aria-label','添加附件')
@@ -509,13 +513,13 @@ function buildHumanTask(options){
  let reviewReject=false
  const choice=()=>{if(interaction&&interaction.type==='review'&&reviewReject)return 'reject';const picked=decision.querySelector('input[name=workflowDecision]:checked');return picked?picked.value:''}
  let reason=null,reasonLabel=null
- if(modes.includes('approval'))for(const [value,title] of [['approve',interaction?'通过并继续':'通过'],['reject',interaction?'驳回并退回修改':'不通过']]){const row=node('label',undefined,'workflow-radio'),radio=node('input');radio.type='radio';radio.name='workflowDecision';radio.value=value;radio.required=true;if(interaction&&value==='approve')radio.checked=true;row.append(radio,document.createTextNode(title));if(value==='reject'&&interaction&&flowView&&!flowView.canReject){radio.disabled=true;row.title='没有可退回的上游人工办理环节';row.classList.add('is-disabled')}decision.append(row)}
+ if(modes.includes('approval'))for(const [value,title] of [['approve',interaction?'通过并继续':'通过'],['reject',interaction?terminate?'驳回并终止':'驳回并退回修改':'不通过']]){const row=node('label',undefined,'workflow-radio'),radio=node('input');radio.type='radio';radio.name='workflowDecision';radio.value=value;radio.required=true;if(interaction&&value==='approve')radio.checked=true;row.append(radio,document.createTextNode(title));if(value==='reject'&&interaction&&flowView&&!flowView.canReject){radio.disabled=true;row.title='没有可退回的上游人工办理环节';row.classList.add('is-disabled')}decision.append(row)}
  if(interaction&&['approve','review'].includes(interaction.type)){
   reasonLabel=node('label',undefined,'workflow-conclusion-field');reasonLabel.append(node('span','驳回原因（必填）','workflow-field-label'))
-  reason=node('textarea');reason.rows=4;reason.maxLength=16000;reason.placeholder='说明需要修改的内容与依据，退回后由上游办理环节重新提交…'
+  reason=node('textarea');reason.rows=4;reason.maxLength=16000;reason.placeholder=terminate?'说明终止原因…':'说明需要修改的内容与依据，退回后由上游办理环节重新提交…'
   reasonLabel.append(reason);reasonLabel.hidden=true;decision.append(reasonLabel)
   const target=flowView&&flowView.returnTargetTitle
-  decision.append(node('p',target?'驳回后退回「'+target+'」修改；原有处理记录与已交付的产物版本都会保留。':'没有可退回的上游人工办理环节，此节点只能通过。','muted'))
+  decision.append(node('p',terminate?'驳回后终止本实例，后续步骤不再执行。':target?'驳回后退回「'+target+'」修改；原有处理记录与已交付的产物版本都会保留。':'没有可退回的上游人工办理环节，此节点只能通过。','muted'))
  }
  if(interaction&&interaction.type==='review'){legend.textContent='退回修改';decision.hidden=true}
  const reviewed=node('input');reviewed.type='checkbox';reviewed.required=modes.includes('read')&&!interaction
@@ -525,16 +529,16 @@ function buildHumanTask(options){
  let readValues=null
  for(const block of view.blocks){
   if(block.type==='instructions'&&(block.text||(step&&step.waitReason)||entry.text)){const requirements=node('details',undefined,'workflow-task-requirements workflow-processing-block');requirements.open=true;requirements.append(node('summary',block.title||'处理要求'),node('p',block.text||(step&&step.waitReason)||entry.text||'请查看本步骤资料后继续。'));form.append(requirements)}
-  if(block.type==='reference'){const reference=node('section',undefined,'workflow-processing-block workflow-processing-reference');reference.append(node('h4',block.title||'参考资料'),node('pre',String(block.source==='partial'?(step&&step.partial)||'暂无中间结果':(step&&step.input)||'暂无上游输入')));form.append(reference)}
+  if(block.type==='reference'){const reference=node('section',undefined,'workflow-processing-block workflow-processing-reference');reference.append(node('h4',block.title||'参考资料'),node('pre',String(block.source==='partial'?(step&&step.partialData!==undefined?JSON.stringify(step.partialData,null,2):step&&step.partial)||'暂无中间结果':(step&&step.inputData!==undefined?JSON.stringify(step.inputData,null,2):step&&step.input)||'暂无上游输入')));form.append(reference)}
   if(block.type==='form'&&schema)readValues=window.workflowForms.render(form,schema,step?(step.partialData||step.inputData):undefined,block.title)
   if(block.type==='attachments'){uploadHeading.textContent=(block.title||'附件')+(modes.includes('upload')?'（必填）':'（可选）');form.append(attachmentBlock)}
   if(block.type==='conclusion'){conclusion.required=block.required!==false;label.firstChild.textContent=(block.title||(modes.includes('approval')?'审批意见':'处理结论'))+(conclusion.required?'（必填）':'（可选）');form.append(label)}
  }
  if(modes.includes('approval')||interaction&&interaction.type==='review'&&flowView&&flowView.canReject)form.append(decision)
  if(modes.includes('read')&&!interaction){const readLabel=node('label',undefined,'workflow-radio workflow-review-confirm');readLabel.append(reviewed,document.createTextNode('我已审阅资料和相关节点的执行记录'));form.append(readLabel)}
- const actions=node('div',undefined,'workflow-task-actions'),submitTitle=interaction?(interaction.type==='approve'?'通过并继续':interaction.type==='review'?'已审阅，继续':'完成并继续'):(step&&step.waitKind==='agent'?'补充并重新执行 Agent':view.blocks.some(b=>['form','attachments','conclusion'].includes(b.type))?'提交并继续':'确认并继续'),submit=node('button',submitTitle);submit.type='submit';submit.setAttribute('form',form.id);submit.append(glyph('chevron-right'));actions.append(node('span',interaction&&interaction.type==='approve'?'通过后进入下一步，驳回则退回修改':'确认后进入下一步','muted'),submit)
+ const actions=node('div',undefined,'workflow-task-actions'),submitTitle=interaction?(interaction.type==='approve'?'通过并继续':interaction.type==='review'?'已审阅，继续':'完成并继续'):(step&&step.waitKind==='agent'?'补充并重新执行 Agent':view.blocks.some(b=>['form','attachments','conclusion'].includes(b.type))?'提交并继续':'确认并继续'),submit=node('button',submitTitle);submit.type='submit';submit.setAttribute('form',form.id);submit.append(glyph('chevron-right'));actions.append(node('span',interaction&&interaction.type==='approve'?terminate?'通过后继续，驳回后终止':'通过后进入下一步，驳回则退回修改':'确认后进入下一步','muted'),submit)
  const fieldsBeforeDecision=Array.from(form.querySelectorAll('input,textarea,select')).filter(field=>!decision.contains(field)),initialDisabled=new Map(fieldsBeforeDecision.map(field=>[field,field.disabled]))
- const sync=()=>{const rejected=choice()==='reject';if(interaction&&interaction.type==='review')decision.hidden=!rejected;if(reasonLabel)reasonLabel.hidden=!rejected;if(reason)reason.required=rejected;for(const field of fieldsBeforeDecision)field.disabled=rejected||initialDisabled.get(field);submit.textContent=rejected?'驳回并退回':submitTitle;submit.append(glyph('chevron-right'))}
+ const sync=()=>{const rejected=choice()==='reject';if(interaction&&interaction.type==='review')decision.hidden=!rejected;if(reasonLabel)reasonLabel.hidden=!rejected;if(reason)reason.required=rejected;for(const field of fieldsBeforeDecision)field.disabled=rejected||initialDisabled.get(field);submit.textContent=rejected?terminate?'驳回并终止':'驳回并退回':submitTitle;submit.append(glyph('chevron-right'))}
  if(interaction&&modes.includes('approval'))for(const radio of decision.querySelectorAll('input[name=workflowDecision]'))radio.addEventListener('change',sync)
  if(interaction&&interaction.type==='review'&&flowView&&flowView.canReject){const reject=button('驳回',()=>{reviewReject=!reviewReject;reject.textContent=reviewReject?'取消驳回':'驳回';sync();if(reviewReject)reason.focus()});reject.className='workflow-review-reject';actions.insertBefore(reject,submit)}
  form.append(error)
@@ -776,7 +780,7 @@ function nextNodeId(type){
    }).join('\n'):type==='tool'?'未配置工具':'无工具，按节点指令处理')
    if(type==='tool'&&config?.arguments)add('调用参数',JSON.stringify(config.arguments,null,2))
   }
-  if(type==='rest'&&props.rest)add('HTTP 接口',(props.rest.method||'GET')+' '+props.rest.url)
+  if(['rest','rest_wait'].includes(type)&&props.rest)add('HTTP 接口',(props.rest.method||'GET')+' '+(props.rest.connectorId?props.rest.connectorId+' '+props.rest.path:props.rest.url||''))
   if(props.skills?.length){
    const skills=new Map((data.capabilities?.skills||[]).map(skill=>[skill.id,skill.name]))
    add('技能',props.skills.map(id=>skills.get(id)||id+' · 当前未启用').join('、'))
@@ -810,7 +814,7 @@ function nextNodeId(type){
   $('workflowNodeAdvanced').hidden=true
   $('workflowNodeDescriptionField').classList.toggle('hidden',human&&(!n.properties.description||n.properties.description===n.properties.text))
   $('workflowNodeDescriptionLabel').textContent='步骤说明'
-  $('workflowRestOptions').classList.toggle('hidden',!n||n.type!=='workflow/rest')
+  $('workflowRestOptions').classList.toggle('hidden',!n||n.type!=='workflow/rest'||!!n.properties.rest?.connectorId)
   $('workflowRestUrl').value=n&&n.properties.rest?n.properties.rest.url:''
   for(const radio of document.querySelectorAll('[name=workflowRestMethod]'))radio.checked=!!n&&radio.value===(n.properties.rest&&n.properties.rest.method||'GET')
   // 属性面板不直接露出补充内容，但要把内容渲染好，「节点执行设计 → 更多设置」会把它搬过去。
@@ -840,14 +844,17 @@ function nextNodeId(type){
   }
   const add=button('添加填写项',()=>{props.inputSchema=props.inputSchema||{type:'object',properties:{},required:[],additionalProperties:false};props.inputSchema.properties=props.inputSchema.properties||{};let index=1;while(props.inputSchema.properties['field_'+index])index++;props.inputSchema.properties['field_'+index]={type:'string',title:'填写项 '+index,maxLength:16000};change(c=>{if(!c.blocks.some(b=>b.type==='form'))c.blocks.push({type:'form',title:'处理表单'})});rerender()});add.disabled=Object.keys(props.inputSchema&&props.inputSchema.properties||{}).length>=24;group.append(add,node('p','新增项默认为文本；复杂字段可在「节点执行设计」中调整。','muted'));host.append(group)
  }
- async function startRun(flow){
+ async function startRun(flow,options={}){
   if(!flow)return null
   const latest=(await api('list')).workflows.find(item=>item.id===flow.id)
   if(!latest)throw Error('流程不存在')
   flow=latest
+  const schema=flow.nodes.find(n=>n.type==='start')?.inputSchema
+  let inputs=options.inputs
+  if(inputs===undefined&&schema){inputs=await window.workflowForms.request(schema,{},'启动 '+flow.name);if(inputs===null)return null}
   const agents=flow.nodes.filter(n=>['agent','tool'].includes(n.type))
   if(agents.length&&!await window.appDialogs.confirm('确认执行“'+flow.name+'”？\n\n'+agents.map(n=>n.title+'：'+(n.type==='tool'?n.tool.name:((n.agent&&n.agent.tools)||[]).join('、')||'无工具')+(n.type==='tool'?'；固定调用一次':'；最多'+(n.agent&&n.agent.maxSteps||6)+'轮、'+(n.agent&&n.agent.maxRequests||6)+'次模型请求、'+(n.agent&&n.agent.maxToolCalls||8)+'次工具调用')+'；超时'+Math.round((n.agent&&n.agent.timeoutMs||120000)/1000)+'秒；'+((n.type==='tool'?n.tool.permission:n.agent&&n.agent.permission)==='workspace'?'允许工作目录内修改':'只读')).join('\n')+'\n\n人工步骤会等待确认，Agent 内部不会请求人工授权。'))return null
-  return api('run',{id:flow.id,revision:flow.revision,confirmed:true})
+  return api('run',{id:flow.id,revision:flow.revision,confirmed:true,...(inputs===undefined?{}:{inputs})})
  }
  // 布局只重写坐标：分层排序、重心法降交叉交给纯函数模块，这里负责映射回 node.pos。
  // 环形依赖不再拒绝布局，改为把环上的节点接在最后一层之后。
@@ -876,6 +883,13 @@ const REJECT_COLOR='#d97706'
  function renderStructured(n){
   const host=$('workflowStructuredOptions');host.textContent='';if(!n)return
   const props=n.properties,type=n.type.split('/')[1]
+  const jsonConfig=(key,title)=>{const details=node('details'),label=node('label',title),text=node('textarea'),error=node('p',undefined,'workflow-error');details.append(node('summary',title));text.rows=5;text.maxLength=32000;text.value=props[key]===undefined?'':JSON.stringify(props[key],null,2);text.setAttribute('aria-label',title);error.setAttribute('role','alert');text.addEventListener('input',()=>{try{const value=text.value.trim()?JSON.parse(text.value):undefined;if(value===undefined)delete props[key];else props[key]=value;props.schemaErrors=props.schemaErrors||{};delete props.schemaErrors[key];error.textContent='';text.removeAttribute('aria-invalid');dirty=true}catch(_){props.schemaErrors=props.schemaErrors||{};props.schemaErrors[key]=true;text.setAttribute('aria-invalid','true');error.textContent='JSON 格式无效'}});label.append(text);details.append(label,error);host.append(details)}
+  if(type==='start'){const label=node('label',undefined,'workflow-radio'),check=node('input');check.type='checkbox';check.checked=!!props.startContext;check.addEventListener('change',()=>{props.startContext=check.checked;dirty=true});label.append(check,document.createTextNode('输出实例标识与启动参数'));host.append(label)}
+  if(type==='python')jsonConfig('python','离线脚本配置')
+  if(['ai','evaluate'].includes(type))jsonConfig('ai','模型输出与调用限额')
+  if(type==='rest_wait'||type==='rest'&&props.rest?.connectorId)jsonConfig('rest','受控 REST 连接器配置')
+  if(type==='rest_wait')jsonConfig('wait','外部任务查询策略')
+  if(['end','output'].includes(type)){const label=node('label','业务结果'),select=node('select');for(const [value,title]of [['','按执行结果'],['succeeded','成功'],['partial','部分完成'],['uncertain','结果待核对'],['failed','失败']]){const option=node('option',title);option.value=value;select.append(option)}select.value=props.outcome||'';select.setAttribute('aria-label','业务结果');select.addEventListener('change',()=>{if(select.value)props.outcome=select.value;else delete props.outcome;dirty=true});label.append(select);host.append(label)}
   if(['end','output'].includes(type)){
    const group=node('fieldset');group.append(node('legend','最终交付产物'))
    const spec=props.deliverable||(props.deliverable={format:'text',name:'',files:[]}),label=node('label','交付格式'),select=node('select');select.setAttribute('aria-label','交付格式')
@@ -1107,7 +1121,7 @@ function edit(flow){
    n.properties.humanKind=entry.humanKind||'review'
    n.properties.humanModes=humanModes(entry).slice()
    n.properties.rest=entry.rest||{url:'',method:'GET'}
-   for(const key of ['interaction','inputSchema','outputSchema','bindings','skills','agent','tool','deliverable','processing','branch'])if(entry[key]!==undefined)n.properties[key]=JSON.parse(JSON.stringify(entry[key]))
+   for(const key of NODE_CONFIG_FIELDS)if(entry[key]!==undefined)n.properties[key]=JSON.parse(JSON.stringify(entry[key]))
    if(Array.isArray(entry.inputs)){n.inputs=[];for(const port of entry.inputs)n.addInput(port.name,'text')}
    if(Array.isArray(entry.outputs)){n.outputs=[];for(const port of entry.outputs)n.addOutput(port.name,'text')}
    if(Array.isArray(entry.size))n.properties.cardSize=entry.size.slice(0,2).map(v=>Number(v)||0).map((v,i)=>Math.max(i?LiteGraph.NODE_TITLE_HEIGHT+36:200,Math.min(i?360:520,v||(i?66:280))))
@@ -1601,7 +1615,7 @@ function edit(flow){
  $('workflowName').addEventListener('input',()=>{dirty=true})
  function editorDefinition(){
    const ports=(n,input)=>{const list=n[input?'inputs':'outputs']||[];let count=0;for(let i=0;i<list.length;i++)if(portConnected(list[i],input))count=i+1;return list.slice(0,count).map(p=>({name:p.name,type:'text'}))}
-   const nodes=graph._nodes.map(n=>({...Object.fromEntries(['interaction','inputSchema','outputSchema','bindings','skills','agent','tool','deliverable','processing','branch'].filter(k=>n.properties[k]!==undefined&&!(k==='interaction'&&n.type!=='workflow/human')).map(k=>[k,n.properties[k]])),id:n.properties.workflowId||nextNodeId(n.type.split('/')[1]),type:n.type.split('/')[1],title:n.title,text:n.properties.text||'',description:n.properties.description||'',humanKind:n.properties.humanKind||'review',humanModes:humanModes(n.properties),rest:n.properties.rest||{url:'',method:'GET'},inputs:ports(n,true),outputs:ports(n,false),size:Array.from(n.size||[]),pos:Array.from(n.pos)}))
+   const nodes=graph._nodes.map(n=>({...Object.fromEntries(NODE_CONFIG_FIELDS.filter(k=>n.properties[k]!==undefined&&!(k==='interaction'&&n.type!=='workflow/human')).map(k=>[k,n.properties[k]])),id:n.properties.workflowId||nextNodeId(n.type.split('/')[1]),type:n.type.split('/')[1],title:n.title,text:n.properties.text||'',description:n.properties.description||'',humanKind:n.properties.humanKind||'review',humanModes:humanModes(n.properties),rest:n.properties.rest||{url:'',method:'GET'},inputs:ports(n,true),outputs:ports(n,false),size:Array.from(n.size||[]),pos:Array.from(n.pos)}))
    const byGraph=new Map(graph._nodes.map((n,i)=>[n.id,nodes[i].id])),known=new Set(nodes.map(n=>n.id))
    const edges=Object.values(graph.links).filter(Boolean).map(l=>{const properties=l.properties||{},kind=properties.kind==='reject'?'reject':null,rejectTo=kind?null:properties.rejectTo;return kind?{from:byGraph.get(l.origin_id),to:byGraph.get(l.target_id),kind}:{from:byGraph.get(l.origin_id),to:byGraph.get(l.target_id),slot:l.target_slot||0,outputSlot:l.origin_slot||0,...(rejectTo&&known.has(rejectTo)?{rejectTo}:{})}})
    const definition={...editing,editor:'canvas',name:$('workflowName').value,description:$('workflowDescription').value,materials:materialEditor.get(),nodes,edges}
@@ -1671,8 +1685,8 @@ $('workflowNodeTitle').addEventListener('input',()=>{if(selectedNode){selectedNo
  async function startDraft(id,options={}){
   if(!await confirmLeaveEditor())return
   const latest=await api('list'),flow=latest.workflows.find(w=>w.id===id);if(!flow)throw Error('流程不存在，请重新设计或选择已有流程')
-  if(options.inConversation){const existing=latest.runs.find(run=>(options.runIds||[]).includes(run.id)&&run.workflowId===id&&run.revision===flow.revision&&stoppable(run));if(existing)return existing}
-  const run=await startRun(flow);if(!run)return
+  if(options.inConversation&&options.inputs===undefined&&!flow.nodes.some(n=>n.type==='start'&&n.inputSchema)){const existing=latest.runs.find(run=>(options.runIds||[]).includes(run.id)&&run.workflowId===id&&run.revision===flow.revision&&stoppable(run));if(existing)return existing}
+  const run=await startRun(flow,options);if(!run)return
   if(options.inConversation)return run
   open();data=latest;filter=id;activeRun=run.id;runSelection='';pinnedSelection=false;detailSignature='';view('detail');await refresh()
   return run

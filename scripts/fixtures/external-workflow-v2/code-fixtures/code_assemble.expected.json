@@ -1,0 +1,3 @@
+{
+  "spec_json": "{\"specVersion\": \"1.0\", \"mode\": \"create\", \"project\": {\"name\": \"test\", \"description\": \"\"}, \"entities\": [{\"key\": \"e1\", \"role\": \"radar\", \"name\": \"radar-1\", \"resourceQuery\": \"\", \"category\": \"\", \"placement\": {\"lon\": 120, \"lat\": 30, \"alt\": 0}}], \"camera\": {\"lon\": 120, \"lat\": 30, \"alt\": 8000.0, \"heading\": 0, \"pitch\": -45}, \"acceptance\": {}}"
+}

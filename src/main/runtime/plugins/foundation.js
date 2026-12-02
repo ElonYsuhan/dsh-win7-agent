@@ -7,7 +7,7 @@ function foundation(options) {
     { name: 'core/contracts', apply(ctx) { ctx.provide('contracts', require('../../contracts')) } },
     { name: 'core/state', inject: ['contracts'], apply(ctx) { ctx.provide('state', require('../../state/session-state')) } },
     { name: 'core/flow', inject: ['contracts'], apply(ctx) { ctx.provide('flow', require('../../flow/turn-flow')) } },
-    { name: 'core/config', apply(ctx) { ctx.provide('agentConfig', options) } },
+    { name: 'core/config', apply(ctx) { ctx.provide('agentConfig', require('../../workflows/runtime-config').load(options)) } },
     { name: 'core/permissions', apply(ctx) { ctx.provide('permissions', require('../../agent/permission-policy')) } },
     {
       name: 'core/tools', inject: ['permissions', 'contracts', 'licensing'],

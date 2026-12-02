@@ -1,0 +1,4 @@
+{
+  "body": "{\"status\":\"compiled\",\"compileId\":\"compile_1\",\"specId\":\"spec_1\",\"specHash\":\"h2\",\"planHash\":\"h1\",\"scenarioId\":\"scenario_1\",\"operations\":{},\"checks\":[],\"warnings\":[],\"errors\":[]}",
+  "status_code": 200
+}

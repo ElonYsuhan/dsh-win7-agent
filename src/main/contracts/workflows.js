@@ -1,5 +1,5 @@
 'use strict'
-const Materials=require('./workflow-materials'),Branch=require('./workflow-branch')
+const Materials=require('./workflow-materials'),Branch=require('./workflow-branch'),Rest=require('./workflow-rest'),Python=require('./workflow-python')
 const Schema=require('./workflow-schema'),Agent=require('./workflow-agent'),Artifacts=require('./workflow-artifacts'),Processing=require('./workflow-processing'),Interaction=require('./workflow-interaction')
 const TYPES=Object.freeze([
  {type:'start',name:'开始',description:'定义流程起点与初始输入'},
@@ -8,6 +8,7 @@ const TYPES=Object.freeze([
  {type:'agent',name:'Agent 处理',description:'受限的多步工具执行，不在节点内等待人工'},
  {type:'tool',name:'工具调用',description:'固定调用一个已授权工具，不使用模型'},
  {type:'rest',name:'REST 接口',description:'调用 HTTP/HTTPS 外部接口，无自动重试'},
+ {type:'rest_wait',name:'等待外部任务',description:'持久化有界查询，重启后继续读取原任务'},
  {type:'condition',name:'条件分支',description:'按结构化字段判断，选择一条路径；未命中走默认分支'},
  {type:'merge',name:'分支汇合',description:'汇合一条已选路径，跳过未选分支；不是并行会签'},
  {type:'evaluate',name:'AI 评估',description:'按指定标准使用 AI 分析依据、结论与风险'},
@@ -44,16 +45,17 @@ function validate(raw,types=TYPES){
   const branch=n.type==='condition'?Branch.configuration(n.branch):undefined
   const inputs=ports(n.inputs,['input','start'].includes(n.type)?[]:['输入1','输入2']),outputs=ports(branch?[...branch.cases,branch.default].map(item=>item.name):n.outputs,['output','end'].includes(n.type)?[]:['文本'])
   if(['input','start'].includes(n.type)&&inputs.length||['output','end'].includes(n.type)&&outputs.length)throw Error('输入节点不能添加输入，保存结果节点不能添加输出')
-  const rest={url:String(n.rest&&n.rest.url||'').trim(),method:String(n.rest&&n.rest.method||'GET')}
-  if(n.type==='rest'){
-   let url;try{url=new URL(rest.url)}catch(_){throw Error('请填写有效的 REST 接口地址')}
-   if(!['http:','https:'].includes(url.protocol)||url.username||url.password||rest.url.length>2000)throw Error('REST 仅支持不含凭据的 HTTP/HTTPS 地址')
-   if(!['GET','POST','PUT','PATCH','DELETE'].includes(rest.method))throw Error('REST 请求方法无效')
-  }
+  const rest=n.type==='rest'||n.type==='rest_wait'?Rest.configuration(n.rest):{url:'',method:'GET'}
+  if(n.type==='rest_wait'&&(!('connectorId' in rest)||!rest.connectorId||rest.method!=='GET'||!n.wait))throw Error('等待节点需要受控 GET 连接器和等待规则')
+  if(n.wait&&n.type!=='rest_wait')throw Error('等待规则只能用于外部等待节点')
+  if(n.ai&&n.type!=='ai')throw Error('AI配置只能用于AI节点')
   const tool=n.tool||{name:'',arguments:{},permission:'readonly'};if(n.type==='tool'&&(!tool||typeof tool.name!=='string'||!/^[-A-Za-z0-9_]{1,80}$/.test(tool.name)||!tool.arguments||typeof tool.arguments!=='object'||Array.isArray(tool.arguments)||JSON.stringify(tool.arguments).length>16000||!['readonly','workspace','full'].includes(tool.permission||'readonly')))throw Error('请配置工具名称、JSON 参数和权限');
-  const inputSchema=Schema.schema(n.inputSchema),outputSchema=Schema.schema(n.outputSchema),skills=Agent.strings(n.skills||[],4),agent=Agent.configuration(n.agent);if(inputSchema&&inputSchema.type!=='object')throw Error('节点输入 Schema 根类型必须为 object');const bindings=n.bindings||{};if(!bindings||typeof bindings!=='object'||Array.isArray(bindings)||Object.keys(bindings).length>24)throw Error('输入映射无效');for(const [field,b]of Object.entries(bindings))if(!Schema.safe(field)||!b||typeof b!=='object'||typeof b.nodeId!=='string'||b.path!==undefined&&typeof b.path!=='string'||String(b.path||'').length>200||b.path&&b.path.split('.').some(k=>!Schema.safe(k)))throw Error('输入字段映射无效');
+  const inputSchema=Schema.schema(n.inputSchema),outputSchema=Schema.schema(n.outputSchema),skills=Agent.strings(n.skills||[],4),agent=Agent.configuration(n.agent);if(inputSchema&&inputSchema.type!=='object')throw Error('节点输入 Schema 根类型必须为 object');const bindings=n.bindings||{};if(!bindings||typeof bindings!=='object'||Array.isArray(bindings)||Object.keys(bindings).length>24)throw Error('输入映射无效');for(const [field,b]of Object.entries(bindings))if(!Schema.safe(field)||!b||typeof b!=='object'||typeof b.nodeId!=='string'||b.path!==undefined&&typeof b.path!=='string'||String(b.path||'').length>200)throw Error('输入字段映射无效');
+  for(const b of Object.values(bindings))Schema.pathSegments(b.path||'')
+  const python=n.type==='python'?Python.configuration(n.python):undefined
+  const outcome=n.outcome; if(outcome!==undefined&&(!['end','output'].includes(n.type)||!['succeeded','failed','partial','uncertain','cancelled'].includes(outcome)))throw Error('结束节点的业务状态无效')
   if(branch)for(const rule of branch.cases)if(!Object.prototype.hasOwnProperty.call(bindings,rule.field))throw Error('条件字段需要绑定真实上游数据：'+rule.field)
-  return {...(branch?{branch}:{}),interaction:n.type==='human'?Interaction.configuration(n.interaction):undefined,processing:n.type==='human'&&n.processing!==undefined?Processing.view({...n,inputSchema}):undefined,deliverable:['end','output'].includes(n.type)?Artifacts.declaration(n.deliverable):undefined,tool:{name:String(tool.name||''),arguments:tool.arguments||{},permission:tool.permission||'readonly'},inputSchema,outputSchema,bindings:JSON.parse(JSON.stringify(bindings)),skills,agent,id:key,type:n.type,rest,title:String(n.title||((types||TYPES).find(t=>t.type===n.type)||{name:n.type}).name).slice(0,120),text,description:String(n.description||'').slice(0,2000),humanKind:modes[0],humanModes:modes,inputs,outputs,size:Array.isArray(n.size)?[Math.min(520,Math.max(200,Number(n.size[0])||280)),Math.min(360,Math.max(36,Number(n.size[1])||66))]:undefined,pos:Array.isArray(n.pos)?n.pos.slice(0,2).map(v=>Number.isFinite(v)?v:0):[0,0]}
+  return {...(n.startContext===true&&n.type==='start'?{startContext:true}:{}),...(n.wait?{wait:require('./workflow-wait').configuration(n.wait)}:{}),...(python?{python}:{}),...(outcome?{outcome}:{}),...(n.ai?{ai:require('./workflow-ai').configuration(n.ai)}:{}),...(branch?{branch}:{}),interaction:n.type==='human'?Interaction.configuration(n.interaction):undefined,processing:n.type==='human'&&n.processing!==undefined?Processing.view({...n,inputSchema}):undefined,deliverable:['end','output'].includes(n.type)?Artifacts.declaration(n.deliverable):undefined,tool:{name:String(tool.name||''),arguments:tool.arguments||{},permission:tool.permission||'readonly'},inputSchema,outputSchema,bindings:JSON.parse(JSON.stringify(bindings)),skills,agent,id:key,type:n.type,rest,title:String(n.title||((types||TYPES).find(t=>t.type===n.type)||{name:n.type}).name).slice(0,120),text,description:String(n.description||'').slice(0,2000),humanKind:modes[0],humanModes:modes,inputs,outputs,size:Array.isArray(n.size)?[Math.min(520,Math.max(200,Number(n.size[0])||280)),Math.min(360,Math.max(36,Number(n.size[1])||66))]:undefined,pos:Array.isArray(n.pos)?n.pos.slice(0,2).map(v=>Number.isFinite(v)?v:0):[0,0]}
  })
  if(nodes.reduce((sum,n)=>sum+n.text.length+(n.processing?JSON.stringify(n.processing).length:0),0)>128000)throw Error('流程参数总量超过128000字')
  const allEdges=raw.edges.map(e=>{

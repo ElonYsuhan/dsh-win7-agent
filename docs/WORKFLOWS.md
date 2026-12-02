@@ -1,5 +1,35 @@
 # 工作流（首版）
 
+## 外部 V2 工作流（2026-11-30）
+
+仍由 `core/workflows` 单一执行。契约与纯策略定义有界 JSON，`workflow-state` 保存人工确认、查询等待和结果事实，`workflow-connectors`、`workflow-python` 分别承担网络和进程副作用。桌面 Chat 与远程 AgentPanel 投影同一实例，不另建执行循环。
+
+- 启动 `inputs` 按 Start 的 `inputSchema` 校验；`startContext:true` 输出 `{inputs,run:{id}}`，否则输出原输入，旧无输入流程保留文本行为。绑定支持 `items[0].name`、嵌套对象、数组和顶层 `null`。
+- REST 使用 `rest:{connectorId,path,method,bodyField?}`，`bodyField` 引用绑定的对象或 JSON 字符串，只编码一次。返回 `{httpStatus,headers,body,rawText,error,meta}`；同时判断 HTTP 和业务状态。旧桌面 URL 模式兼容；远程仅允许显式开放的连接器。
+- `python:{version:1,scriptId,entrypoint?,callMode?,limits?}` 只执行可信配置中匹配的脚本，默认 `main(**inputs)`，也支持 `main(inputs)`。模型和流程定义不能自行开启脚本或提升权限。Python 可访问当前用户的文件、网络和进程，是可信代码能力，不是不可信沙箱。
+- `ai:{version:1,model?:{providerId,model},temperature?,maxTokens,timeoutMs,rawText}` 配置单节点模型；仅可选择产品已配置模型，未指定时用当前模型。节点配置固定到实例，连接变化时拒绝继续。`rawText:true` 可把原始文本交给后续 Python 清洗。
+- 人工节点 `interaction.rejectAction:"terminate"` 使驳回结束原实例；通过继续同一 `runId`，重复/过期 `taskId` 拒绝。示例冻结标识与双摘要从上游只读结果绑定，不由表单重填。
+- `rest_wait` 只允许 GET，配 `wait:{version:1,statusPath,pending,intervalMs,timeoutMs,maxQueries}`。等待保存原任务输入、计数和下次查询时间，释放执行容量；重启继续查原任务，HTTP 错误不能伪装完成。不重复保存完整 pending 响应，详情缓存最多8个/8MiB，不自动换操作 ID 重发写请求。
+- End 的 `outcome` 支持 `succeeded/failed/partial/uncertain/cancelled`。示例只有外部验证通过才成功。写请求发出后断网、超时或取消仍可能已发生副作用；先核对原任务，显式重试外部步骤仍须确认。
+
+可信配置放在 `settings.json` 同目录的 `workflow-runtime.json`，启动时读取一次，修改后重启 Agent。只允许 `version:1`、`workflowConnectors`、`workflowCredentials`、`workflowPython`；桌面和独立 Service 共用入口，产品组装显式传入的同名配置优先。连接器限定地址、路径、方法、大小、超时和可选 GET 重试，不跟随重定向。凭据通过既有 `secretProtection.protect` 生成的加密记录引用，不放入流程、URL 或模型输入。目录只公开允许路径/方法及脚本 ID/摘要。
+
+`examples/workflows/external-v2.js` 导出 `createWorkflow()` 与 `trustedConfig(gatewayOrigin)`，后者加载已审阅脚本并计算摘要。管理员可用 Node 将前者序列化，通过既有流程导入入口导入；将 `{version:1,...trustedConfig(origin)}` 写入上述配置文件。示例不含真实凭据。编辑器保存保留 `python/ai/wait/startContext/outcome`，聊天启动按需读最新定义和表单。
+
+从仓库根目录执行 `node examples/workflows/external-v2.js > external-v2.workflow.json` 可生成导入文件；`node examples/workflows/external-v2.js --runtime http://你的Gateway地址 > workflow-runtime.json` 生成对应可信配置，审阅后放到 settings.json 同目录。它只生成文件，不发业务请求、不安装或自动启用远端服务。
+
+离线组件固定为 CPython 3.8.10 Windows x64 嵌入版；来源、原包 SHA256、逐文件摘要和 PSF 许可在 `src/main/workflows/vendor/python`。构建机准备脚本只解包预先取得的固定归档；产品启动不下载、不使用系统 Python。默认单次15秒、输出400000字节、日志8192字节、内存256MiB、全局2个/每实例1个进程；Windows Job Object 管理进程树，取消、崩溃和关闭均释放。该 Python 版本已停止安全维护；Win7 SP1 x64 **尚未实机验收**，其他操作系统当前明确不可用。
+
+正式桌面构建将自研 Worker 转为模块资源，纳入既有签名与加密加载流水线，移除明文 Worker 文件；子进程执行同一内容，摘要及协议保持不变，不在目标机编译或下载。Python 原版运行时及许可不修改。
+
+验证命令：`npm run check:node16 -- workflow-python-smoke workflow-rest-smoke workflow-external-v2-smoke`。Python 默认执行8套原始黄金样例和生命周期/错误/限额；REST 覆盖五种方法、限制、凭据脱敏、错误、超时和无写重试；V2 使用真实 Worker、HTTP 与同一 Cordis 引擎跑13用例，额外覆盖空值、查询错误、等待日志和配置读取。两端 UI 验收与兼容性状态另见本轮验证记录。
+
+来源包缺少原始 Dify YAML、完整模型提示和生产 Gateway；示例按所给摘要和8个脚本重建，`code_assemble` 因原图位置不明仅作黄金回归。测试模型返回确定结果，Gateway stub 不连真实项目。隔离测试通过证明承载链路，不能代替生产服务、真实模型和 Win7 实机验收。
+
+本轮实际验证状态：完整 check 通过，内嵌 Node16 全部81组检查通过；实际安装包解出的受保护代码通过 Python 8套黄金样例、生命周期检查和13个外部V2用例及补充边界用例。Windows 安装器隔离进程与权限检查通过。桌面页面与远程面板在 Chrome156 默认沙箱下联调并核对深浅主题截图；Electron22 renderer 在当前执行环境报 launch-failed:18，Win7 实机及生产 Gateway/真实模型尚未验收。Windows x64 全量安装包已发布到 release/desktop/Agent-win-x64/Agent.exe，Low 文件标记经 Windows 授权会话修复并由原有发布检查确认 Medium；修复前后程序字节与 SHA256 一致。完整日志、截图和安装包清单集中在 release/validation/external-workflow-v2。未更新或停止用户当前安装和服务。
+
+## 既有功能与历史记录
+
 工作流是独立业务模块，入口位于侧栏能力中心下方。列表以卡片管理流程，支持创建、编辑、删除、执行以及查看执行实例。实例可按名称、编号、状态、步骤及时间检索，详情展示步骤状态、输出、错误和产物引用。删除流程保留其历史实例。
 
 列表卡片按“要不要人管”排序：待人工处理 → 运行中 → 有执行记录（近的在前）→ 从未运行；待处理卡片带主色左边条与浅底，扫一眼就能定位。每张卡只保留三行信息：标题与状态徽标（版本号弱化为灰字）、一段节点流水、规模与最近活动。节点流水在宽度不足时少显示一步并用 `+N` 计数，不把节点名压成一个字；文字最多显示一行并按像素省略。规模行只写“N 个节点”与待处理／执行次数，不再重复状态文案；右侧是最新实例的相对时间（悬停给绝对时间），从未运行则写“从未运行”。执行是唯一的带文字主按钮，删除只在卡片悬停或键盘聚焦时出现，避免误删。

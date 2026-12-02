@@ -1,0 +1,54 @@
+{
+  "source": "scripts/sync_dify_workflow.py",
+  "workflowVersion": "v2",
+  "scripts": [
+    {
+      "id": "code_project",
+      "source": "code_project.py",
+      "input": "code_project.input.json",
+      "expected": "code_project.expected.json"
+    },
+    {
+      "id": "code_clean",
+      "source": "code_clean.py",
+      "input": "code_clean.input.json",
+      "expected": "code_clean.expected.json"
+    },
+    {
+      "id": "code_assemble",
+      "source": "code_assemble.py",
+      "input": "code_assemble.input.json",
+      "expected": "code_assemble.expected.json"
+    },
+    {
+      "id": "code_v2_freeze_body",
+      "source": "code_v2_freeze_body.py",
+      "input": "code_v2_freeze_body.input.json",
+      "expected": "code_v2_freeze_body.expected.json"
+    },
+    {
+      "id": "code_v2_parse_freeze",
+      "source": "code_v2_parse_freeze.py",
+      "input": "code_v2_parse_freeze.input.json",
+      "expected": "code_v2_parse_freeze.expected.json"
+    },
+    {
+      "id": "code_v2_compile_body",
+      "source": "code_v2_compile_body.py",
+      "input": "code_v2_compile_body.input.json",
+      "expected": "code_v2_compile_body.expected.json"
+    },
+    {
+      "id": "code_v2_parse_compile",
+      "source": "code_v2_parse_compile.py",
+      "input": "code_v2_parse_compile.input.json",
+      "expected": "code_v2_parse_compile.expected.json"
+    },
+    {
+      "id": "code_v2_build_body",
+      "source": "code_v2_build_body.py",
+      "input": "code_v2_build_body.input.json",
+      "expected": "code_v2_build_body.expected.json"
+    }
+  ]
+}

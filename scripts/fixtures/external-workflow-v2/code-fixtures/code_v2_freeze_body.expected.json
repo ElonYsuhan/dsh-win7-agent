@@ -1,0 +1,3 @@
+{
+  "body_json": "{\"freezeKey\": \"rk-v2\", \"plan\": {\"scenarioVersion\": \"2.0\", \"scenario\": {\"name\": \"x\", \"durationHours\": 1, \"sourceText\": \"x\"}}, \"sourceText\": \"原始简报\", \"includePlan\": true}"
+}

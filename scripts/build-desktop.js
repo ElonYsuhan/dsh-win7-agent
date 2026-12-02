@@ -388,6 +388,14 @@ function fillAppDir(appDir, mark, targetKey) {
 
   // agent 实现 + Web 界面
   copyDir(path.join(ROOT, 'src'), path.join(appDir, 'src'))
+  // Keep the first-party Python worker inside the existing signed/encrypted
+  // CommonJS protection pipeline; target machines need no compilation step.
+  const pythonWorker = path.join(appDir, 'src/main/workflows/python-worker.py')
+  if (fs.existsSync(pythonWorker)) {
+    fs.writeFileSync(path.join(appDir, 'src/main/workflows/python-worker-source.js'),
+      "'use strict'\nmodule.exports=" + JSON.stringify(fs.readFileSync(pythonWorker, 'utf8')) + '\n')
+    fs.unlinkSync(pythonWorker)
+  }
   const nativeDir = path.join(appDir, 'src/main/knowledge/vendor/sqlite')
   const nativeName = { 'mac-arm64': 'darwin-arm64', 'mac-x64': 'darwin-x64', 'win-x64': 'win32-x64.exe', 'linux-x64': 'linux-x64', 'linux-arm64': 'linux-arm64' }[targetKey]
   const nativeManifest = JSON.parse(fs.readFileSync(path.join(nativeDir, 'manifest.json'), 'utf8'))

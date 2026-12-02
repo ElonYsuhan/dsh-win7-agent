@@ -1,0 +1,7 @@
+{
+  "testCaseId": "uncertain-write",
+  "projectId": "test-project-001",
+  "specId": "spec_test_001",
+  "runKey": "workflow-run-uncertain-001",
+  "note": "Stub persists a simulated uncertain result. Caller must not mint a new operation key or blindly retry."
+}
