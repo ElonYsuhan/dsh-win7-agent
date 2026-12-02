@@ -73,6 +73,79 @@ function uiNode(tag, className, text) {
   return node
 }
 
+function workflowFields(host, schema, value, prefix = '') {
+  if (schema.type === 'object') {
+    const readers = []
+    for (const [key, field] of Object.entries(schema.properties || {})) {
+      const wrap = uiNode(field.type === 'object' ? 'fieldset' : 'label', 'panel-workflow-field')
+      wrap.append(uiNode(field.type === 'object' ? 'legend' : 'span', 'panel-workflow-field-label', field.title || key))
+      const path = prefix ? prefix + '.' + key : key
+      const required = (schema.required || []).includes(key)
+      const initial = value && value[key]
+      const read = workflowFields(wrap, field, initial, path)
+      readers.push(() => {
+        const result = read()
+        if (required && result === undefined) throw Error('请填写 ' + (field.title || path))
+        return [key, result]
+      })
+      host.append(wrap)
+    }
+    return () => Object.fromEntries(readers.map(read => read()).filter(([, entry]) => entry !== undefined))
+  }
+  if (schema.type === 'null') {
+    host.append(uiNode('span', 'panel-workflow-meta', 'null'))
+    return () => null
+  }
+  let control, read
+  if (schema.enum || schema.type === 'boolean') {
+    control = uiNode('select', 'panel-ui-select')
+    const empty = uiNode('option', undefined, '请选择')
+    empty.value = ''
+    control.append(empty)
+    for (const entry of schema.enum || [true, false]) {
+      const option = uiNode('option', undefined, typeof entry === 'boolean' ? entry ? '是' : '否' : String(entry))
+      option.value = JSON.stringify(entry)
+      control.append(option)
+    }
+    if (value !== undefined) control.value = JSON.stringify(value)
+    read = () => control.value === '' ? undefined : JSON.parse(control.value)
+  } else if (['number', 'integer'].includes(schema.type)) {
+    control = uiNode('input', 'panel-ui-input')
+    control.type = 'number'
+    control.step = schema.type === 'integer' ? '1' : 'any'
+    if (schema.minimum !== undefined) control.min = schema.minimum
+    if (schema.maximum !== undefined) control.max = schema.maximum
+    if (value !== undefined) control.value = value
+    read = () => control.value === '' ? undefined : Number(control.value)
+  } else {
+    control = uiNode('textarea', 'panel-ui-input')
+    control.rows = schema.type === 'array' ? 3 : 2
+    control.maxLength = schema.type === 'array' ? 64000 : schema.maxLength || 16000
+    if (Number.isInteger(schema.minLength)) control.minLength = schema.minLength
+    if (value !== undefined) control.value = schema.type === 'array' ? JSON.stringify(value, null, 2) : String(value)
+    read = () => {
+      if (!control.value) return undefined
+      if (schema.type !== 'array') return control.value
+      let result
+      try { result = JSON.parse(control.value) } catch (_) { throw Error('数组字段需要合法 JSON') }
+      if (!Array.isArray(result)) throw Error('数组字段需要 JSON 数组')
+      return result
+    }
+  }
+  control.dataset.schemaField = prefix
+  host.append(control)
+  if (schema.description) host.append(uiNode('small', 'panel-workflow-meta', schema.description))
+  return () => {
+    if (!control.reportValidity()) throw Error('请检查 ' + (schema.title || prefix))
+    return read()
+  }
+}
+
+function workflowResultText(step) {
+  if (step.data !== undefined) return JSON.stringify(step.data, null, 2).slice(0, 64000)
+  return String(step.error || step.output || '').slice(0, 64000)
+}
+
 function uiSvg(tag, attributes) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
   for (const [key, value] of Object.entries(attributes || {})) node.setAttribute(key, String(value))
@@ -647,6 +720,7 @@ class AgentPanelElement extends HTMLElement {
       this._setError('')
       this._renderStatus()
       this._attachHostConnector()
+      this._restoreWorkflowRuns().catch(error => this._setError(this._message(error)))
       this._emit('ready', { sessionId: this._sessionId, epoch: this._epoch })
       this._schedulePoll()
       this._loadModelSettings().catch(() => {})
@@ -1657,27 +1731,60 @@ class AgentPanelElement extends HTMLElement {
     this._openWorkflowRun(started.runId, { name: started.name || '工作流' })
   }
 
+  async _restoreWorkflowRuns() {
+    const sessionId = this._sessionId
+    const catalog = await this._request('/workflows')
+    if (sessionId !== this._sessionId || this._destroyed) return
+    for (const run of (catalog.runs || []).slice(0, 50).reverse()) {
+      this._workflowStarted({ ...run, runId: run.id || run.runId })
+    }
+  }
+
   async _confirmWorkflowStart(button, workflow) {
     if (button.dataset.confirm !== '1') {
       const sessionId = this._sessionId
       button.disabled = true
       try {
-        const catalog = await this._request('/workflows')
+        const result = await this._request('/workflows/drafts/' + encodeURIComponent(workflow.id))
         if (sessionId !== this._sessionId || !button.isConnected) return
-        const latest = catalog.workflows.find(item => item.id === workflow.id)
+        const latest = result.definition
         if (!latest) throw fail('流程不存在，请重新选择。')
         button.dataset.revision = String(latest.revision)
+        button._workflow = latest
+        if (button._inputForm) button._inputForm.remove()
+        button._readInputs = undefined
+        const schema = latest.nodes?.find(node => node.type === 'start')?.inputSchema
+        if (schema) {
+          const fields = uiNode('section', 'panel-workflow-fields')
+          fields.setAttribute('aria-label', '流程输入')
+          button._readInputs = workflowFields(fields, schema, {})
+          button._inputForm = fields
+          button.closest('.panel-workflow-suggest').append(fields)
+        }
         button.textContent = '确认启动 v' + latest.revision
       } catch (error) {
         this._setError(this._message(error))
         return
       } finally { button.disabled = false }
       button.dataset.confirm = '1'
-      setTimeout(() => { if (button.isConnected && button.dataset.confirm === '1') { button.dataset.confirm = ''; button.textContent = '开启工作流' } }, 4000)
+      if (!button._readInputs) setTimeout(() => { if (button.isConnected && button.dataset.confirm === '1') { button.dataset.confirm = ''; button.textContent = '开启工作流' } }, 4000)
       return
     }
     button.disabled = true
-    this._startWorkflow({ ...workflow, revision: Number(button.dataset.revision) }).catch(error => {
+    let inputs
+    try { inputs = button._readInputs?.() } catch (error) {
+      button.disabled = false
+      this._setError(this._message(error))
+      return
+    }
+    this._startWorkflow({ ...workflow, revision: Number(button.dataset.revision), inputs }).then(() => {
+      button._inputForm?.remove()
+      button._inputForm = undefined
+      button._readInputs = undefined
+      button.dataset.confirm = ''
+      button.textContent = '开启工作流'
+      button.disabled = false
+    }).catch(error => {
       button.disabled = false
       button.dataset.confirm = ''
       button.textContent = '开启工作流'
@@ -1688,7 +1795,7 @@ class AgentPanelElement extends HTMLElement {
   async _startWorkflow(workflow) {
     const sessionId = this._sessionId
     const revision = workflow.revision
-    const result = await this._request('/workflows/run', { method: 'POST', body: { workflowId: workflow.id, revision, confirmed: true } })
+    const result = await this._request('/workflows/run', { method: 'POST', body: { workflowId: workflow.id, revision, confirmed: true, ...(workflow.inputs === undefined ? {} : { inputs: workflow.inputs }) } })
     if (sessionId !== this._sessionId) return
     this._openWorkflowRun(result.runId, workflow)
   }
@@ -1734,12 +1841,12 @@ class AgentPanelElement extends HTMLElement {
   }
 
   _scheduleWorkflowPoll(run) {
-    if (!run || run.timer || run.terminal) return
+    if (!run || run.timer || run.terminal || this._destroyed) return
     run.timer = setTimeout(() => {
       run.timer = null
       if (!(this._workflowRuns || []).includes(run)) return
       this._pollWorkflow(run)
-    }, 900)
+    }, Math.min(10000, 900 * Math.pow(2, run.failures || 0)))
   }
 
   async _pollWorkflow(run) {
@@ -1747,35 +1854,48 @@ class AgentPanelElement extends HTMLElement {
     try {
       const detail = await this._request('/workflows/runs/' + encodeURIComponent(run.id))
       if (!(this._workflowRuns || []).includes(run)) return
+      run.failures = 0
       this._renderWorkflowRun(run, detail)
       run.terminal = !['pending', 'running', 'waiting', 'paused'].includes(detail.status)
       this._scheduleWorkflowPoll(run)
     } catch (error) {
-      if ((this._workflowRuns || []).includes(run)) run.status.textContent = this._message(error)
+      if ((this._workflowRuns || []).includes(run)) {
+        run.status.textContent = this._message(error)
+        if (error.status === 404 || error.status === 403) run.terminal = true
+        else { run.failures = Math.min(4, (run.failures || 0) + 1); this._scheduleWorkflowPoll(run) }
+      }
     }
   }
 
   _renderWorkflowRun(run, detail) {
     if (!run || run.sequence === detail.sequence) return
     run.sequence = detail.sequence
-    const labels = { pending: '等待执行', running: '执行中', waiting: '待人工处理', paused: '已暂停', succeeded: '已完成', failed: '执行失败', cancelled: '已停止', interrupted: '已中断', skipped: '已跳过' }
+    const labels = { pending: '等待执行', running: '执行中', waiting: '待人工处理', paused: '已暂停', succeeded: '已完成', failed: '执行失败', cancelled: '已停止', interrupted: '已中断', skipped: '已跳过', partial: '部分完成', uncertain: '结果待核对', 'business-failure': '业务失败' }
     const steps = Array.isArray(detail.steps) ? detail.steps : []
     if (detail.name) run.title.textContent = detail.name + (detail.revision ? ' · v' + detail.revision : '')
-    run.status.textContent = (labels[detail.status] || detail.status) + (detail.error ? '：' + detail.error : '')
+    const outcome = typeof detail.outcome === 'string' ? detail.outcome : detail.outcome?.status
+    run.status.textContent = (labels[outcome] || labels[detail.status] || detail.status) + (detail.error ? '：' + detail.error : '')
     run.stop.hidden = !['pending', 'running', 'waiting', 'paused'].includes(detail.status)
     run.summary.textContent = '执行记录 · 已完成 ' + steps.filter(step => step.status === 'succeeded').length + ' / ' + steps.length + ' 步'
     run.steps.replaceChildren()
     for (const step of steps) {
       const row = uiNode('li', 'panel-workflow-step', (step.title || step.id) + ' · ' + (labels[step.status] || step.status))
-      if (step.output || step.error) {
+      if (step.output || step.error || step.data !== undefined) {
         const record = uiNode('details')
-        record.append(uiNode('summary', undefined, '查看结果'), uiNode('pre', undefined, String(step.error || step.output).slice(0, 4000)))
+        record.append(uiNode('summary', undefined, '查看结果'), uiNode('pre', undefined, workflowResultText(step)))
+        if (step.error && step.data !== undefined) record.append(uiNode('p', 'panel-workflow-meta', String(step.error)))
         row.append(record)
       }
       run.steps.appendChild(row)
     }
     this._renderWorkflowArtifacts(run, detail)
     const waiting = (detail.steps || []).find(step => step.status === 'waiting')
+    if (waiting?.waitKind === 'external') {
+      run.status.textContent = '等待外部任务：' + String(waiting.title || waiting.id)
+      run.waitingKey = ''
+      run.form.replaceChildren()
+      return
+    }
     if (waiting && detail.status === 'waiting') {
       run.status.textContent = '待人工处理：' + String(waiting.title || waiting.id)
       const key = String(waiting.id) + ':' + String(waiting.taskId || '')
@@ -1852,42 +1972,17 @@ class AgentPanelElement extends HTMLElement {
     if (guidance) run.form.appendChild(uiNode('p', 'panel-workflow-meta', guidance))
     for (const block of blocks.filter(item => item.type === 'reference')) {
       const reference = uiNode('details', 'panel-workflow-reference')
-      const text = block.source === 'partial' ? step.partial : step.input
+      const data = block.source === 'partial' ? step.partialData : step.inputData
+      const text = data === undefined ? block.source === 'partial' ? step.partial : step.input : JSON.stringify(data, null, 2)
       reference.append(uiNode('summary', undefined, block.title || '参考资料'), uiNode('pre', undefined, text || '暂无资料'))
       run.form.appendChild(reference)
     }
     const interaction = node.interaction || null
     const schema = step.waitKind === 'evaluation' ? node.outputSchema : node.inputSchema
-    const readers = []
     const fields = uiNode('div', 'panel-workflow-fields')
-    const addField = (key, field, label, required) => {
-      const wrap = uiNode('label', 'panel-workflow-field')
-      wrap.appendChild(uiNode('span', 'panel-workflow-field-label', String(label || key)))
-      let control
-      if (field && field.enum) {
-        control = uiNode('select', 'panel-ui-select')
-        if (!required) { const empty = uiNode('option', undefined, '请选择'); empty.value = ''; control.appendChild(empty) }
-        for (const value of field.enum) { const option = uiNode('option', undefined, String(value)); option.value = String(value); control.appendChild(option) }
-      } else if (field && field.type === 'boolean') {
-        control = uiNode('select', 'panel-ui-select')
-        for (const [value, text] of [['', '请选择'], ['true', '是'], ['false', '否']]) { const option = uiNode('option', undefined, text); option.value = value; control.appendChild(option) }
-      } else if (field && field.type === 'array') {
-        control = uiNode('textarea', 'panel-ui-input'); control.rows = 3; control.placeholder = 'JSON 数组，例如 ["a","b"]'
-      } else if (field && ['number', 'integer'].includes(field.type)) {
-        control = uiNode('input', 'panel-ui-input'); control.type = 'number'; control.step = field.type === 'integer' ? '1' : 'any'
-      } else {
-        control = uiNode('textarea', 'panel-ui-input'); control.rows = 2; control.maxLength = Number(field && field.maxLength) || 16000
-        if (Number.isInteger(field?.minLength)) control.minLength = field.minLength
-      }
-      control.required = Boolean(required)
-      wrap.appendChild(control)
-      fields.appendChild(wrap)
-      readers.push({ key, field: field || { type: 'string' }, control })
-    }
-    if (schema && schema.type === 'object' && schema.properties) {
-      const required = Array.isArray(schema.required) ? schema.required : []
-      for (const [key, field] of Object.entries(schema.properties)) addField(key, field, field && field.title ? field.title : key, required.includes(key))
-    }
+    const collect = schema
+      ? workflowFields(fields, schema, step.partialData || step.inputData || {})
+      : () => ({})
     run.form.appendChild(fields)
     const conclusion = uiNode('textarea', 'panel-ui-input')
     conclusion.rows = 3
@@ -1904,20 +1999,6 @@ class AgentPanelElement extends HTMLElement {
       run.form.appendChild(label)
     }
     const decisions = uiNode('div', 'panel-workflow-decisions')
-    const collect = () => {
-      const values = {}
-      for (const reader of readers) {
-        const raw = String(reader.control.value || '')
-        if (!reader.control.reportValidity()) throw Error('请检查人工表单中的必填项和字段格式')
-        if (!raw.trim()) continue
-        if (reader.field.type === 'array') {
-          try { values[reader.key] = JSON.parse(raw) } catch (_) { throw Error('数组字段需要合法 JSON') }
-        } else if (reader.field.type === 'boolean') values[reader.key] = raw === 'true'
-        else if (['number', 'integer'].includes(reader.field.type)) values[reader.key] = Number(raw)
-        else values[reader.key] = raw
-      }
-      return values
-    }
     const submit = async decision => {
       const waitingKey = run.waitingKey
       const buttons = Array.from(decisions.querySelectorAll('button'))
@@ -2033,6 +2114,8 @@ class AgentPanelElement extends HTMLElement {
       if (messageBodySize(preflight) > this._messageBodyLimit) throw fail(this._sizeError())
       const pending = await this._storage.reserve(text, requestId, state.cursor, images)
       this._paint(validateState(await this._storage.read()))
+      this._scrollToBottom()
+      await this._options?.beforeSend?.()
       const pendingImages = Array.isArray(pending.images) ? pending.images : images
       const body = { text: pending.text, requestId: pending.requestId, images: pendingImages, rendererCapabilities: UI_CAPABILITIES }
       const send = history => {
@@ -2154,13 +2237,13 @@ class AgentPanelElement extends HTMLElement {
     this._renderApprovals(approvals)
   }
 
-  async _decide(item, approved, remember) {
+  async _decide(item, approved, remember, choiceId) {
     if (this._busy) return
     this._busy = true
     this._updateControls()
     try {
       await this._storage.approvalDecision(item.id, approved, 'pending')
-      await this._request('/approvals/' + encodeURIComponent(item.id), { method: 'POST', body: { approved, ...(remember ? { remember } : {}) } })
+      await this._request('/approvals/' + encodeURIComponent(item.id), { method: 'POST', body: { approved, ...(remember ? { remember } : {}), ...(choiceId ? { choiceId } : {}) } })
       await this._storage.approvalDecision(item.id, approved, 'confirmed')
       this._approvalsKey = ''
       await this._refreshApprovals()
@@ -2222,10 +2305,9 @@ class AgentPanelElement extends HTMLElement {
       '</div>',
       '<div class="panel-error" role="alert" hidden><span></span><button type="button" class="panel-button panel-resync" hidden title="确认上一条消息的结果后，丢弃本地未确认标记并恢复当前会话">我已核对，重新同步</button><button type="button" class="panel-button panel-reconnect" hidden>重新连接</button></div>',
       '<div class="panel-messages-wrap">',
-      '  <section class="panel-messages" part="messages" aria-label="会话消息" aria-live="polite"></section>',
-      '  <div class="panel-scroll-thumb" aria-hidden="true" hidden></div>',
+      '  <section class="panel-messages" part="messages" aria-label="会话消息" aria-live="polite" tabindex="0"></section>',
       '</div>',
-      '<section class="panel-approvals" part="approvals" hidden><h2>待处理审批</h2><div class="panel-approval-list"></div></section>',
+      '<section class="panel-approvals" part="approvals" hidden><h2>需要你选择或确认</h2><div class="panel-approval-list"></div></section>',
       '<form class="panel-composer" part="composer">',
       '  <div class="panel-composer-card">',
       '    <div class="panel-attachments" part="attachments" hidden></div>',
@@ -2268,7 +2350,6 @@ class AgentPanelElement extends HTMLElement {
     this._resync = root.querySelector('.panel-resync')
     this._messages = root.querySelector('.panel-messages')
     this._messagesWrap = root.querySelector('.panel-messages-wrap')
-    this._scrollThumb = root.querySelector('.panel-scroll-thumb')
     this._approvals = root.querySelector('.panel-approvals')
     this._approvalList = root.querySelector('.panel-approval-list')
     this._composer = root.querySelector('.panel-composer')
@@ -2290,9 +2371,19 @@ class AgentPanelElement extends HTMLElement {
     this._attach = root.querySelector('.panel-attach')
     this._file = root.querySelector('.panel-file')
     this._attachments = root.querySelector('.panel-attachments')
-    this._messages.addEventListener('scroll', () => this._updateScrollThumb())
+    this._messages.addEventListener('scroll', () => {
+      const programmatic = this._programmaticScrollTop !== undefined &&
+        Math.abs(this._messages.scrollTop - this._programmaticScrollTop) < 1
+      this._programmaticScrollTop = undefined
+      if (!programmatic) {
+        this._layoutPosition = undefined
+        this._followBottom = this._nearBottom()
+      }
+    })
     if (typeof ResizeObserver === 'function') {
-      this._messagesResize = new ResizeObserver(() => this._updateScrollThumb())
+      this._messagesResize = new ResizeObserver(() => {
+        if (this._followBottom) this._scrollToBottom()
+      })
       this._messagesResize.observe(this._messagesWrap)
     }
     this._composer.addEventListener('submit', event => this._submit(event))
@@ -2441,7 +2532,6 @@ class AgentPanelElement extends HTMLElement {
     this._messages.appendChild(empty)
     this._renderApprovals([])
     this._updateControls()
-    this._updateScrollThumb()
   }
 
   async _restart(status) {
@@ -2723,8 +2813,7 @@ class AgentPanelElement extends HTMLElement {
     this._state = state
     this._cursor = state.cursor
     // 重绘前记录阅读位置：用户不在底部时保持原位，只有贴底时才继续跟随新消息。
-    const stick = this._nearBottom()
-    const offset = this._messages ? this._messages.scrollTop : 0
+    const position = this._captureScrollPosition()
     // 未完成的流式消息不在持久化历史中；重绘时保留它们及其 DOM 引用。
     const transient = Array.from(this._messages.querySelectorAll('[data-transient]'))
     const liveSuggestions = new Map(transient.filter(node => node.dataset.workflowCallId)
@@ -2776,6 +2865,7 @@ class AgentPanelElement extends HTMLElement {
       const files = message.role === 'user' ? userAttachments(userTextOf(message.content)) : []
       if (!text && !images.length && !surfaces.length && !files.length) continue
       const bubble = this._bubble(message.role, text, false, images)
+      bubble.dataset.scrollKey = 'message-' + index
       if (message.role === 'user' && Number.isFinite(message.elapsedMs) && message.elapsedMs >= 0)
         this._showElapsed(bubble, message.elapsedMs)
       this._appendFileCards(bubble, files)
@@ -2793,6 +2883,7 @@ class AgentPanelElement extends HTMLElement {
       const pendingImages = Array.isArray(state.pending.images) ? state.pending.images.filter(validImage) : []
       // 待确认消息按普通用户气泡展示；不在正文拼提示，避免干扰实际内容。
       const bubble = this._bubble('user', visibleUserText(state.pending.text), false, pendingImages)
+      bubble.dataset.scrollKey = 'pending-' + state.pending.requestId
       this._appendFileCards(bubble, userAttachments(state.pending.text))
       if (Number.isFinite(state.pending.startedAt)) {
         const tick = () => this._showElapsed(bubble, Math.max(0, Date.now() - state.pending.startedAt), true)
@@ -2820,9 +2911,8 @@ class AgentPanelElement extends HTMLElement {
     }
     this._renderApprovals(state.approvals)
     this._renderStatus()
-    if (stick) this._scrollToBottom()
-    else if (this._messages) this._messages.scrollTop = offset
-    this._updateScrollThumb()
+    if (this._workerPending.size) this._layoutPosition = position
+    this._restoreScrollPosition(position)
   }
 
   _paintTransient(entries, finishedIndex = -1) {
@@ -2851,7 +2941,6 @@ class AgentPanelElement extends HTMLElement {
       }
     }
     if (stick) this._scrollToBottom()
-    this._updateScrollThumb()
   }
 
   _liveSurface(surface) {
@@ -2886,7 +2975,6 @@ class AgentPanelElement extends HTMLElement {
         stream.timer = null
         if (stream.el.isConnected) this._setContent(stream.el, stream.text, true)
         if (stick) this._scrollToBottom()
-        this._updateScrollThumb()
       }, 60)
     }
   }
@@ -2898,23 +2986,42 @@ class AgentPanelElement extends HTMLElement {
 
   _scrollToBottom() {
     const el = this._messages
-    if (el) el.scrollTop = el.scrollHeight
-    this._updateScrollThumb()
+    this._followBottom = true
+    this._layoutPosition = this._workerPending?.size ? { stick: true, offset: 0 } : undefined
+    if (el) this._setScrollOffset(el.scrollHeight)
   }
 
-  // 原生滚动条隐藏，改用右侧悬浮细拇指：不占内容宽度，悬停时显示。
-  _updateScrollThumb() {
+  _setScrollOffset(top) {
+    if (!this._messages) return
+    this._messages.scrollTop = top
+    this._programmaticScrollTop = this._messages.scrollTop
+  }
+
+  _captureScrollPosition() {
+    if (this._layoutPosition) return this._layoutPosition
     const area = this._messages
-    const thumb = this._scrollThumb
-    if (!area || !thumb) return
-    const overflow = area.scrollHeight - area.clientHeight
-    if (overflow < 4) { thumb.hidden = true; return }
-    const height = Math.max(28, Math.round(area.clientHeight * area.clientHeight / area.scrollHeight))
-    const maxTop = Math.max(0, area.clientHeight - height)
-    const top = Math.round((area.scrollTop / overflow) * maxTop)
-    thumb.hidden = false
-    thumb.style.height = height + 'px'
-    thumb.style.transform = 'translateY(' + top + 'px)'
+    const position = { stick: this._followBottom ?? this._nearBottom(), offset: area?.scrollTop || 0 }
+    if (position.stick || !area?.getBoundingClientRect) return position
+    const top = area.getBoundingClientRect().top
+    const anchor = Array.from(area.querySelectorAll('[data-scroll-key]'))
+      .find(node => node.getBoundingClientRect().bottom > top)
+    if (anchor) {
+      position.key = anchor.dataset.scrollKey
+      position.delta = anchor.getBoundingClientRect().top - top
+    }
+    return position
+  }
+
+  _restoreScrollPosition(position) {
+    if (position.stick) { this._scrollToBottom(); return }
+    const area = this._messages
+    if (!area) return
+    const anchor = position.key && Array.from(area.querySelectorAll('[data-scroll-key]'))
+      .find(node => node.dataset.scrollKey === position.key)
+    this._setScrollOffset(anchor
+      ? area.scrollTop + anchor.getBoundingClientRect().top - area.getBoundingClientRect().top - position.delta
+      : position.offset)
+    this._followBottom = false
   }
 
   _focusInput() {
@@ -3076,7 +3183,16 @@ class AgentPanelElement extends HTMLElement {
         this._workerPending.delete(data.id)
         resolve(data)
       }
-      worker.onerror = () => { this._workerState = null }
+      worker.onerror = () => {
+        this._workerState = null
+        worker.terminate()
+        const position = this._captureScrollPosition()
+        const pending = Array.from(this._workerPending.values())
+        this._workerPending.clear()
+        for (const resolve of pending) resolve(null)
+        this._restoreScrollPosition(position)
+        this._layoutPosition = undefined
+      }
       this._workerState = worker
       return worker
     } catch (_) {
@@ -3095,9 +3211,12 @@ class AgentPanelElement extends HTMLElement {
         const id = ++this._workerSeq
         body.dataset.renderSeq = String(id)
         this._workerPending.set(id, data => {
-          if (body.dataset.renderSeq !== String(id)) return
+          if (body.dataset.renderSeq !== String(id) || !body.isConnected) return
+          const position = this._captureScrollPosition()
           body.innerHTML = data && typeof data.html === 'string' ? data.html : renderMarkdown(value)
           if (typeof highlightAll === 'function') highlightAll(body)
+          this._restoreScrollPosition(position)
+          if (!this._workerPending.size) this._layoutPosition = undefined
         })
         worker.postMessage({ id, text: value })
       } else {
@@ -3119,13 +3238,19 @@ class AgentPanelElement extends HTMLElement {
     this._approvalsKey = key
     this._approvalList.replaceChildren()
     this._approvals.hidden = !items || items.length === 0
+    if (items?.length) {
+      this._approvals.dataset.transient = 'interaction'
+      this._messages.appendChild(this._approvals)
+    } else this._approvals.remove()
     for (const item of items || []) {
       const card = document.createElement('article')
       card.className = 'panel-approval'
       const request = item.request || {}
       const description = String(request.description || '').trim()
       const title = document.createElement('strong')
-      title.textContent = description ? '需要你的确认' : String(request.title || '操作需要你的确认')
+      title.textContent = ['plan', 'choice'].includes(request.kind) ? String(request.title) : (description ? '需要你的确认' : String(request.title || '操作需要你的确认'))
+      card.setAttribute('role', 'group')
+      card.setAttribute('aria-label', title.textContent)
       const summary = document.createElement('p')
       summary.className = 'panel-approval-summary'
       summary.textContent = description || 'AI 准备修改当前内容，确认后才会执行。'
@@ -3134,7 +3259,9 @@ class AgentPanelElement extends HTMLElement {
       const detailLabel = document.createElement('summary')
       detailLabel.textContent = '查看技术详情'
       const detailBody = document.createElement('pre')
-      detailBody.textContent = valueText(request.detail === undefined ? request : request.detail)
+      detail.addEventListener('toggle', () => {
+        if (detail.open && !detailBody.textContent) detailBody.textContent = valueText(request.detail === undefined ? request : request.detail)
+      })
       detail.append(detailLabel, detailBody)
       const expires = document.createElement('p')
       expires.className = 'panel-approval-expires'
@@ -3142,9 +3269,9 @@ class AgentPanelElement extends HTMLElement {
       const actions = document.createElement('div')
       actions.className = 'panel-actions'
       const deny = document.createElement('button')
-      deny.type = 'button'; deny.className = 'panel-button'; deny.textContent = '拒绝'
+      deny.type = 'button'; deny.className = 'panel-button'; deny.textContent = request.kind === 'choice' ? '取消选择' : '拒绝'
       const approve = document.createElement('button')
-      approve.type = 'button'; approve.className = 'panel-button panel-primary'; approve.textContent = '确认'
+      approve.type = 'button'; approve.className = 'panel-button panel-primary'; approve.textContent = request.kind === 'plan' ? '确认并执行' : '确认'
       // 会话级授权：本会话后续工具调用不再逐个确认，Service 重启或会话结束后失效。
       const remember = document.createElement('button')
       remember.type = 'button'; remember.className = 'panel-button'; remember.textContent = '本会话全部允许'
@@ -3152,12 +3279,36 @@ class AgentPanelElement extends HTMLElement {
       deny.addEventListener('click', () => this._decide(item, false))
       approve.addEventListener('click', () => this._decide(item, true))
       remember.addEventListener('click', () => this._decide(item, true, 'session'))
-      actions.append(deny, approve)
-      if (!item.workflow) actions.append(remember)
-      card.append(title, summary, detail, expires, actions)
+      actions.append(deny)
+      if (request.kind === 'choice') {
+        for (const option of request.options || []) {
+          const button = uiNode('button', 'panel-button panel-choice', option.label)
+          button.type = 'button'
+          if (option.description) button.appendChild(uiNode('span', 'panel-choice-description', option.description))
+          button.addEventListener('click', () => this._decide(item, true, undefined, option.id))
+          actions.appendChild(button)
+        }
+      } else actions.appendChild(approve)
+      if (!item.workflow && !['plan', 'choice'].includes(request.kind)) actions.append(remember)
+      card.append(title, summary)
+      if (request.operations?.length) {
+        const operations = uiNode('details', 'panel-plan-operations')
+        operations.appendChild(uiNode('summary', undefined, '完整执行清单（' + request.operations.length + ' 项）'))
+        operations.addEventListener('toggle', () => {
+          if (!operations.open || operations.dataset.loaded) return
+          operations.dataset.loaded = 'true'
+          const list = uiNode('ol')
+          for (const step of request.operations) list.appendChild(uiNode('li', undefined, step.summary || step.capabilityId))
+          operations.appendChild(list)
+        })
+        card.appendChild(operations)
+      }
+      if (request.kind !== 'choice') card.appendChild(detail)
+      card.append(expires, actions)
       this._approvalList.appendChild(card)
       this._emit('approval-request', { id: item.id })
     }
+    if (this._followBottom) this._scrollToBottom()
   }
 }
 

@@ -4,11 +4,12 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const http = require('http')
+const net = require('net')
 const { createService } = require('../service')
 const { PluginHost } = require('../src/main/plugins/plugin-host')
 const { AgentPool } = require('../src/main/agent/agent-pool')
 const { SettingsStore } = require('../server/settings-store')
-const { AgentService } = require('../src/main/agent-service')
+const { AgentService, DEFAULT_PORT } = require('../src/main/agent-service')
 const { HostConnector } = require('../src/main/host-connector/client')
 const { hash } = require('../src/main/service/repository')
 
@@ -264,13 +265,24 @@ async function main() {
       assert(!host.get('hostConnector'), 'failed listen must unload its connector')
       assert(!host.options.serviceRepository, 'failed listen must not change host configuration')
       const launcher = new AgentService({ root: path.resolve(__dirname, '..'), home: path.join(home, 'launcher'), settingsHome: desktopHome, plugins: host, pool: sharedPool })
-      for (let i = 0; i < 2; i++) {
-        const status = await launcher.start()
-        assert(status.running && status.connectUrl)
-        assert.equal((await request(status.port, 'GET', '/api/v1/direct/info', status.key)).status, 200)
-        assert.strictEqual(launcher.service.plugins, host)
+      const occupied = net.createServer()
+      await new Promise((resolve, reject) => {
+        occupied.once('error', error => error.code === 'EADDRINUSE' ? resolve() : reject(error))
+        occupied.listen(DEFAULT_PORT, '127.0.0.1', resolve)
+      })
+      try {
+        for (let i = 0; i < 2; i++) {
+          const status = await launcher.start()
+          assert(status.running && status.connectUrl)
+          assert.notStrictEqual(status.port, DEFAULT_PORT, 'LAN wildcard must not reuse an occupied loopback port')
+          assert.equal((await request(status.port, 'GET', '/api/v1/direct/info', status.key)).status, 200)
+          assert.strictEqual(launcher.service.plugins, host)
+          await launcher.stop()
+          assert(!host.closed && !host.get('hostConnector'))
+        }
+      } finally {
         await launcher.stop()
-        assert(!host.closed && !host.get('hostConnector'))
+        if (occupied.listening) await new Promise(resolve => occupied.close(resolve))
       }
       // 默认面向局域网：有私有 IPv4 时监听全网卡并用局域网地址生成连接地址。
       const lanIps = Object.values(os.networkInterfaces()).flat()

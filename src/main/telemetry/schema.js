@@ -129,7 +129,7 @@ const ALLOWED_EVENT_FIELDS = Object.freeze({
   [TELEMETRY_EVENTS.CONTEXT_ASSEMBLED]: ['sessionId', 'turnId', 'requestId', 'at', 'context'],
   [TELEMETRY_EVENTS.MODEL_REQUEST_STARTED]: ['sessionId', 'turnId', 'requestId', 'at', 'step', 'attempt', 'model', 'toolCount'],
   [TELEMETRY_EVENTS.MODEL_FIRST_DELTA]: ['sessionId', 'turnId', 'requestId', 'at', 'deltaType', 'ttftMs'],
-  [TELEMETRY_EVENTS.MODEL_REQUEST_COMPLETED]: ['sessionId', 'turnId', 'requestId', 'at', 'durationMs', 'ttftMs', 'usage', 'toolCallCount'],
+  [TELEMETRY_EVENTS.MODEL_REQUEST_COMPLETED]: ['sessionId', 'turnId', 'requestId', 'at', 'durationMs', 'ttftMs', 'usage', 'toolCallCount', 'finishReason'],
   [TELEMETRY_EVENTS.MODEL_REQUEST_FAILED]: ['sessionId', 'turnId', 'requestId', 'at', 'durationMs', 'errorKind', 'retryDecision'],
   [TELEMETRY_EVENTS.TOOL_EXECUTION_STARTED]: ['sessionId', 'turnId', 'requestId', 'toolCallId', 'at', 'toolName'],
   [TELEMETRY_EVENTS.TOOL_EXECUTION_COMPLETED]: ['sessionId', 'turnId', 'requestId', 'toolCallId', 'at', 'toolName', 'durationMs', 'resultBytes'],
@@ -157,6 +157,7 @@ function validateTelemetryEvent(event) {
   }
   if (typeof event.sessionId !== 'string' || !event.sessionId) throw new Error('TELEMETRY_EVENT_MISSING_SESSION: ' + event.type)
   if (typeof event.at !== 'number' || !Number.isFinite(event.at)) throw new Error('TELEMETRY_EVENT_BAD_AT: ' + event.type)
+  if (event.finishReason !== undefined && typeof event.finishReason !== 'string') throw new Error('TELEMETRY_EVENT_BAD_FINISH_REASON: ' + event.type)
   return event
 }
 

@@ -50,7 +50,7 @@ async function freePort() {
 
 function hostPage(serviceOrigin, panelVersion) {
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' ${serviceOrigin}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ${serviceOrigin}">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' ${serviceOrigin}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ${serviceOrigin}; worker-src 'self' blob:">
 <title>Host 工作台</title></head><body>
 <div id="host"></div>
 <script type="module" src="/host.js"></script></body></html>`
@@ -369,6 +369,54 @@ async function main() {
     assert.equal(await browser.evaluate('window.__panel.version'), VERSION, 'actual mounted element must use the discovered module version')
     if (process.argv.includes('--versions')) assert.equal(await browser.evaluate('window.__panel.localName'), 'agent-panel-v' + VERSION.split('.').join('-'), 'old custom element must not pin the new module')
     if (workflowOnly) { await workflowSmoke(browser, service, modelWorkflow); return }
+    if (process.argv.includes('--scroll')) {
+      await browser.evaluate(`(() => {
+        const panel = window.__panel
+        panel._stopTransport()
+        panel.style.height = '640px'
+        panel._renderLimit = 30
+        const messages = Array.from({ length: 65 }, (_, index) => ({
+          role: index % 2 ? 'assistant' : 'user',
+          content: index % 2 ? ('### 长回复 ' + index + '\\n\\n' + '内容换行与异步排版。\\n\\n'.repeat(400)) : '用户消息 ' + index
+        }))
+        panel._paint({ messages, approvals: [], pending: null, cursor: 0 })
+        panel._scrollToBottom()
+        return true
+      })()`)
+      await wait(() => browser.evaluate('window.__panel._workerPending.size === 0'), 'long Markdown layout')
+      assert(await browser.evaluate('window.__panel._nearBottom()'), 'async layout must keep the latest message visible')
+      const position = await browser.evaluate(`(() => {
+        const panel = window.__panel, area = panel._messages
+        area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) * .55)
+        area.dispatchEvent(new Event('scroll'))
+        const position = panel._captureScrollPosition()
+        panel._renderLimit = 60
+        panel._paint(panel._state)
+        window.__scrollAnchor = position
+        return position
+      })()`)
+      assert(position.key && !position.stick)
+      await wait(() => browser.evaluate('window.__panel._workerPending.size === 0'), 'history prepended and rendered')
+      const delta = await browser.evaluate(`(() => {
+        const panel = window.__panel, old = window.__scrollAnchor
+        const anchor = Array.from(panel._messages.querySelectorAll('[data-scroll-key]')).find(node => node.dataset.scrollKey === old.key)
+        return anchor.getBoundingClientRect().top - panel._messages.getBoundingClientRect().top - old.delta
+      })()`)
+      assert(Math.abs(delta) < 2, 'prepending history must preserve the same visible message: ' + delta)
+      await browser.evaluate(`(() => {
+        const panel = window.__panel
+        panel._messages.scrollTop = 0
+        panel._messages.dispatchEvent(new Event('scroll'))
+        const state = { ...panel._state, messages: [...panel._state.messages, { role: 'user', content: '继续' }] }
+        panel._paint(state)
+        panel._scrollToBottom()
+        return true
+      })()`)
+      await wait(() => browser.evaluate('window.__panel._workerPending.size === 0'), 'short send after long history')
+      assert(await browser.evaluate('window.__panel._nearBottom()'), 'short new messages must remain at the bottom')
+      console.log('PASS Browser: long Markdown stays at bottom, history prepend preserves its visible anchor, short new messages do not jump upward')
+      return
+    }
     if (ragflowMode) {
       const draft = '请使用 RAGFlow 查一下如何办理访客卡。\n' + config.ragflowOrigin + '\n' + ragflowKey
       await browser.evaluate(`(() => {
@@ -579,19 +627,19 @@ async function main() {
       }
       area.scrollTop = 0
       area.dispatchEvent(new Event('scroll'))
-      return { scrollable: area.scrollHeight > area.clientHeight, top: area.scrollTop, width: area.clientWidth, thumbOpacity: getComputedStyle(window.__panel.shadowRoot.querySelector('.panel-scroll-thumb')).opacity }
+      return { scrollable: area.scrollHeight > area.clientHeight, top: area.scrollTop, width: area.clientWidth, gutter: area.offsetWidth - area.clientWidth, selection: getComputedStyle(area).userSelect }
     })()`)
     assert(probe.scrollable, 'probe content must overflow the message area')
     await sleep(2800)
     const afterPoll = await browser.evaluate(`(() => {
       const area = window.__panel.shadowRoot.querySelector('.panel-messages')
-      return { probes: area.querySelectorAll('.scroll-probe').length, top: area.scrollTop, width: area.clientWidth, thumb: window.__panel.shadowRoot.querySelector('.panel-scroll-thumb').hidden }
+      return { probes: area.querySelectorAll('.scroll-probe').length, top: area.scrollTop, width: area.clientWidth, gutter: area.offsetWidth - area.clientWidth }
     })()`)
     assert.equal(afterPoll.probes, 30, 'idle polling must not repaint the message list')
     assert.equal(afterPoll.top, probe.top, 'idle polling must not move the reading position')
-    assert.equal(afterPoll.width, probe.width, 'custom overlay scrollbar must not shrink the content width')
-    assert.equal(afterPoll.thumb, false, 'floating scroll thumb must appear once content overflows')
-    assert.equal(probe.thumbOpacity, '0', 'floating scroll thumb must stay hidden until hover')
+    assert.equal(afterPoll.width, probe.width, 'native scrollbar gutter must remain stable while polling')
+    assert(afterPoll.gutter > 0, 'native scrollbar must expose a hit-testable gutter')
+    assert.equal(probe.selection, 'text', 'chat text must remain selectable inside nonselectable hosts')
 
     // 自定义主题：颜色令牌生效，切回内置主题时清除，切换前不得残留。
     const customTheme = await browser.evaluate(`(() => {
@@ -957,7 +1005,7 @@ async function panelLogicSmoke() {
     }
   }
   const context = {
-    VERSION, HTMLElement: class {}, customElements: { get: name => registry.get(name), define: (name, constructor) => registry.set(name, constructor) }, TextEncoder, URL, AbortController, setTimeout, clearTimeout,
+    VERSION, HTMLElement: class {}, customElements: { get: name => registry.get(name), define: (name, constructor) => registry.set(name, constructor) }, TextEncoder, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     document: { createElement: makeElement, createElementNS: (_namespace, tag) => makeElement(tag) }, FileReader: FakeFileReader,
     fetch: async (url, options) => {
       calls.push(options.headers.authorization)
@@ -976,7 +1024,10 @@ async function panelLogicSmoke() {
   const panel = Object.create(context.Panel.prototype)
   let label = ''
   const button = { setAttribute: (name, value) => { label = value } }
-  Object.assign(panel, { _send: button, _sendIcon: {}, _stopIcon: {}, _input: { value: 'draft' }, _ready: true, _busy: false, _running: true, _connected: true, _blocked: false })
+  Object.assign(panel, { _send: button, _sendIcon: {}, _stopIcon: {}, _input: { value: 'draft' }, _images: [], _files: [], _queuedMessages: [], _ready: true, _busy: false, _running: true, _connected: true, _blocked: false })
+  panel._updateControls()
+  assert.equal(label, '发送', 'an in-flight draft can be queued')
+  panel._input.value = ''
   panel._updateControls()
   assert.equal(label, '停止执行')
   assert.equal(button.disabled, false)
@@ -990,12 +1041,13 @@ async function panelLogicSmoke() {
   const togglePanel = Object.create(context.Panel.prototype)
   Object.assign(togglePanel, {
     _send: { title: '', setAttribute() {} }, _sendIcon: makeIcon(), _stopIcon: makeIcon(),
-    _input: { value: 'x' }, _ready: true, _busy: false, _running: false, _connected: true, _blocked: false, _images: []
+    _input: { value: 'x' }, _ready: true, _busy: false, _running: false, _connected: true, _blocked: false, _images: [], _files: []
   })
   togglePanel._updateControls()
   assert.equal(togglePanel._sendIcon.attrs.hidden, undefined)
   assert.equal(togglePanel._stopIcon.attrs.hidden, true)
   togglePanel._running = true
+  togglePanel._input.value = ''
   togglePanel._updateControls()
   assert.equal(togglePanel._sendIcon.attrs.hidden, true)
   assert.equal(togglePanel._stopIcon.attrs.hidden, undefined)
@@ -1027,7 +1079,7 @@ async function panelLogicSmoke() {
   assert.equal(JSON.stringify(helpers.imageDataUrls([{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: png } }, { type: 'image', dataUrl: png }])), JSON.stringify([png, png]))
   const attachPanel = Object.create(context.Panel.prototype)
   Object.assign(attachPanel, {
-    _images: [], _files: [], _ready: true, _busy: false, _running: false, _connected: true,
+    _images: [], _files: [], _queuedMessages: [], _ready: true, _busy: false, _running: false, _connected: true,
     _input: { value: '' }, _send: { disabled: false, title: '', setAttribute() {} }, _sendIcon: {}, _stopIcon: {}, _attach: { disabled: false },
     _composer: makeElement('form'), _attachments: makeElement('div'), _setError: () => {}
   })
@@ -1042,7 +1094,7 @@ async function panelLogicSmoke() {
   const imageState = { epoch: 'e', cursor: 0, messages: [], events: [], approvals: [] }
   const submitPanel = Object.create(context.Panel.prototype)
   Object.assign(submitPanel, {
-    _images: [png], _files: [], _input: { value: '' }, _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false, _blocked: false,
+    _images: [png], _files: [], _queuedMessages: [], _input: { value: '' }, _messageBodyLimit: 131072, _busy: false, _ready: true, _running: false, _blocked: false,
     _storage: { read: async () => imageState, reserve: async (...args) => { reserveArgs = args; return { text: '', requestId: 'imgid', history: [], images: [png] } } },
     _syncEvents: async () => {}, _snapshot: async () => ({}), _acceptSnapshot: () => {}, _requestId: () => 'imgid',
     _request: async (path, options) => { sentBody = options.body; return { status: 'running' } },
@@ -1089,7 +1141,7 @@ async function panelLogicSmoke() {
   const anchoredRun = { id: 'run-anchor', anchor: 1, wrapper: makeElement('div') }
   const anchoredPanel = Object.create(context.Panel.prototype)
   Object.assign(anchoredPanel, {
-    _messages: anchored, _state: null, _renderLimit: 30, _uiHosts: new Map(), _workflowRuns: [anchoredRun],
+    _messages: anchored, _state: null, _renderLimit: 30, _uiHosts: new Map(), _workerPending: new Map(), _workflowRuns: [anchoredRun],
     _nearBottom: () => false, _scrollToBottom() {}, _updateScrollThumb() {}, _renderApprovals() {}, _renderStatus() {},
     _setContent(el, text) { el.textContent = String(text) }
   })

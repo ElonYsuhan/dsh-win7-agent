@@ -1,14 +1,20 @@
 # Agent
 
+Repeated global observations in plan receipts are merged only in the model view; original chat data and per-operation business receipts remain intact. Further compaction preserves nested IDs, revisions, and save flags. Plans default to one submission, using staged preparation only when one model response cannot hold the complete arguments.
+
+After approval, the host awaits each listed operation in order and can normalize unambiguous result-key casing. Step execution and model-request telemetry are kept in the audit, with batched progress updates and no immediate republishing of identical context values. This telemetry does not add to the model context.
+
 [简体中文](README.md) | [English](README.en.md)
 
-HESYN remote chat budgets history, tool schemas, and output before sending each request. Scene details and attachment contents are fetched on demand. The service uses the model server’s runtime window when reported and falls back to a conservative budget.
+Before each HESYN model request, remote chat checks history, tool schemas, and reserved output against the context window in the current model settings. Older turns can become a task card, and growing tool results within the active turn can become summaries retaining object IDs, revisions, and key errors. Full originals remain available for recall. Context rejection recovery shrinks the request and continues the current step.
 
 Desktop chat loads older history in batches and skips offscreen history layout and painting. Workflow cards stay at their launch position. Completed legacy runs without a position appear with the oldest history batch. Session saves coalesce nearby changes and report storage limits.
 
 See [Agent Service documentation](docs/AGENT-SERVICE.md) for HESYN local read-only integration and its limitations. Real models and target environments require separate validation.
 
 SageFlow global sessions can load authorized skills, project knowledge, MCP tools, and growth packages on demand. See [session extension configuration](docs/AGENT-SERVICE.md#sageflow-会话扩展).
+
+SageFlow synchronizes complete capability contracts on connection; page changes update availability. Plans and batches use the same catalog. L1 runs directly. L2 and L3 show a proposal and require approval of the complete plan, including in full-permission mode. Execution follows the original plan without repeating it or asking users to type “continue”. Successful receipts allow automatic continuation of the explicitly unstarted suffix; completed or uncertain effects are never replayed. Necessary choices use inline buttons. The host validates arguments, revisions, and page bindings. Chat supports text selection and native scrollbar interaction.
 
 A local Agent built on the actual Cordis runtime for offline intranet use, with Windows 7 SP1 x64 as the minimum supported Windows platform. Models can run on an intranet server; workspace, file and command operations execute on the machine hosting the Agent service.
 

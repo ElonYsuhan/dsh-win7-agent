@@ -32,8 +32,10 @@ async function main() {
     { code: 'CERT_HAS_EXPIRED' }, { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' },
     { error: 'LLM_HTTP_401: ECONNRESET' }, { error: 'LLM_HTTP_429: limit' },
     { error: 'MODEL_PROXY_CONNECT_407' }, { error: 'MODEL_PROXY_PAC_UNSUPPORTED' },
-    { error: 'TASK_OUTPUT_LIMIT' }, { error: 'LLM_TOOL_CALL_INCOMPLETE: token limit' }, { code: 'ECONNRESET', aborted: true }
+    { error: 'TASK_OUTPUT_LIMIT' }, { code: 'ECONNRESET', aborted: true }
   ]) assert.strictEqual(flow.retry(input), 'stop', JSON.stringify(input))
+  assert.strictEqual(flow.retry({ error: 'LLM_TOOL_CALL_INCOMPLETE: token limit' }), 'regenerate-tools')
+  assert.strictEqual(flow.retry({ error: 'LLM_TOOL_CALL_INCOMPLETE: token limit', aborted: true }), 'stop')
   assert.throws(() => contracts.assertLimits({ ...flow.limits({}), reconnectDelaysMs: [-1] }), /reconnectDelaysMs/)
   assert.throws(() => contracts.assertLimits({ ...flow.limits({}), reconnectDelaysMs: [30001] }), /reconnectDelaysMs/)
 

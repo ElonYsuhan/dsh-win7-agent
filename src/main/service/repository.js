@@ -71,9 +71,10 @@ class ServiceRepository {
     if (!buffer) { buffer = { sequence: 0, bytes: 0, rows: [], checkpoint: null }; this.eventBuffers.set(sessionId, buffer) }
     const row = { sequence: ++buffer.sequence, event }
     const bytes = Buffer.byteLength(JSON.stringify(row))
-    // One bounded, in-memory full result survives transient event eviction.
-    // Never persist conversation history or retain an older result after an oversized one.
-    if (event.type === 'finished') buffer.checkpoint = bytes <= this.eventBufferMaxBytes ? row : null
+    // The progress ring's byte budget is not a limit on the final conversation.
+    // Keep exactly the latest complete result for recovery, independently of ring
+    // eviction. History remains browser-owned and is never written to disk here.
+    if (event.type === 'finished') buffer.checkpoint = row
     buffer.rows.push({ row, bytes }); buffer.bytes += bytes
     while (buffer.rows.length > 500 || buffer.bytes > this.eventBufferMaxBytes) buffer.bytes -= buffer.rows.shift().bytes
     this.notifications.emit(sessionId)

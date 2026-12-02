@@ -172,12 +172,14 @@ async function interruptedCase(mode, kind) {
     } catch (caught) { error = caught }
     const expected = kind === 'eof' ? /LLM_STREAM_INCOMPLETE/ : kind === 'http401' ? /LLM_HTTP_401/ : kind === 'callback' ? /TASK_OUTPUT_LIMIT/ : (kind === 'length' || kind === 'json-length') ? /LLM_TOOL_CALL_INCOMPLETE/ : /aborted|ECONNRESET/i
     check(mode + '：' + kind + ' 不把半截流当成功', Boolean(error && (expected.test(error.message) || expected.test(error.code || ''))), error && error.message)
+    if (kind === 'length' || kind === 'json-length') check(mode + '：工具截断携带可恢复的分类', error && error.code === 'LLM_TOOL_CALL_INCOMPLETE' && error.finishReason === 'length')
   } finally { await new Promise(resolve => server.close(resolve)) }
 }
 
 async function main() {
   console.log('llm stream smoke, node ' + process.version)
   console.log('---')
+  await require('./llm-local-planning-smoke')()
   await runCase('openai', (port) => 'http://127.0.0.1:' + port + '/v1')
   /* isOllamaSettings 认URL 里带 11434；origin 取的是 host:port，所以路径里挂个 11434
      就能让它走 Ollama 原生分支，同时请求仍落到下面这个假服务端上。 */

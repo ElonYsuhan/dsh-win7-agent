@@ -284,26 +284,92 @@ function isContextLengthError(error) {
   return /(maximum context length|context length|context_length|too many tokens|reduce the length|maximum context|context window|context overflow)/i.test(text)
 }
 
+function isPromptRejection(error) {
+  const text = String((error && error.message) || error || '')
+  return /LLM_HTTP_400/.test(text) && /engine rejected this request/i.test(text) && /prompt fits the context/i.test(text)
+}
+
+function contextFailureMessage(error) {
+  return isContextLengthError(error) || isPromptRejection(error)
+    ? '当前进度已保留，模型服务暂时无法继续处理，本次任务尚未完成。'
+    : ''
+}
+
 function summarizeToolReceipt(content) {
-  const value = safeParse(content)
+  const value = safeParse(typeof content === 'string' && content.startsWith('[执行清单摘要，历史消息 ')
+    ? content.slice(content.indexOf('\n') + 1) : content)
   if (!value || typeof value !== 'object') return ''
   function fields(record) {
     const result = {}
-    for (const key of ['operationId', 'capabilityId', 'status', 'planId', 'id', 'revision', 'updatedAt']) {
+    for (const key of ['operationId', 'capabilityId', 'status', 'planId', 'id', 'revision', 'updatedAt',
+      'animationRevision', 'projectId', 'sceneId', 'entityId', 'resourceId', 'trackId', 'clipId', 'name', 'title', 'kind',
+      'total', 'equipmentCount', 'hasMore', 'nextCursor', 'nextOffset', 'saved', 'persisted', 'navigated',
+      'navigationContextReady', 'operationCount', 'trackCount', 'clipCount', 'issue']) {
       if (typeof record?.[key] === 'string' || Number.isSafeInteger(record?.[key])) result[key] = record[key]
+      else if (typeof record?.[key] === 'boolean' || record?.[key] === null) result[key] = record[key]
     }
     if (typeof record?.error?.code === 'string') result.error = { code: record.error.code }
+    if (record?.entity && typeof record.entity === 'object') result.entity = fields(record.entity)
+    if (record?.result && typeof record.result === 'object') result.result = Array.isArray(record.result)
+      ? record.result.map(item => item && typeof item === 'object' ? fields(item) : item) : fields(record.result)
+    if (Array.isArray(record?.items)) result.items = record.items.map(item => typeof item === 'object' && item ? fields(item) : item)
     return result
   }
-  if (Array.isArray(value)) return JSON.stringify({ resultCount: value.length })
+  if (Array.isArray(value)) return JSON.stringify({ items: value.map(item => typeof item === 'object' && item ? fields(item) : item) })
   const summary = fields(value)
   if (value.result && typeof value.result === 'object') {
-    if (Array.isArray(value.result)) summary.resultCount = value.result.length
+    if (Array.isArray(value.result)) summary.result = value.result.map(item => typeof item === 'object' && item ? fields(item) : item)
     else summary.result = fields(value.result)
   }
   if (Array.isArray(value.results)) summary.results = value.results.map(fields)
   if (Array.isArray(value.notStarted)) summary.notStarted = value.notStarted
   return Object.keys(summary).length ? JSON.stringify(summary) : ''
+}
+
+// Shrink only the model's view. Message positions and original receipts remain available to history_read.
+function compactDirectTools(messages, originalOffset, savingsNeeded = Infinity, options = {}) {
+  const latestTool = messages.map(message => message.role === 'tool').lastIndexOf(true)
+  const names = new Map(messages.flatMap(message => (message.tool_calls || []).map(call => [call.id, call.function?.name])))
+  const candidates = messages.flatMap((message, index) => {
+    if (message.role !== 'tool' || typeof message.content !== 'string' || message.content.startsWith('[工具结果摘要，历史消息 ')) return []
+    if (options.plansOnly) {
+      if (!['host__hesyn__hesyn_plan', 'host__hesyn__hesyn_batch'].includes(names.get(message.tool_call_id))) return []
+      const value = safeParse(message.content)
+      if (!Array.isArray(value?.results)) return []
+      let finalObservations
+      const results = value.results.map(record => {
+        if (!record || typeof record !== 'object' || !Array.isArray(record.observations)) return record
+        finalObservations = record.observations
+        const { observations, ...receipt } = record
+        void observations
+        return receipt
+      })
+      if (!finalObservations) return []
+      const content = '[执行清单摘要，历史消息 ' + (originalOffset + index) +
+        '，仅合并重复全局观察；逐项业务结果和回执完整，原文可用 history_read 回查]\n' +
+        JSON.stringify({ ...value, results, finalObservations })
+      const saving = estimateContentTokens(message.content) - estimateContentTokens(content)
+      return saving > 0 ? [{ index, content, saving, latest: index === latestTool }] : []
+    }
+    const details = summarizeToolReceipt(message.content)
+    const errors = message.content.split(/\r?\n/).flatMap((line, offset) =>
+      /error|exception|failed|失败|错误|冲突/i.test(line) ? ['第 ' + (offset + 1) + ' 行：' + clip(line.trim(), 320)] : [])
+    const content = '[工具结果摘要，历史消息 ' + (originalOffset + index) + '，完整原文用 history_read 回查]\n' +
+      (details || '原文共 ' + message.content.split(/\r?\n/).length + ' 行。') +
+      (errors.length ? '\n关键报错\n' + errors.slice(-6).join('\n') : '')
+    const saving = estimateContentTokens(message.content) - estimateContentTokens(content)
+    return saving > 0 ? [{ index, content, saving, latest: index === latestTool }] : []
+  }).sort((left, right) => Number(left.latest) - Number(right.latest) || right.saving - left.saving)
+  if (!candidates.length) return null
+  const reduced = messages.slice()
+  let savedTokens = 0, count = 0
+  for (const { index, content, saving } of candidates) {
+    reduced[index] = { ...messages[index], content }
+    savedTokens += saving
+    count++
+    if (savedTokens >= savingsNeeded) break
+  }
+  return { messages: reduced, savedTokens, count }
 }
 
 function directTaskCard(history) {
@@ -432,6 +498,9 @@ module.exports = {
   buildContextView,
   buildPayloadMessages,
   isContextLengthError,
+  isPromptRejection,
+  contextFailureMessage,
+  compactDirectTools,
   compactDirectHistory,
   readDirectHistory,
   recoverDirectHistory

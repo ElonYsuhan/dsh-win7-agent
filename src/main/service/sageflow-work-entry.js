@@ -3,6 +3,8 @@
 const fs = require('fs')
 const path = require('path')
 const { SKILLS_ROOT, stripFrontmatter } = require('../agent/md-skills')
+const { selectSceneIntent } = require('./sageflow-scene-intent')
+const { listHostCapabilities } = require('./host-context-summary')
 
 const WORK_ENTRY_ID = '01-app-builtin/sageflow-work-entry'
 const MODE_TITLES = { simple: '简单指令', general: '一般操作', complex: '复杂流程' }
@@ -32,9 +34,17 @@ function pageNavigation(command, context) {
   return projectName ? { mode: 'simple', capabilityId: 'app.navigate', projectName } : null
 }
 
-function selectWork(text, context, canDispatch) {
+function selectWork(text, context, canDispatch, binding) {
   const command = text.trim().replace(/^(?:请(?:帮我)?|帮我)\s*/u, '')
   if (canDispatch) {
+    const question = command.replace(/[。！？?!！]+$/u, '').trim()
+    if (/^(?:你)?(?:能|可以)(?:做|干)什么$/u.test(question) ||
+        /^(?:给我)?(?:列出|查看|显示)(?:当前(?:可用的)?|可用的?|全部|所有)?(?:能力|功能)(?:清单|列表)?$/u.test(question) ||
+        /^(?:你)?(?:把)?(?:你)?(?:能(?:做|干|用)的)?(?:全部|所有)?(?:能力|功能)(?:全部|都)?列出来(?:给我看看|我看看)?$/u.test(question)) {
+      return { mode: 'simple', intentId: 'LIST_HOST_CAPABILITIES', reply: listHostCapabilities(context, binding) }
+    }
+    const sceneIntent = selectSceneIntent(command, context)
+    if (sceneIntent) return sceneIntent
     const canListProjects = Array.isArray(context.capabilities) &&
       context.capabilities.some(item => item?.id === 'project.list' && item.available === true)
     if (canListProjects) {
@@ -64,18 +74,36 @@ function selectWork(text, context, canDispatch) {
   }
   const explicitWorkflow = /(?:工作流|复杂流程)|(?:创建|新建|设计|编辑|修改|运行|执行|启动|查看|查询|推荐)[^，。！？\n]{0,24}流程/u
   const dependentSteps = /先[^。！？\n]+(?:再|然后|之后)[^。！？\n]+/u
-  const fullScene = /(?:制作|搭建|构建|编排)[^。！？\n]{0,24}(?:完整|整套|大型)[^。！？\n]{0,16}(?:场景|演示)/u
-  return { mode: explicitWorkflow.test(command) || dependentSteps.test(command) || fullScene.test(command) ? 'complex' : 'general' }
+  const fullScene = /(?:制作|搭建|构建|编排|策划|规划|生成|设计)[^。！？\n]{0,40}(?:场景|演示|教学|展览)/u
+  const structuredScene = /场景|演示/u.test(command) && /阶段|时间轴/u.test(command) && /字幕/u.test(command)
+  const phasedScene = /(?:做|制作|设计|搭建|构建|编排)/u.test(command) && /(?:场景|演示|教学|展览)/u.test(command) &&
+    /(?:按阶段|多阶段|分(?:为|成)?(?:[0-9]+|[两二三四五六七八九十]+)?个?阶段)/u.test(command)
+  if (explicitWorkflow.test(command) || dependentSteps.test(command) || fullScene.test(command) || phasedScene || structuredScene)
+    return { mode: 'complex' }
+  const singleUnit = /(?:一个|一台|一架|一辆|一块|一条|单个)(?:对象|实体|设备|飞机|车辆|标记|模型|提示牌|动画|轨道)/u.test(command)
+  return { mode: 'general', needsClassification: !singleUnit && /部署|编排|策划|搭建|构建|制作|设计|演示场景/u.test(command) }
 }
 
 function loadWorkEntry() {
   const skill = stripFrontmatter(fs.readFileSync(path.join(SKILLS_ROOT, WORK_ENTRY_ID, 'SKILL.md'), 'utf8')).trim()
   if (!skill) throw Error('SAGEFLOW_WORK_ENTRY_EMPTY')
+  const l1 = skill.indexOf('\n## L1 ')
+  const l2 = skill.indexOf('\n## L2 ')
+  const l3 = skill.indexOf('\n## L3 ')
+  const shared = skill.indexOf('\n## 审批与回执')
+  const instructions = l1 > 0 && l1 < l2 && l2 < l3 && l3 < shared ? {
+    simple: skill.slice(0, l2) + skill.slice(shared),
+    general: skill.slice(0, l1) + skill.slice(l2),
+    complex: skill.slice(0, l1) + skill.slice(l3)
+  } : {}
   return {
     select: selectWork,
-    prompt: (mode, approvalMode, planRequired) => skill + '\n\n当前工作模式：' + MODE_TITLES[mode] +
+    prompt: (mode, approvalMode, planRequired, resumePlan) => '<!--SAGEFLOW_ENTRY_BEGIN-->\n' +
+      (resumePlan ? require('../flow/sageflow-planning').executionPolicy({ resumePlan }).prompt : (instructions[mode] || skill)) + '\n\n当前工作模式：' + MODE_TITLES[mode] +
       '。按本模式完成当前请求。\n当前 SageFlow 权限：' + (approvalMode === 'full' ? '完全权限' : '用户确认') +
-      (planRequired ? '。一般操作和复杂流程的写入必须经宿主清单确认。' : '。写入前检查宿主是否提供清单确认能力。')
+      (resumePlan ? '\n沿用原方案和原回执，不重新展示方案正文。' : planRequired
+        ? '。L2/L3 在同一次模型响应生成一份完整方案正文和全部操作指令，用一次 action=execute 提交整单。程序校验通过后同时发布方案与确认卡，不能先只回复方案再另起一轮补清单。不按业务阶段或几十项数量人为拆成多轮。仅当一次输出确实放不下时才用同一 planId 的 action=stage 内部暂存，最后一片直接 execute。后续不重发方案、不分批重复确认。完全权限同样保留一次整单确认。选择或澄清用 request_user_choice 卡片。确认后宿主有序执行到底，整单成功直接返回回执，不再让模型重想方案。'
+        : '。写入前检查宿主是否提供清单确认能力。') + '\n<!--SAGEFLOW_ENTRY_END-->'
   }
 }
 

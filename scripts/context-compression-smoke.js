@@ -36,6 +36,40 @@ async function unitTests() {
   assert(view[0].content.indexOf('memory-abc') >= 0, 'memory must be in system prompt')
   assert(view.length === 2, 'expected compressed slice after through')
   assert(compressor.isContextLengthError(new Error('This model maximum context length is 1048576 tokens')), 'detect context error')
+  const engineError = new Error('LLM_HTTP_400: the engine rejected this request. Check /health for what this build supports, and that the prompt fits the context.')
+  assert(compressor.isPromptRejection(engineError), 'recognize the engine prompt rejection for a smaller retry')
+  assert(!compressor.isContextLengthError(engineError), 'an ambiguous engine rejection must keep its original diagnosis')
+  const receipt = JSON.stringify({ status: 'succeeded', result: {
+    items: Array.from({ length: 15 }, (_, index) => ({ id: 'item-' + index, name: '对象 ' + index, detail: 'large log '.repeat(500) })),
+    total: 15, hasMore: false
+  } })
+  const active = [{ role: 'assistant', content: null, tool_calls: [{ id: 'read', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'read', content: receipt }]
+  const reduced = compressor.compactDirectTools(active, 4)
+  assert(reduced && reduced.savedTokens > 0, 'the active tool receipt must shrink')
+  assert(active[1].content === receipt, 'the original receipt must remain intact')
+  assert(reduced.messages[1].content.includes('历史消息 5'), 'the reduced view must identify the original message')
+  assert(reduced.messages[1].content.includes('"id":"item-14"') && reduced.messages[1].content.includes('"total":15'), 'all lookup IDs and pagination metadata must survive')
+  const plan = { status: 'succeeded', planId: 'full-plan', notStarted: [], results: Array.from({ length: 4 }, (_, index) => ({
+    operationId: 'step-' + index, capabilityId: index === 3 ? 'animation.project.save' : 'animation.track.create', status: 'succeeded',
+    result: index === 3 ? { saved: true, animationRevision: 'final-revision' } : { trackId: 'track-' + index, animationRevision: 'revision-' + index, customBusinessField: { exact: index } },
+    receipt: { operationId: 'step-' + index, status: 'succeeded', inputHash: 'original-hash-' + index },
+    observations: [{ kind: 'business', data: { animation: 'repeated global state '.repeat(5000), equipmentCount: index } }]
+  })) }
+  const raw = JSON.stringify(plan)
+  const planMessages = [{ role: 'assistant', content: null, tool_calls: [{ id: 'plan', function: { name: 'host__hesyn__hesyn_plan', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'plan', content: raw }]
+  const projected = compressor.compactDirectTools(planMessages, 20, Infinity, { plansOnly: true })
+  assert(projected && projected.savedTokens > 0, 'repeated observations must be projected before the budget fills')
+  assert(planMessages[1].content === raw, 'raw plan receipts must stay available unchanged')
+  assert(projected.messages[1].content.includes('历史消息 21'), 'the projection must point to original history')
+  const detailed = JSON.parse(projected.messages[1].content.split('\n').slice(1).join('\n'))
+  assert(detailed.results.length === 4 && detailed.finalObservations[0].data.equipmentCount === 3, 'all rows and final observation must survive')
+  assert(detailed.results.every((row,index) => JSON.stringify(row.result) === JSON.stringify(plan.results[index].result) && JSON.stringify(row.receipt) === JSON.stringify(plan.results[index].receipt)), 'business outputs and receipts must remain complete')
+  assert(!compressor.compactDirectTools(projected.messages, 20, Infinity, { plansOnly: true }), 'the same model view must not be repeatedly projected')
+  const minimal = compressor.compactDirectTools(projected.messages, 20)
+  assert(minimal && minimal.messages[1].content.includes('"trackId":"track-2"') && minimal.messages[1].content.includes('"saved":true') && minimal.messages[1].content.includes('final-revision'), 'further budget compaction must retain nested IDs, revisions and save evidence')
+  assert(!compressor.compactDirectTools(active, 4, Infinity, { plansOnly: true }), 'unrelated query receipts must remain unchanged by plan projection')
   console.log('unit tests ok')
 }
 

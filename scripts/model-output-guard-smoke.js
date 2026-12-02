@@ -49,6 +49,9 @@ async function main() {
   assert.strictEqual(flow.retry({ code: 'MODEL_OUTPUT_LOOP', maxOutputCorrections: 1, outputCorrections: 0 }), 'correct-output')
   assert.strictEqual(flow.retry({ code: 'MODEL_OUTPUT_LOOP', maxOutputCorrections: 1, outputCorrections: 1 }), 'stop')
   assert.strictEqual(flow.retry({ code: 'MODEL_OUTPUT_LOOP', maxOutputCorrections: 1, aborted: true }), 'stop')
+  assert.strictEqual(flow.retry({ code: 'LLM_TOOL_CALL_INCOMPLETE' }), 'regenerate-tools')
+  assert.strictEqual(flow.retry({ error: 'LLM_TOOL_CALL_INCOMPLETE: token limit interrupted a tool call' }), 'regenerate-tools')
+  assert.strictEqual(flow.retry({ code: 'LLM_TOOL_CALL_INCOMPLETE', aborted: true }), 'stop')
   assert.throws(() => contracts.assertLimits({ ...flow.limits({}), maxOutputCorrections: 2 }), /maxOutputCorrections/)
   console.log('PASS bounded pure detection, chunk boundaries, normal prose/code/quotes/lists and correction policy')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-output-guard-'))
@@ -72,6 +75,22 @@ async function main() {
         response.end(JSON.stringify({ choices: [{ message: { content: LOOP } }] })); return
       }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' }); response.flushHeaders()
+      if (scenario === 'length-text' && n === 1) {
+        response.write(frame({ content: '阶段一已经列好，后续内容' }))
+        response.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] }) + '\n\ndata: [DONE]\n\n')
+        return
+      }
+      const cutTool = scenario.startsWith('length-tool') &&
+        (scenario === 'length-tool-after' ? n === 2 : scenario === 'length-tool-repeat' ? n <= 2 : n === 1)
+      if (cutTool) {
+        response.write(frame({ content: '已展示的普通教学方案，保留这段正文。' }))
+        response.write(frame({ tool_calls: [
+          { index: 0, id: 'not-dispatched-complete', type: 'function', function: { name: 'counter', arguments: '{"value":999}' } },
+          { index: 1, id: 'not-dispatched-partial', type: 'function', function: { name: 'counter', arguments: '{"value":' } }
+        ] }))
+        response.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] }) + '\n\ndata: [DONE]\n\n')
+        return
+      }
       if (loop) {
         let sent = 0, ended = false
         // Intentionally never send [DONE]. The client must terminate this stream.
@@ -84,6 +103,8 @@ async function main() {
         return
       }
       const call = (scenario === 'recover' && n === 1) || (scenario === 'tool-after' && n === 2) || (scenario === 'across-steps' && n === 2)
+        || (scenario === 'length-tool' && n === 2) || (scenario === 'length-tool-repeat' && n === 3)
+        || (scenario === 'length-tool-after' && (n === 1 || n === 3))
       if (call) {
         response.write(frame({ content: '检查已完成，直接调用工具。' }))
         response.write(frame({ tool_calls: [{ index: 0, id: 'effect-' + n, type: 'function', function: { name: 'counter', arguments: JSON.stringify({ value: 1, example: LOOP }) } }] }))
@@ -133,6 +154,48 @@ async function main() {
       }
       console.log('PASS ' + mode + ': early interruption/correction, valid final state, no fabricated or replayed tools')
     }
+    scenario = 'length-text'; requests = []; effects = 0
+    const partial = create()
+    await partial.agent.run('补完一个普通教学方案', [])
+    const partialSaved = host.get('sessions').load(partial.agent)
+    assert.strictEqual(requests.length, 2, 'a truncated text response must continue automatically')
+    assert.strictEqual(partialSaved.execution.status, 'completed')
+    assert(partialSaved.messages.some(message => message.finishReason === 'length' && message.content === '阶段一已经列好，后续内容'))
+    assert(requests[1].messages.some(message => message.role === 'system' && message.content.includes('MODEL_OUTPUT_CONTINUE')))
+    assert.strictEqual(effects, 0, 'text continuation must not invent tool effects')
+    console.log('PASS provider length response preserves partial text and continues without a fake completion or user prompt')
+    for (const mode of ['length-tool', 'length-tool-after', 'length-tool-repeat']) {
+      scenario = mode; requests = []; effects = 0
+      const test = create(); await test.agent.run('按原清单完成普通机房演示', [])
+      const saved = host.get('sessions').load(test.agent)
+      assert.strictEqual(saved.execution.status, 'completed', saved.execution.reason)
+      assert.strictEqual(requests.length, mode === 'length-tool' ? 3 : 4)
+      assert.strictEqual(effects, mode === 'length-tool-after' ? 2 : 1)
+      assert(!saved.messages.some(message => message.tool_calls?.some(call => call.id.startsWith('not-dispatched-'))), 'no call from a truncated response may be committed or dispatched')
+      const retries = test.events.filter(event => event.type === 'assistant:retry' && event.reason === 'regenerate-tools')
+      assert.strictEqual(retries.length, mode === 'length-tool-repeat' ? 2 : 1)
+      assert(requests.some(body => body.messages.some(message => message.role === 'system' && message.content.includes('最多准备 8 个'))))
+      assert(saved.messages.some(message => message.role === 'assistant' && message.content === '已展示的普通教学方案，保留这段正文。' && !message.tool_calls))
+      assert(requests.some(body => body.messages.some(message => message.role === 'assistant' && message.content === '已展示的普通教学方案，保留这段正文。')), 'already shown text must survive recovery')
+      if (mode === 'length-tool-repeat') assert(requests.some(body => body.messages.some(message => message.role === 'system' && message.content.includes('最多准备 4 个'))))
+      if (mode === 'length-tool-after') {
+        assert.strictEqual(requests[2].messages.filter(message => message.role === 'tool' && message.content === 'effect-result-1').length, 1, 'previous receipt must remain in the recovery request')
+        assert.strictEqual(saved.messages.filter(message => message.role === 'tool' && message.content === 'effect-result-1').length, 1)
+      }
+      console.log('PASS ' + mode + ': automatic smaller-call recovery, no partial dispatch and no replay')
+    }
+    scenario = 'length-tool-cancel'; requests = []; effects = 0
+    const toolCancelled = create((event, agent) => { if (event.type === 'assistant:retry' && event.reason === 'regenerate-tools') agent.abort() })
+    await toolCancelled.agent.run('取消自动补全', [])
+    assert.strictEqual(host.get('sessions').load(toolCancelled.agent).execution.status, 'cancelled')
+    assert.strictEqual(requests.length, 1); assert.strictEqual(effects, 0)
+    scenario = 'length-tool-budget'; requests = []; effects = 0
+    settings.data.maxTokens = 1000
+    settings.data.unattended = { maxRequests: 1, tokenBudget: 1000000, outputBytes: 100000, maxToolCalls: 1, tools: ['counter'] }
+    const toolBudget = create(); await toolBudget.agent.run('恢复仍遵守显式任务预算', [])
+    assert.strictEqual(host.get('sessions').load(toolBudget.agent).execution.status, 'failed')
+    assert.strictEqual(requests.length, 1); assert.strictEqual(effects, 0)
+    delete settings.data.unattended
     for (const mode of ['fail', 'across-steps']) {
       scenario = mode; requests = []; effects = 0
       const test = create(); await test.agent.run('验证重复退化停止', [])

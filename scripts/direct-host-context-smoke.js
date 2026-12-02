@@ -8,26 +8,118 @@ const http = require('http')
 const crypto = require('crypto')
 const { createService } = require('../service')
 const { Knowledge } = require('../src/main/knowledge/service')
+const { synchronizeHostContext, completedNavigation } = require('../src/main/flow/host-context')
+const { currentProposal, assembledPlan, normalizePlanReferences, validatePlanReferences, readPlanReference, remainingApprovedPlan, isPlanContinuation, isContinuationHandoff, previousPlan, coverageProblem, executionPolicy, isProposalRestatement, isWorkProposal } = require('../src/main/flow/sageflow-planning')
 function request(port, method, route, token, body) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? '' : JSON.stringify(body)
     const req = http.request({ hostname: '127.0.0.1', port, path: route, method, agent: false, headers: { origin: 'http://127.0.0.1:8080', authorization: 'Bearer ' + token, ...(data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {}) } }, res => {
+      res.setEncoding('utf8')
       let text = ''; res.on('data', chunk => { text += chunk }); res.on('end', () => { try { resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }) } catch (error) { reject(error) } })
     })
     req.on('error', reject); req.setTimeout(5000, () => req.destroy(Error('FIXTURE_HTTP_TIMEOUT'))); req.end(data)
   })
 }
 async function main() {
+  const earlierProposal = '## 改动方案\n| 对象 | 动作 |\n| --- | --- |\n| 提示牌 | 显示 |'
+  assert(isWorkProposal('general', earlierProposal), 'an explicit L2 change table is a prepared work proposal')
+  assert(!isWorkProposal('general', '## 项目列表\n| 名称 | 数量 |\n| --- | --- |\n| 测试项目 | 1 |'), 'a read-only answer table must not start manifest preparation')
+  assert(!isWorkProposal('complex', earlierProposal), 'an incomplete L2 table cannot stand in for the L3 proposal')
+  assert.strictEqual(currentProposal({ messages: [
+    { role: 'user', content: '制作提示牌' }, { role: 'assistant', content: earlierProposal },
+    { role: 'tool', content: '读取结果' }, { role: 'assistant', content: '', tool_calls: [{ id: 'commit' }] }
+  ] }, 'commit', 'general'), earlierProposal, 'later tool reads must not erase the displayed proposal')
+  const firstChunk = { planId: 'whole-plan', title: '完整方案', operations: [{ operationId: 'a', capabilityId: 'project.create', input: {} }] }
+  assert.strictEqual(assembledPlan({ stagedPlan: firstChunk }, { ...firstChunk, operations: [{ operationId: 'b', capabilityId: 'app.navigate', input: {} }] }).operations.length, 2)
+  assert.throws(() => assembledPlan({ stagedPlan: firstChunk }, { ...firstChunk, operations: [{ ...firstChunk.operations[0], input: { changed: true } }] }), /PLAN_OPERATION_CONFLICT/)
+  assert(isPlanContinuation('继续执行'))
+  assert(!isPlanContinuation('新增一个提示牌'))
+  assert.strictEqual(readPlanReference({ id: 'created' }, ['result', 'id']), 'created')
+  assert.strictEqual(readPlanReference({ trackId: 'track' }, ['trackID']), 'track')
+  assert.throws(() => readPlanReference({ trackId: 'a', trackID: 'b' }, ['TRACKID']), /PLAN_REFERENCE_MISSING/)
+  const normalized = normalizePlanReferences({ operations: [
+    { operationId: 'track', capabilityId: 'animation.track.create', input: {} },
+    { operationId: 'clip', capabilityId: 'animation.clip.add', input: { trackId: { $ref: 'track', path: ['result', 'trackID'] } } }
+  ] }, new Map([['animation.track.create', { outputSchema: { type: 'object', properties: { trackId: {} }, additionalProperties: false } }]]))
+  assert.deepStrictEqual(normalized.operations[1].input.trackId.path, ['trackId'])
+  assert.strictEqual(readPlanReference({ result: { id: 'business-field' } }, ['result', 'id']), 'business-field')
+  const approved = { planId: 'approved', title: '整份已确认方案', operations: [
+    { operationId: 'create', capabilityId: 'project.create', input: { name: '原项目' } },
+    { operationId: 'open', capabilityId: 'app.navigate', input: { projectId: { $ref: 'create', path: ['result', 'id'] } } },
+    { operationId: 'save', capabilityId: 'animation.project.save', input: { revision: { $ref: 'open', path: ['revision'] } } }
+  ] }
+  const partial = { status: 'partial', results: [{ operationId: 'create', status: 'succeeded', result: { id: 'created' } }], notStarted: ['open', 'save'] }
+  const remaining = remainingApprovedPlan(approved, partial, 'resume')
+  assert.deepStrictEqual(remaining.operations.map(step => step.operationId), ['open', 'save'])
+  assert.deepStrictEqual(remaining.operations[0].input, { projectId: 'created' })
+  assert.deepStrictEqual(remaining.operations[1].input, approved.operations[2].input)
+  for (const status of ['uncertain', 'failed', 'rejected']) assert.strictEqual(remainingApprovedPlan(approved, { ...partial, results: [{ ...partial.results[0], status }] }, 'resume'), null)
+  assert.strictEqual(remainingApprovedPlan(approved, { ...partial, notStarted: ['save'] }, 'resume'), null)
+  assert.throws(() => validatePlanReferences({ operations: [approved.operations[1]] }), /PLAN_REFERENCE_INVALID/)
+  assert.throws(() => validatePlanReferences({ operations: [approved.operations[0], { ...approved.operations[1], input: { id: { $ref: 'create', path: ['result', 'missing'] } } }] },
+    new Map([['project.create', { outputSchema: { type: 'object', properties: { id: {} }, additionalProperties: false } }]])), /不在已声明的业务结果/)
+  assert(isContinuationHandoff('未执行的动作已经准备好，发一句「继续」，我就执行。'))
+  assert(isContinuationHandoff('请回复继续。'))
+  assert(!isContinuationHandoff('正在继续处理原方案，已保存。'))
+  assert(executionPolicy({ planSubmission: { approved: true, result: { status: 'succeeded' } } }).prompt.includes('原方案已经确认'))
+  assert(!executionPolicy({}))
+  assert(!executionPolicy({ stagedPlan: { planId: 'not-yet-shown' } }))
+  assert(executionPolicy({}, true).prompt.includes('完整方案已经准备'))
+  const sceneProposal = '## 场景意图与范围\n展示提示标记。\n\n## 对象部署表\n| 对象 | 地点 |\n| --- | --- |\n| 新标记 | 待创建项目 |'
+  assert(isProposalRestatement(sceneProposal))
+  assert(isProposalRestatement('## 1. 场景意图与范围\n原方案\n## 2. 装备／对象部署表\n|对象|位置|\n|---|---|\n|提示牌|原位|'))
+  assert(isProposalRestatement('## 2. 单元资产与部署表\n原位\n## 3. 动画绑定表\n保持'))
+  assert(!isProposalRestatement('已按原方案完成。'))
+  assert(coverageProblem('complex', sceneProposal, [{ capabilityId: 'project.create' }, { capabilityId: 'app.navigate' }]).includes('不能只确认建项目和导航'))
+  assert.strictEqual(coverageProblem('complex', sceneProposal, [{ capabilityId: 'project.create' }, { capabilityId: 'entity.create' }]), '')
+  const resumed = previousPlan([
+    { role: 'assistant', tool_calls: [{ id: 'plan-call', function: { name: 'host__hesyn__hesyn_plan', arguments: JSON.stringify({ planId: 'approved', title: '已确认方案', operations: [] }) } }] },
+    { role: 'tool', tool_call_id: 'plan-call', content: JSON.stringify({ status: 'succeeded', planId: 'approved', results: [{ status: 'succeeded', target: { projectId: 'a' } }], notStarted: [] }) }
+  ], 'a')
+  assert.strictEqual(resumed.authorization, 'readback-only')
+  assert.strictEqual(resumed.completedCount, 1)
+  const target = { hostInstanceId: 'window', sessionId: 'host-session', projectId: 'a', sceneId: 'a', sceneEpoch: 1, contextGeneration: 2 }
+  const active = { windowTarget: target }
+  assert(synchronizeHostContext(active, { target: { ...target, sceneEpoch: 2, contextGeneration: 4 }, capabilities: [
+    { id: 'entity.create', available: true, permission: 'write' }, { id: 'entity.list', available: true, permission: 'read' }
+  ] }))
+  assert(active.planWriteCapabilities.has('entity.create'))
+  assert(active.readCapabilities.has('entity.list'))
+  assert(!synchronizeHostContext(active, { target }))
+  assert(!synchronizeHostContext(active, { target: { ...active.windowTarget, projectId: 'b', sceneId: 'b' } }))
+  assert(!synchronizeHostContext(active, { target: { ...active.windowTarget, sessionId: 'reconnected' } }))
+  const navigation = completedNavigation('hesyn_plan', { operations: [
+    { operationId: 'created', capabilityId: 'project.create', input: {} },
+    { operationId: 'opened', capabilityId: 'app.navigate', input: { destination: 'scene', projectId: { $ref: 'created', path: ['id'] } } }
+  ] }, { status: 'partial', results: [
+    { operationId: 'created', status: 'succeeded', result: { id: 'b' } },
+    { operationId: 'opened', status: 'succeeded', result: { navigated: true, path: '/workbench/scene' } }
+  ] })
+  assert.strictEqual(navigation.input.projectId, 'b')
+  assert.strictEqual(completedNavigation('hesyn_call', { capabilityId: 'app.navigate' }, { status: 'failed' }), null)
+  console.log('PASS same-project generations refresh without allowing stale, cross-project or reconnected targets; plan navigation resolves real receipts')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-direct-context-'))
   const key = 'direct-fixture-key-0123456789'
   let service, clientId = crypto.randomUUID(), scenario = 'plain', capabilityCalls = 0, slowAborted = 0
   const modelBodies = [], hostCalls = [], mcpCalls = [], clients = new Map()
+  let presentationTrace = null, releaseDelayedParameters = null, delayedContentSeen = null, stopDeltaObservation
   const skillId = '01-app-builtin/sageflow-work-entry'
+  const l2Proposal = '## 改动方案\n\n| 对象 | 动作 |\n| --- | --- |\n| 测试对象 | 按执行清单调整 |'
+  const l3Proposal = [
+    '## 场景意图与范围\n24 秒机房教学，修改本次测试草稿。',
+    '## 对象部署表\n| 对象 | 位置 |\n| --- | --- |\n| 提示牌 A | 复用当前点位 |',
+    '## 阶段与动作表\n| 阶段 | 对象 | 动作 | 时间 |\n| --- | --- | --- | --- |\n| 讲解 | 提示牌 A | 显示说明 | 0–24 秒 |',
+    '## 字幕轨道表\n| 轨道 | 时间 | 文案 |\n| --- | --- | --- |\n| 主字幕 | 0–24 秒 | 机房设备介绍 |',
+    '## 镜头轨道表\n| 机位 | 时间 | 注视 |\n| --- | --- | --- |\n| 固定 | 0–24 秒 | 沿用当前机位 |'
+  ].join('\n\n')
+  assert(isWorkProposal('complex', l3Proposal), 'the complete L3 scene tables are a prepared work proposal')
   const mcpName = 'mcp__workflow_fixture__echo'
-  let extensionCalls = []
+  let extensionCalls = [], handoffs = 0
+  let catalogOperations = []
   let metadataRequests = 0
   const model = http.createServer((req, res) => {
     if (req.method === 'GET') { metadataRequests += 1; res.writeHead(404); res.end(); return }
+    req.setEncoding('utf8')
     let raw = ''; req.on('data', chunk => { raw += chunk }); req.on('end', () => {
       const body = JSON.parse(raw)
       if (req.url === '/fixture-mcp') {
@@ -43,6 +135,13 @@ async function main() {
       }
       modelBodies.push(body)
       const activeResult = body.messages.find(message => message.role === 'tool' && message.tool_call_id === 'active-fixture')
+      const engineRejected = scenario === 'engine-context-unrecoverable' ||
+        (scenario === 'engine-context-active' && body.messages.some(message => message.role === 'tool' && String(message.content).includes('active large detail ')))
+      if (engineRejected) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'the engine rejected this request. Check /health for what this build supports, and that the prompt fits the context.' } }))
+        return
+      }
       const rejectedContext = scenario === 'provider-context-overflow'
         ? body.messages.some(message => message.role === 'assistant' && String(message.content).includes('historical text '))
         : scenario === 'provider-context-overflow-after-tool'
@@ -68,12 +167,80 @@ async function main() {
       }
       const headless = body.messages.some(message => typeof message.content === 'string' && message.content.includes('HEADLESS_WORKFLOW_FIXTURE'))
       const extension = scenario === 'extensions' && extensionCalls.shift()
-      const priorTools = body.messages.filter(message => message.role === 'tool').length
+      const continuationChoices = body.messages.filter(message => message.role === 'tool' && message.tool_call_id?.startsWith('plan_continue_'))
+      const priorTools = body.messages.filter(message => message.role === 'tool').length - continuationChoices.length
+      if (scenario === 'delayed-plan-parameters' && priorTools === 0) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: l3Proposal } }] }) + '\n\n')
+        releaseDelayedParameters = () => {
+          releaseDelayedParameters = null
+          const delta = { tool_calls: [{ index: 0, id: 'delayed-ready-call', type: 'function', function: {
+            name: 'host__hesyn__hesyn_plan', arguments: JSON.stringify({ planId: 'delayed-ready-plan', title: '机房教学确认就绪', operations: [{
+              operationId: 'delayed-ready-opacity', capabilityId: 'layer.set-opacity', input: { layerId: 'fixture-layer', opacity: 0.5 }, summary: '调整教学底图透明度'
+            }] })
+          } }] }
+          res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n')
+        }
+        res.once('close', () => { releaseDelayedParameters = null })
+        return
+      }
+      const premature = priorTools === 1 && ((scenario === 'stage-auto-continue' && handoffs++ === 0) ||
+        (scenario === 'stage-continue-card' && !continuationChoices.length))
       const hostTool = scenario === 'navigate-then-read' ? [
         ['hesyn_call', { capabilityId: 'app.navigate', input: { destination: 'scene', projectId: 'project-a' } }],
         ['entity_list', {}]
-      ][priorTools] : scenario === 'project-catalog' && priorTools === 0 && ['hesyn_call', { capabilityId: 'project.list', input: {} }]
-      const delta = extension
+      ][priorTools] : ['project-catalog', 'engine-context-active', 'proactive-active-context', 'proactive-active-growth'].includes(scenario) && priorTools < (scenario === 'proactive-active-growth' ? 2 : 1)
+        ? ['hesyn_call', { capabilityId: 'project.list', input: {} }]
+        : scenario === 'resource-catalog' && priorTools === 0 && ['hesyn_call', { capabilityId: 'resource.search', input: { query: '展板' } }]
+      const delta = scenario === 'semantic-l3' && !body.tools?.length
+        ? { content: '{"level":"L3","intent":"OTHER"}' }
+        : scenario === 'choice-card' && priorTools === 0
+        ? { tool_calls: [{ index: 0, id: 'choice-fixture', type: 'function', function: {
+          name: 'request_user_choice', arguments: JSON.stringify({ title: '选择说明方式', prompt: '请选择一种说明方式',
+            options: [{ id: 'short', label: '简短' }, { id: 'detail', label: '详细' }] })
+        } }] }
+        : premature ? { content: '剩余动作已经准备好，请回复「继续」，我再提交。' }
+        : scenario === 'plan-resume' && priorTools === 0
+        ? { content: l2Proposal, tool_calls: [{ index: 0, id: 'resume-call', type: 'function', function: {
+          name: 'host__hesyn__hesyn_plan', arguments: JSON.stringify({ planId: 'resume-fixture', title: '一次确认续做原清单', operations: [
+            { operationId: 'r1', capabilityId: 'layer.set-opacity', summary: '第一项', input: { layerId: 'fixture-layer', opacity: 0.2 } },
+            { operationId: 'r2', capabilityId: 'layer.set-opacity', summary: '第二项', input: { layerId: 'fixture-layer', opacity: { $ref: 'r1', path: ['result', 'opacity'] } } },
+            { operationId: 'r3', capabilityId: 'layer.set-opacity', summary: '第三项', input: { layerId: 'fixture-layer', opacity: 0.6 } }
+          ] })
+        } }] }
+        : ['staged-plan', 'stage-auto-continue', 'stage-continue-card'].includes(scenario) && priorTools < 3
+        ? { ...(priorTools === 0 ? { content: l2Proposal } : {}), tool_calls: [{ index: 0, id: 'staged-' + priorTools, type: 'function', function: {
+          name: 'host__hesyn__hesyn_plan', arguments: JSON.stringify({ planId: 'staged-plan', title: '完整分片方案',
+            action: priorTools === 2 ? 'execute' : 'stage', operations: [{ operationId: 'staged-' + priorTools,
+              capabilityId: 'layer.set-opacity', summary: '依次调整透明度', input: { layerId: 'fixture-layer', opacity: 0.2 + priorTools * 0.1 } }] })
+        } }] }
+        : scenario === 'semantic-overview' && !body.tools?.length
+        ? { content: '{"intent":"VIEW_SCENE_OVERVIEW"}' }
+        : ['l3-proposal', 'semantic-l3'].includes(scenario) && priorTools < 2
+        ? { ...(priorTools ? { content: l3Proposal } : {}), tool_calls: [{ index: 0, id: 'proposal-' + priorTools, type: 'function', function: {
+          name: 'host__hesyn__hesyn_plan', arguments: JSON.stringify({
+            planId: 'proposal-plan', title: '机房教学演示', operations: [{
+              operationId: 'proposal-opacity', capabilityId: 'layer.set-opacity', input: { layerId: 'fixture-layer', opacity: 0.5 }, summary: '调整测试底图透明度'
+            }]
+          })
+        } }] }
+        : ['catalog-plan', 'catalog-batch'].includes(scenario) && priorTools === 0
+        ? { content: l2Proposal, tool_calls: [{ index: 0, id: scenario, type: 'function', function: {
+          name: 'host__hesyn__hesyn_' + (scenario === 'catalog-plan' ? 'plan' : 'batch'),
+          arguments: JSON.stringify(scenario === 'catalog-plan'
+            ? { planId: 'catalog-plan', title: '演示对象与动画', operations: catalogOperations }
+            : { operations: catalogOperations.map(({ summary, ...item }) => item) })
+        } }] }
+        : scenario === 'visual-plan' && priorTools === 0
+        ? { content: l2Proposal, tool_calls: [{ index: 0, id: 'visual-plan-fixture', type: 'function', function: {
+          name: 'host__hesyn__hesyn_plan', arguments: JSON.stringify({
+            planId: 'visual-fit', title: '调整示例底图透明度', operations: [{
+              operationId: 'opacity-1', capabilityId: 'layer.set-opacity', input: { layerId: 'fixture-layer', opacity: 0.5 },
+              summary: '把示例底图透明度设为 50%'
+            }]
+          })
+        } }] }
+        : extension
         ? { tool_calls: [{ index: 0, id: 'extension-' + extension.name, type: 'function', function: { name: extension.name, arguments: JSON.stringify(extension.args) } }] }
         : hostTool
         ? { tool_calls: [{ index: 0, id: 'navigate-fixture-' + priorTools, type: 'function', function: {
@@ -125,7 +292,13 @@ async function main() {
             }
             if (command.method === 'tools.call') {
               hostCalls.push({ clientId: id, command })
+              if (presentationTrace) presentationTrace.push({ kind: 'host-dispatch', clientId: id, command })
               if (!client.autoReply) continue
+              if (command.tool === 'hesyn_plan' && client.planResults?.length) {
+                const result = client.planResults.shift()
+                request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: result.status, result }).catch(() => {})
+                continue
+              }
               if (command.tool === 'hesyn_batch' && client.batchResult) {
                 const result = client.batchResult
                 request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: result.status, result }).catch(() => {})
@@ -146,7 +319,13 @@ async function main() {
                   } }
                 : command.args?.capabilityId === 'project.list'
                   ? { status: 'succeeded', result: client.projectCatalog || [{ id: 'project-a', name: '测试项目' }] }
-                : command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
+                  : command.args?.capabilityId === 'workbench.view.set'
+                    ? { status: 'succeeded', result: { mode: 'scene' } }
+                    : command.args?.capabilityId === 'entity.list'
+                      ? { status: 'succeeded', result: client.sceneCatalog || { items: [{ id: 'civil-unit', name: '空调机组 A' }] } }
+                      : command.args?.capabilityId === 'workbench.entity.locate'
+                        ? { status: 'succeeded', result: { entityId: command.args.input.entityId } }
+                        : command.tool === 'entity_list' ? { items: [], fixture: 'own-project' } : { capabilities: [{ id: 'one' }, { id: 'two' }, { id: 'three' }] }
               const reply = () => request(port(), 'POST', '/api/v1/direct/tool-result', key, { clientId: id, protocolVersion: 1, id: command.id, status: 'succeeded', result }).catch(() => {})
               if (result.timings) setTimeout(reply, 35)
               else reply()
@@ -186,6 +365,9 @@ async function main() {
       const result = await request(port(), 'GET', route + '/events?after=0', token)
       const finished = result.body.events.map(row => row.event).find(event => event.type === 'finished' && event.requestId === id)
       if (finished) return finished
+      const waiting = (await request(port(), 'GET', route + '/approvals', token)).body.approvals
+      for (const approval of waiting.filter(item => item.request.kind === 'plan'))
+        assert.strictEqual((await request(port(), 'POST', route + '/approvals/' + approval.id, token, { approved: true })).status, 200)
       await new Promise(resolve => setTimeout(resolve, 25))
     }
     throw Error('DIRECT_MESSAGE_STALLED: model requests=' + modelBodies.length)
@@ -215,17 +397,43 @@ async function main() {
     service = await createService({ home, config: { publicOrigin: 'http://127.0.0.1:8080', host: '127.0.0.1', port: 0, users: [], hosts: [], directKey: key, allowPanelSettings: true,
       sageflowExtensions: { mcpTools: [mcpName], projectKnowledge: { 'project-a': baseId } }
     } })
+    const originalEvent = service.repo.event.bind(service.repo)
+    service.repo.event = (sessionId, event) => {
+      const row = originalEvent(sessionId, event)
+      const trace = presentationTrace
+      if (trace) {
+        trace.push({ kind: 'event', sessionId, event })
+        if (event.type === 'assistant:message' && event.text === l3Proposal)
+          queueMicrotask(() => trace.push({ kind: 'proposal-microtask', requestId: event.requestId }))
+      }
+      return row
+    }
+    stopDeltaObservation = service.plugins.get('telemetry').collector.on(event => {
+      if (scenario === 'delayed-plan-parameters' && event.type === 'telemetry.model.first-delta' && delayedContentSeen)
+        delayedContentSeen()
+    })
     service.plugins.options.settings.update({ baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'fixture', model: 'fixture-model', maxIterations: 4, maxTokens: 4096 })
     async function context(sceneId, marker, owner = clientId) { return request(port(), 'POST', '/api/v1/direct/context', key, { clientId: owner, sceneId, page: { kind: marker }, equipment: [{ name: 'fixture-large-detail'.repeat(256) }] }) }
 
     clientA = await connect(clientId)
     assert.strictEqual((await context('project-a', 'first-context')).status, 200)
+    const catalogIndex = { id: 'project.list', available: true, permission: 'read', risk: 'low' }
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: 'project-a', capabilityDefinitions: [{ ...catalogIndex,
+        description: 'catalog metadata '.repeat(12000),
+        inputSchema: { type: 'object', properties: { cachedContract: { type: 'string' } } }
+      }], capabilities: [catalogIndex]
+    })).status, 200)
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      clientId, sceneId: 'project-a', page: { kind: 'first-context' }, capabilities: [catalogIndex]
+    })).status, 200)
     panelA = await openSession('project-a')
     let first = await send(panelA.route, panelA.token, 'direct_context_first')
     assert.notStrictEqual(first.failed, true); assert(first.messages.some(m => m.role === 'assistant' && m.content === '普通回答正常。'))
     assert(Number.isSafeInteger(first.messages[0].elapsedMs) && first.messages[0].elapsedMs >= 0)
     assert.strictEqual(clientA.contextRequests, 0); assert.strictEqual(modelBodies.length, 1)
     assert(modelBodies[0].messages.some(m => m.role === 'user' && m.content.includes('first-context')))
+    assert(JSON.stringify(modelBodies[0].messages).includes('cachedContract'), 'route status updates must retain the handshake schema')
     assert(!JSON.stringify(modelBodies[0].messages).includes('fixture-large-detail'))
     assert.strictEqual(modelBodies[0].max_tokens, 4096)
     assert.strictEqual(metadataRequests, 0)
@@ -383,11 +591,301 @@ async function main() {
       assert.strictEqual(timing.elapsedMs, timing.routingMs + timing.hostMs)
     }
     console.log('PASS named and ordinal navigation use the full project list and report per-turn timing without model calls')
+    const beforeViewCalls = hostCalls.length
+    const unavailableView = await send(historical.route, token.body.token, 'view_wrong_page', '看全部实体')
+    assert(unavailableView.messages.at(-1).content.includes('请先打开场景构建'))
+    const viewContext = { clientId, sceneId: 'project-a', page: { kind: 'scene', ready: true },
+      capabilities: [
+        { id: 'workbench.view.set', available: true, permission: 'command', risk: 'low' },
+        { id: 'entity.list', available: true, permission: 'read', risk: 'low' },
+        { id: 'workbench.entity.locate', available: true, permission: 'command', risk: 'low' },
+        { id: 'layer.set-opacity', available: true, permission: 'command', risk: 'low' },
+        { id: 'entity.create', available: true, permission: 'write', risk: 'low' }
+      ] }
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, { ...viewContext, equipment: [] })).status, 200)
+    const emptyView = await send(historical.route, token.body.token, 'view_empty', '看全部实体')
+    assert(emptyView.messages.at(-1).content.includes('没有可见实体'))
+    assert.strictEqual(hostCalls.length, beforeViewCalls)
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      ...viewContext, equipment: [{ id: 'fixture', visible: true }]
+    })).status, 200)
+    const allView = await send(historical.route, token.body.token, 'view_all', '看全部实体')
+    assert(allView.messages.at(-1).content.includes('已切到全量视角'))
+    assert.strictEqual(modelBodies.length, navigationModels)
+    assert.strictEqual(hostCalls.length, beforeViewCalls + 1)
+    assert.deepStrictEqual(hostCalls.at(-1).command.args, { capabilityId: 'workbench.view.set', input: { view: 'all-equipment' } })
+    assert.strictEqual(hostCalls.at(-1).command.hostApproval, undefined)
+    const directCases = [
+      ['跳到整个场景全局视角', 'workbench.view.set', '已切到全量视角'],
+      ['这个画面挤得慌，退开点，让对象一起入镜', 'workbench.view.set', '已切到全量视角'],
+      ['看全部实体，别动我隐藏的对象', 'workbench.view.set', '已切到全量视角'],
+      ['别切镜头，给我看全部实体的名字', 'entity.list', '空调机组 A'],
+      ['当前场景有多少对象', 'entity.list', '1 个实体'],
+      ['别切“镜头”，给我看全部装备的名字', 'entity.list', '空调机组 A'],
+      ['看全部装备', 'workbench.view.set', '已切到全量视角']
+    ]
+    for (const [text, capabilityId, expected] of directCases) {
+      const calls = hostCalls.length
+      const result = await send(historical.route, token.body.token, 'view_alias_' + calls, text)
+      assert(result.messages.at(-1).content.includes(expected))
+      assert.strictEqual(hostCalls.length, calls + 1)
+      assert.strictEqual(hostCalls.at(-1).command.args.capabilityId, capabilityId)
+    }
+    const lookupStart = hostCalls.length
+    const located = await send(historical.route, token.body.token, 'view_locate_named', '定位空调机组 A')
+    assert(located.messages.at(-1).content.includes('已定位到'))
+    assert.deepStrictEqual(hostCalls.slice(lookupStart).map(row => row.command.args), [
+      { capabilityId: 'entity.list', input: {} },
+      { capabilityId: 'workbench.entity.locate', input: { entityId: 'civil-unit' } }
+    ])
+    const exhibitName = '展板：雷达原理，别切镜头'
+    clientA.sceneCatalog = { items: [{ id: 'exhibit', name: exhibitName }] }
+    const exhibitStart = hostCalls.length
+    const exhibit = await send(historical.route, token.body.token, 'view_quoted_exhibit', '定位实体「' + exhibitName + '」')
+    assert(exhibit.messages.at(-1).content.includes(exhibitName))
+    assert.deepStrictEqual(hostCalls.slice(exhibitStart).map(row => row.command.args), [
+      { capabilityId: 'entity.list', input: {} },
+      { capabilityId: 'workbench.entity.locate', input: { entityId: 'exhibit' } }
+    ])
+    const fixedCamera = await send(historical.route, token.body.token, 'view_quoted_fixed_camera', '不要切“镜头”，给我看全部装备的名字')
+    assert(fixedCamera.messages.at(-1).content.includes(exhibitName))
+    assert.strictEqual(hostCalls.length, exhibitStart + 3)
+    assert.strictEqual(hostCalls.at(-1).command.args.capabilityId, 'entity.list')
+    clientA.sceneCatalog = { items: [{ id: 'first-page', name: '空调机组 A' }], hasMore: true }
+    const partialStart = hostCalls.length
+    const partial = await send(historical.route, token.body.token, 'view_partial', '定位空调机组 A')
+    assert.strictEqual(partial.failed, true)
+    assert.strictEqual(hostCalls.length, partialStart + 1)
+    delete clientA.sceneCatalog
+    assert.strictEqual(modelBodies.length, navigationModels)
+    console.log('PASS L1 overview, names, count and unique location observe constraints without model requests')
     assert.strictEqual((await context('project-a', 'scene')).status, 200)
     const returned = await send(historical.route, token.body.token, 'direct_return_home', '回主页')
     assert(returned.messages.some(message => message.role === 'assistant' && message.content.includes('已切到主页')))
     assert.deepStrictEqual(hostCalls.at(-1).command.args.input, { destination: 'home' })
     assert.strictEqual(modelBodies.length, navigationModels)
+    const transientTarget = { hostInstanceId: clientId, sessionId: 'host-test', projectId: 'project-a', sceneId: 'project-a', contextGeneration: 9, sceneEpoch: 1 }
+    assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
+      ...viewContext, target: transientTarget, hostApproval: true, hostApprovalVersion: 2, hostPlan: true, hostPlanApproval: true,
+      capabilities: [...viewContext.capabilities,
+        ...['resource.search', 'animation.get', 'animation.presets', 'layer.list'].map(id => ({ id, available: true, permission: 'read' })),
+        { id: 'entity.delete', available: true, permission: 'write', risk: 'high' },
+        { id: 'animation.preset.add', available: true, permission: 'command', risk: 'low' },
+        { id: 'future.scene.export', available: true, permission: 'command', risk: 'high' },
+        { id: 'entity.get', available: false, permission: 'read' }]
+    })).status, 200)
+    const beforeCatalog = { host: hostCalls.length, model: modelBodies.length }
+    const catalogReply = await send(historical.route, token.body.token, 'direct_inventory', '你把你能干的能力全部列出来我看看')
+    const inventory = catalogReply.messages.at(-1).content
+    assert(inventory.includes('宿主登记 **13** 项能力，当前页面就绪 **12** 项'))
+    assert(inventory.includes('只读查询（5 项）') && inventory.includes('即时操作（2 项）') && inventory.includes('可提交执行清单（7 项）'))
+    for (const id of ['entity.list', 'resource.search', 'animation.get', 'animation.presets', 'layer.list', 'workbench.entity.locate', 'layer.set-opacity', 'entity.create', 'entity.delete', 'animation.preset.add', 'future.scene.export']) {
+      assert(inventory.includes('`' + id + '`'), id)
+    }
+    assert(inventory.indexOf('`entity.get`') > inventory.indexOf('等待对应页面就绪'))
+    assert.strictEqual(hostCalls.length, beforeCatalog.host)
+    assert.strictEqual(modelBodies.length, beforeCatalog.model)
+    console.log('PASS callable capability inventory follows current host availability without model or tool calls')
+    scenario = 'resource-catalog'
+    await send(historical.route, token.body.token, 'resource_catalog', '查一下资料库里的展板资源')
+    assert.strictEqual(hostCalls.length, beforeCatalog.host + 1)
+    assert.strictEqual(hostCalls.at(-1).command.args.capabilityId, 'resource.search')
+    scenario = 'semantic-overview'
+    const beforeSemantic = hostCalls.length
+    const beforeClassification = modelBodies.length
+    await send(historical.route, token.body.token, 'semantic_overview', '把镜头拉远些，我想把面前的一组设备都看清楚。')
+    assert.strictEqual(modelBodies.length, beforeClassification + 1)
+    assert.strictEqual(modelBodies.at(-1).tools, undefined)
+    assert.strictEqual(hostCalls.length, beforeSemantic + 1)
+    assert.deepStrictEqual(hostCalls.at(-1).command.target, transientTarget)
+    assert.strictEqual(hostCalls.at(-1).command.hostApproval, undefined)
+    await send(historical.route, token.body.token, 'semantic_no_camera', '别切镜头，我只想知道清单有哪些名字。')
+    assert.strictEqual(modelBodies.length, beforeClassification + 2)
+    assert.strictEqual(hostCalls.length, beforeSemantic + 1)
+    console.log('PASS semantic fallback uses one model request without tools, then validates one host call')
+    catalogOperations = ['entity.create', 'animation.preset.add', 'entity.delete', 'future.scene.export'].map((capabilityId, index) => ({
+      operationId: 'catalog-' + index, capabilityId, input: {}, summary: '演示编辑测试 ' + index
+    }))
+    scenario = 'catalog-plan'
+    const beforeCatalogPlan = hostCalls.length
+    await send(historical.route, token.body.token, 'catalog_plan', '创建演示对象并绑定动画，再清理测试对象和导出')
+    assert.strictEqual(hostCalls.length, beforeCatalogPlan + 1)
+    assert.strictEqual(hostCalls.at(-1).command.tool, 'hesyn_plan')
+    assert.deepStrictEqual(hostCalls.at(-1).command.args.operations, catalogOperations)
+    assert.strictEqual(hostCalls.at(-1).command.hostApproval, true)
+    scenario = 'catalog-batch'
+    await send(historical.route, token.body.token, 'catalog_batch', '批量执行这些已确定的演示编辑操作')
+    assert.strictEqual(hostCalls.length, beforeCatalogPlan + 2)
+    assert.strictEqual(hostCalls.at(-1).command.tool, 'hesyn_batch')
+    catalogOperations = [{ operationId: 'not-ready', capabilityId: 'entity.unregistered', input: {}, summary: '查询未登记能力应被拒绝' }]
+    scenario = 'catalog-plan'
+    await send(historical.route, token.body.token, 'catalog_unavailable', '读取这个尚未就绪的对象')
+    assert.strictEqual(hostCalls.length, beforeCatalogPlan + 2)
+    console.log('PASS every available registered capability, including high-risk and new IDs, reaches plans and batches')
+    scenario = 'visual-plan'
+    const beforeVisualModel = modelBodies.length
+    const beforeVisualHost = hostCalls.length
+    await send(historical.route, token.body.token, 'visual_plan', '把示例底图透明度设成50%')
+    const deliveredPlan = hostCalls.slice(beforeVisualHost)
+    assert.strictEqual(deliveredPlan.length, 1)
+    assert.strictEqual(deliveredPlan[0].command.tool, 'hesyn_plan')
+    assert.strictEqual(deliveredPlan[0].command.args.operations[0].capabilityId, 'layer.set-opacity')
+    assert(modelBodies[beforeVisualModel].messages.some(message =>
+      message.role === 'user' && typeof message.content === 'string' &&
+      message.content.includes('"planWriteCapabilities"') && message.content.includes('"layer.set-opacity"') &&
+      message.content.includes('"readCapabilities"') && message.content.includes('"resource.search"') &&
+      message.content.includes('"entity.create"') && message.content.includes('"entity.delete"')))
+    console.log('PASS plan discovery matches available display commands and approved plans reach SageFlow')
+    for (const [scenarioName, text] of [
+      ['l3-proposal', '制作完整的机房教学演示'],
+      ['semantic-l3', '在大厅部署一组设备，让它们轮流显示说明']
+    ]) {
+      scenario = scenarioName
+      const mark = hostCalls.length
+      const trace = presentationTrace = []
+      const reply = await send(historical.route, token.body.token, scenarioName, text)
+      presentationTrace = null
+      assert.strictEqual(hostCalls.length, mark + 1)
+      assert(reply.messages.some(message => message.role === 'tool' && message.content.includes('PROPOSAL_REQUIRED')))
+      assert(reply.messages.some(message => message.role === 'assistant' && message.content === l3Proposal))
+      const preparation = trace.map(row => row.kind === 'event' && row.event.type === 'tool:start' && row.event.args?.planId === 'proposal-plan').lastIndexOf(true)
+      const proposal = trace.findIndex(row => row.kind === 'event' && row.event.type === 'assistant:message' && row.event.text === l3Proposal)
+      const approval = trace.findIndex(row => row.kind === 'event' && row.event.type === 'approval' && row.event.request?.planId === 'proposal-plan')
+      const dispatch = trace.findIndex(row => row.kind === 'host-dispatch' && row.command.tool === 'hesyn_plan' && row.command.args?.planId === 'proposal-plan')
+      assert(preparation >= 0 && preparation < proposal && proposal < approval && approval < dispatch,
+        'tool preparation must precede the published complete proposal, approval and actual host dispatch')
+      const audit = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+      assert(audit.some(row => row.action === 'message.work_mode' && row.requestId === scenarioName && row.mode === 'complex'))
+    }
+    console.log('PASS L3 routing compiles first, then publishes complete proposal and approval before actual business dispatch')
+    scenario = 'delayed-plan-parameters'
+    const delayedRequestId = 'delayed_plan_parameters'
+    const delayedCalls = hostCalls.length, delayedModels = modelBodies.length
+    const delayedTrace = presentationTrace = []
+    const prefixConsumed = new Promise(resolve => { delayedContentSeen = resolve })
+    const delayedStarted = await request(port(), 'POST', historical.route + '/messages', token.body.token, {
+      text: '制作完整的机房教学演示，按阶段编排对象动作及字幕', requestId: delayedRequestId
+    })
+    assert.strictEqual(delayedStarted.status, 202)
+    await Promise.race([prefixConsumed, new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('DELAYED_MODEL_PREFIX_NOT_CONSUMED')), 3000)
+      prefixConsumed.finally(() => clearTimeout(timer))
+    })])
+    delayedContentSeen = null
+    assert.strictEqual(typeof releaseDelayedParameters, 'function', 'the model parameters remain gated after its prose reached the Agent')
+    assert.strictEqual(hostCalls.length, delayedCalls)
+    assert(!delayedTrace.some(row => row.kind === 'event' && ['assistant:delta', 'assistant:message', 'approval'].includes(row.event.type)),
+      'draft prose, incomplete parameters and approval must remain unpublished while the model is still preparing')
+    assert.strictEqual((await request(port(), 'GET', historical.route + '/approvals', token.body.token)).body.approvals.length, 0)
+    releaseDelayedParameters()
+    await waitFor(() => delayedTrace.some(row => row.kind === 'event' && row.event.type === 'approval' && row.event.request?.planId === 'delayed-ready-plan'), 'complete manifest approval')
+    const readyProposal = delayedTrace.findIndex(row => row.kind === 'event' && row.event.type === 'assistant:message' && row.event.text === l3Proposal)
+    const readyApproval = delayedTrace.findIndex(row => row.kind === 'event' && row.event.type === 'approval' && row.event.request?.planId === 'delayed-ready-plan')
+    const afterProposalTurn = delayedTrace.findIndex(row => row.kind === 'proposal-microtask')
+    const readyPreparation = delayedTrace.findIndex(row => row.kind === 'event' && row.event.type === 'tool:start' && row.event.args?.planId === 'delayed-ready-plan')
+    assert(readyPreparation >= 0 && readyPreparation < readyProposal && readyProposal < readyApproval && readyApproval < afterProposalTurn,
+      'after compilation the complete proposal and its approval must be published in one synchronous turn')
+    assert.strictEqual(modelBodies.length, delayedModels + 1, 'a ready approval does not wait for another model request')
+    assert.strictEqual(hostCalls.length, delayedCalls, 'business calls still wait for the single user approval')
+    const delayedApprovals = (await request(port(), 'GET', historical.route + '/approvals', token.body.token)).body.approvals
+    assert.strictEqual(delayedApprovals.length, 1)
+    assert.strictEqual(delayedApprovals[0].request.planId, 'delayed-ready-plan')
+    assert.strictEqual((await request(port(), 'POST', historical.route + '/approvals/' + delayedApprovals[0].id, token.body.token, { approved: true })).status, 200)
+    await waitFor(() => delayedTrace.some(row => row.kind === 'event' && row.event.type === 'finished' && row.event.requestId === delayedRequestId), 'approved delayed manifest completion')
+    presentationTrace = null
+    assert.strictEqual(hostCalls.length, delayedCalls + 1, 'the approved business manifest is dispatched exactly once')
+    assert.strictEqual(delayedTrace.filter(row => row.kind === 'event' && row.event.type === 'assistant:message' && row.event.text === l3Proposal).length, 1)
+    const delayedFinished = delayedTrace.find(row => row.kind === 'event' && row.event.type === 'finished' && row.event.requestId === delayedRequestId).event
+    assert.notStrictEqual(delayedFinished.failed, true)
+    assert(delayedFinished.messages.some(message => message.role === 'assistant' && message.content === l3Proposal), 'raw proposal text stays in the normal conversation history')
+    const preparationAudit = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+      .filter(row => row.action === 'host.plan.preparation' && row.requestId === delayedRequestId)
+    assert.deepStrictEqual(preparationAudit.map(row => row.phase), ['instructions-started', 'proposal-ready', 'card-ready'])
+    assert(preparationAudit.every(row => Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= 0))
+    assert(preparationAudit.every(row => !['input', 'operations', 'text', 'proposal', 'args', 'messages'].some(key => Object.hasOwn(row, key))), 'preparation telemetry contains numeric timing, never business payloads')
+    console.log('PASS delayed model parameters stay private; validated proposal and approval appear in one turn, then execute once after confirmation')
+    scenario = 'staged-plan'
+    const stagedCalls = hostCalls.length
+    await send(historical.route, token.body.token, 'staged_plan', '按清单调整这些已确定的图层参数')
+    assert.strictEqual(hostCalls.length, stagedCalls + 1, 'staging must not dispatch business calls')
+    assert.strictEqual(hostCalls.at(-1).command.args.operations.length, 3)
+    assert.strictEqual(hostCalls.at(-1).command.approvedPlanId, 'staged-plan')
+    const stagedAudit = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+    assert.strictEqual(stagedAudit.filter(row => row.action === 'approval.requested' && row.planId === 'staged-plan').length, 1)
+    scenario = 'stage-auto-continue'; handoffs = 0
+    const automaticCalls = hostCalls.length
+    const automatic = await send(historical.route, token.body.token, 'stage_auto_continue', '按清单调整这些已确定的图层参数')
+    assert.notStrictEqual(automatic.failed, true)
+    assert.strictEqual(hostCalls.length, automaticCalls + 1)
+    assert.strictEqual(hostCalls.at(-1).command.args.operations.length, 3)
+    assert(!automatic.messages.some(message => message.role === 'assistant' && isContinuationHandoff(message.content)))
+    for (const choiceId of ['continue', 'stop']) {
+      scenario = 'stage-continue-card'
+      const before = hostCalls.length
+      const reply = send(historical.route, token.body.token, 'stage_card_' + choiceId, '按清单调整这些已确定的图层参数')
+      let continuation
+      for (let index = 0; index < 100 && !continuation; index++) {
+        continuation = (await request(port(), 'GET', historical.route + '/approvals', token.body.token)).body.approvals.find(item => item.request.title === '继续原方案')
+        if (!continuation) await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      assert(continuation, 'unfinished plans need clickable recovery options')
+      assert.deepStrictEqual(continuation.request.options.map(item => item.label), ['继续执行', '停止本次任务'])
+      assert.strictEqual((await request(port(), 'POST', historical.route + '/approvals/' + continuation.id, token.body.token, { approved: true, choiceId })).status, 200)
+      const finished = await reply
+      assert.strictEqual(hostCalls.length, before + (choiceId === 'continue' ? 1 : 0))
+      if (choiceId === 'stop') assert.strictEqual(finished.execution.status, 'cancelled')
+      else assert.notStrictEqual(finished.failed, true)
+    }
+    console.log('PASS unfinished plans continue automatically; repeated handoffs use inline continue/stop cards without replaying successful calls')
+    for (const mode of ['resume', 'no-progress', 'uncertain']) {
+      scenario = 'plan-resume'
+      const mark = hostCalls.length
+      const first = { operationId: 'r1', capabilityId: 'layer.set-opacity', status: mode === 'uncertain' ? 'uncertain' : 'succeeded', result: { opacity: 0.2 } }
+      clientA.planResults = [{ status: mode === 'uncertain' ? 'uncertain' : 'partial', planId: 'resume-fixture', results: [first], notStarted: ['r2', 'r3'] },
+        mode === 'no-progress' ? { status: 'partial', results: [], notStarted: ['r2', 'r3'], issue: '测试：仍未就绪' }
+          : { status: 'succeeded', results: ['r2', 'r3'].map(operationId => ({ operationId, status: 'succeeded' })), notStarted: [] }]
+      const reply = await send(historical.route, token.body.token, 'confirmed_suffix_' + mode, '按清单调整这些已确定的图层参数')
+      if (mode === 'no-progress') assert.strictEqual(reply.failed, true, 'an unresolved plan must not be reported as completed or ask for another continuation')
+      else assert.notStrictEqual(reply.failed, true, JSON.stringify({ mode, last: reply.messages.at(-1) }))
+      assert.strictEqual(hostCalls.length, mark + 2, 'uncertain execution must be queried once, never replayed')
+      const result = JSON.parse(reply.messages.find(message => message.role === 'tool' && message.tool_call_id === 'resume-call').content)
+      assert.strictEqual(result.status, mode === 'resume' ? 'succeeded' : mode === 'uncertain' ? 'uncertain' : 'partial')
+      assert.strictEqual(result.results.filter(item => item.operationId === 'r1').length, 1)
+      if (mode !== 'uncertain') {
+        const suffix = hostCalls.at(-1).command
+        assert.strictEqual(suffix.args.operations[0].operationId, 'r2')
+        assert.strictEqual(suffix.args.operations[0].input.opacity, 0.2)
+        assert.strictEqual(suffix.approvedPlanId, suffix.args.planId)
+      }
+      const audit = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+      assert.strictEqual(audit.filter(row => row.action === 'approval.requested' && row.planId === 'resume-fixture').length, ['resume','no-progress','uncertain'].indexOf(mode) + 1)
+      delete clientA.planResults
+    }
+    console.log('PASS one confirmed plan resumes only its unstarted suffix; no-progress and uncertain receipts never replay completed effects')
+    scenario = 'choice-card'
+    const choiceReply = send(historical.route, token.body.token, 'choice_card', '请给我两种可选择的说明方式')
+    let choice
+    for (let index = 0; index < 100 && !choice; index++) {
+      choice = (await request(port(), 'GET', historical.route + '/approvals', token.body.token)).body.approvals.find(item => item.request.kind === 'choice')
+      if (!choice) await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert(choice)
+    assert.strictEqual((await request(port(), 'POST', historical.route + '/approvals/' + choice.id, token.body.token, { approved: true, choiceId: 'forged' })).status, 400)
+    assert.strictEqual((await request(port(), 'POST', historical.route + '/approvals/' + choice.id, token.body.token, { approved: true, choiceId: 'short' })).status, 200)
+    assert.notStrictEqual((await choiceReply).failed, true)
+    assert(modelBodies.at(-1).messages.some(message => message.role === 'tool' && message.content.includes('"choiceId":"short"')))
+    const cancelledChoice = send(historical.route, token.body.token, 'cancel_choice', '再给我一张选择卡片')
+    let pendingChoice
+    for (let index = 0; index < 100 && !pendingChoice; index++) {
+      pendingChoice = (await request(port(), 'GET', historical.route + '/approvals', token.body.token)).body.approvals.find(item => item.request.kind === 'choice')
+      if (!pendingChoice) await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert(pendingChoice)
+    assert.strictEqual((await request(port(), 'POST', historical.route + '/cancel', token.body.token, {})).status, 200)
+    const cancelledChoiceReply = await cancelledChoice
+    assert(cancelledChoiceReply.failed || cancelledChoiceReply.execution?.status === 'cancelled')
+    assert.strictEqual((await request(port(), 'GET', historical.route + '/approvals', token.body.token)).body.approvals.length, 0)
+    console.log('PASS stage chunks dispatch once with one inline confirmation; choice cards validate options and resume the same turn')
     const previousTarget = { hostInstanceId: clientId, sessionId: 'host-test', projectId: null, sceneId: null, contextGeneration: 10, sceneEpoch: 0 }
     assert.strictEqual((await request(port(), 'POST', '/api/v1/direct/context', key, {
       clientId, sceneId: null, page: { kind: 'home', path: '/', ready: true }, target: previousTarget, hostApproval: true
@@ -479,7 +977,8 @@ async function main() {
     const finalContextStart = modelBodies.length
     const contextFailure = await send(historical.route, token.body.token, 'provider_context_error', '继续分析', undefined, [])
     assert.strictEqual(contextFailure.failed, true)
-    assert(contextFailure.messages.some(message => typeof message.content === 'string' && message.content.includes('模型的上下文容量不足')))
+    assert(contextFailure.messages.some(message => typeof message.content === 'string' && message.content.includes('当前进度已保留')))
+    assert(!contextFailure.messages.some(message => typeof message.content === 'string' && message.content.includes('LLM_HTTP_400')))
     assert.strictEqual(modelBodies.length, finalContextStart + 1)
 
     const oldLog = ['开始编译', 'npm run typecheck', 'src/example.ts:12 error TS2322: Type mismatch',
@@ -513,6 +1012,41 @@ async function main() {
     assert.deepStrictEqual(cardResult.messages.slice(0, cardHistory.length), cardHistory)
     scenario = 'plain'
     console.log('PASS automatic task card keeps three original turns, recalls exact log lines, and retries context rejection without repeating tools')
+    const activeCatalog = Array.from({ length: 5 }, (_, index) => ({ id: 'active-' + index, name: '测试项目 ' + index, description: 'active large detail '.repeat(2000) }))
+    clientA.projectCatalog = activeCatalog
+    for (const [testScenario, windowTokens, expectedRequests, expectedCalls] of [
+      ['engine-context-active', 131072, 3, 1],
+      ['proactive-active-context', 32768, 2, 1],
+      ['proactive-active-growth', 32768, 3, 2]
+    ]) {
+      scenario = testScenario
+      service.plugins.options.settings.update({ contextWindowTokens: windowTokens, maxTokens: 1024 })
+      const modelBefore = modelBodies.length, hostBefore = hostCalls.length
+      const result = await send(historical.route, token.body.token, testScenario, '检查项目描述', undefined, [])
+      assert.notStrictEqual(result.failed, true)
+      assert.strictEqual(modelBodies.length, modelBefore + expectedRequests)
+      assert.strictEqual(hostCalls.length, hostBefore + expectedCalls)
+      const sent = modelBodies.at(-1).messages.find(message => message.role === 'tool')
+      assert(sent.content.includes('[工具结果摘要，历史消息 '))
+      assert(sent.content.includes('"id":"active-4"') && !sent.content.includes('active large detail '))
+      const original = result.messages.find(message => message.role === 'tool')
+      assert.deepStrictEqual(JSON.parse(original.content).result, activeCatalog)
+      const audit = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+      assert(audit.some(row => row.action === 'message.context_compressed' && row.requestId === testScenario && row.scope === 'active-turn'))
+    }
+    delete clientA.projectCatalog
+    service.plugins.options.settings.update({ contextWindowTokens: 131072, maxTokens: 4096 })
+    scenario = 'engine-context-unrecoverable'
+    const engineStart = modelBodies.length
+    const engineFailure = await send(historical.route, token.body.token, 'engine_context_empty', '检查当前模型', undefined, [])
+    assert.strictEqual(engineFailure.failed, true)
+    assert.strictEqual(modelBodies.length, engineStart + 1)
+    assert(engineFailure.messages.some(message => String(message.content).includes('当前进度已保留')))
+    assert(!engineFailure.messages.some(message => String(message.content).includes('engine rejected this request')))
+    const engineAudit = fs.readFileSync(service.repo.auditFile, 'utf8').trim().split('\n').map(JSON.parse)
+    assert(engineAudit.some(row => row.action === 'message.failed' && row.requestId === 'engine_context_empty' && row.error.includes('engine rejected this request')))
+    scenario = 'plain'
+    console.log('PASS active-turn receipts compact before overflow or after engine rejection while original data and one host call survive')
 
     const oldOwner = clientId
     await closeClient(clientA)
@@ -943,6 +1477,7 @@ async function main() {
     console.log('PASS session catalog, restricted skills, local citations, MCP and unlinked project checks')
 
   } finally {
+    if (stopDeltaObservation) stopDeltaObservation()
     if (clientA) clientA.stream.destroy()
     if (clientB) clientB.stream.destroy()
     if (service) await service.close()

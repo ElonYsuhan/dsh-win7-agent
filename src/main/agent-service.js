@@ -42,11 +42,14 @@ async function freePort(host) {
   })
 }
 async function preferredPort(preferred, host) {
-  const free = await new Promise(resolve => {
+  const probe = listenHost => new Promise(resolve => {
     const server = net.createServer()
     server.once('error', () => resolve(false))
-    server.listen(preferred, host || LOOPBACK, () => server.close(() => resolve(true)))
+    server.listen(preferred, listenHost || LOOPBACK, () => server.close(() => resolve(true)))
   })
+  // Windows may accept a wildcard bind while a specific loopback listener owns
+  // the same port. Local requests would then reach that other service.
+  const free = await probe(host) && (host === LOOPBACK || await probe(LOOPBACK))
   return free ? preferred : freePort(host)
 }
 class AgentService {

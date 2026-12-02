@@ -38,6 +38,7 @@ function errorKindOf(error) {
   const message = String((error && error.message) || error || '')
   if (/ABORTED|abort/i.test(message)) return 'cancelled'
   if (/TIMEOUT|timed out/i.test(message)) return 'timeout'
+  if (/LLM_TOOL_CALL_INCOMPLETE/.test(message)) return 'tool-call-length'
   const http = message.match(/LLM_HTTP_(\d+)/)
   if (http) return 'http-' + http[1]
   if (/STREAM_INCOMPLETE/i.test(message)) return 'stream-incomplete'
@@ -124,6 +125,7 @@ function createTelemetryPlugin() {
             type: TELEMETRY_EVENTS.MODEL_REQUEST_COMPLETED,
             sessionId: sessionId, turnId: turnId, requestId: requestId, at: doneAt,
             durationMs: doneAt - at,
+            finishReason: result && result.finishReason,
             usage: (result && result.usage) || emptyUsage(),
             toolCallCount: (result && Array.isArray(result.toolCalls)) ? result.toolCalls.length : 0
           })

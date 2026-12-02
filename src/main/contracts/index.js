@@ -70,7 +70,7 @@ function assertEvent(event) {
   if (event.type === EVENTS.MEMORY && data.memory !== null && (!object(data.memory) || typeof data.memory.text !== 'string')) fail('memory')
   if (event.type === EVENTS.START && (typeof data.id !== 'string' || !data.id || !Number.isInteger(data.maxSteps) || data.maxSteps < 1)) fail('turn.started')
   if ([EVENTS.TOOL_START, EVENTS.TOOL_END].includes(event.type) && (typeof data.id !== 'string' || typeof data.name !== 'string')) fail('tool identity')
-  if (event.type === EVENTS.REQUEST_FAILED && (typeof data.reason !== 'string' || !['stop', 'compact', 'without-tools', 'reconnect', 'correct-output'].includes(data.decision))) fail('request.failed')
+  if (event.type === EVENTS.REQUEST_FAILED && (typeof data.reason !== 'string' || !['stop', 'compact', 'without-tools', 'reconnect', 'correct-output', 'regenerate-tools', 'repair-plan'].includes(data.decision))) fail('request.failed')
   if (event.type === EVENTS.TOOL_END && !['success', 'denied', 'disabled', 'error', 'cancelled'].includes(data.outcome)) fail('tool outcome')
   if (event.type === EVENTS.MESSAGE && data.message.role === 'assistant' && Array.isArray(data.message.tool_calls)) {
     const ids = new Set()
@@ -85,6 +85,7 @@ function assertModelResult(result) {
   const ids = new Set()
   if (!object(result)) fail('model result')
   if (result.content !== undefined && result.content !== null && typeof result.content !== 'string') fail('model content')
+  if (result.finishReason !== undefined && typeof result.finishReason !== 'string') fail('model finish reason')
   if (result.toolCalls !== undefined) {
     if (!Array.isArray(result.toolCalls)) fail('model toolCalls')
     for (const call of result.toolCalls) {

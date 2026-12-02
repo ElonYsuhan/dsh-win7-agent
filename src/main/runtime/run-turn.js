@@ -4,6 +4,7 @@
 const { partitionRecovered } = require('../agent/skills')
 const { EVENTS } = require('../contracts')
 const capabilityNotice = require('../agent/skills/capability-notice')
+const { executionPolicy, isProposalRestatement, isContinuationHandoff, currentProposal, isWorkProposal } = require('../flow/sageflow-planning')
 const not = (value) => value ? false : true
 const MAX_TOOL_RESULT = 120000
 const PLUGIN_TITLES = {
@@ -66,6 +67,7 @@ async function run(userText, history, images, memory, uiActionId) {
   let taskRequests = 0
   let taskOutputBytes = 0
   let outputCorrections = 0
+  let toolCallCorrections = 0
   try {
     limits = contracts.assertLimits(flow.limits(this.settings.data))
     maxIterations = limits.maxSteps
@@ -112,6 +114,7 @@ async function run(userText, history, images, memory, uiActionId) {
       : text
     const historyEnd = this.messages.length
     let directHistory = null
+    let directActive = null
     this.appendMessage({ role: 'user', content: userContent })
     this.emit({ type: 'user', text })
     this.plugins.events.emit('agent:beforeRun', { agent: this, userText: text })
@@ -130,28 +133,83 @@ async function run(userText, history, images, memory, uiActionId) {
       let streamedThinking = ''
       let streamedContent = ''
       let dsmlSuppressed = false
+      let preparingTools = false
       let requestId = ''
       while (this.state.execution.attempt < limits.maxAttempts) {
         const attempt = this.state.execution.attempt
         if (!unattended && !directChat) await this.ensureContextBudget(systemContent, signal)
         if (signal.aborted) break
-        const requestSystem = outputCorrections > 0 && flow.outputCorrection ? systemContent + String.fromCharCode(10, 10) + flow.outputCorrection : systemContent
-        let requestMessages = directHistory
-          ? await this.buildRequestMessages(requestSystem, [this.messages[0], ...directHistory.messages, ...this.messages.slice(historyEnd)])
+        const proposalShown = ['general', 'complex'].includes(this.sageflowWorkMode) &&
+          isWorkProposal(this.sageflowWorkMode, currentProposal(this, null, this.sageflowWorkMode))
+        const planPolicy = directChat ? executionPolicy(this.hostOperationContext, proposalShown) : null
+        const phaseSystem = planPolicy
+          ? systemContent.replace(/<!--SAGEFLOW_ENTRY_BEGIN-->[\s\S]*?<!--SAGEFLOW_ENTRY_END-->/u, planPolicy.prompt)
+          : systemContent
+        const requestSystem = (outputCorrections > 0 && flow.outputCorrection ? phaseSystem + String.fromCharCode(10, 10) + flow.outputCorrection : phaseSystem) +
+          (planPolicy && !phaseSystem.includes('<!--SAGEFLOW_EXECUTION_PHASE-->') ? '\n\n' + planPolicy.prompt : '') +
+          (toolCallCorrections > 0 && flow.toolCallRecovery ? '\n\n' + flow.toolCallRecovery(toolCallCorrections) : '')
+        let activeMessages = directActive
+          ? [...directActive.messages, ...this.messages.slice(directActive.through)]
+          : this.messages.slice(historyEnd)
+        if (directChat && this.settings.data.contextAutoCompress !== false) {
+          const historyReceipts = this.contextService.compactDirectTools(
+            directHistory?.messages || this.messages.slice(1, historyEnd), directHistory?.through || 1, Infinity, { plansOnly: true })
+          if (historyReceipts) {
+            directHistory = { ...directHistory, messages: historyReceipts.messages }
+            this.emit({ type: 'context:compressed', scope: 'history-plan-receipts', count: historyReceipts.count, savedTokens: historyReceipts.savedTokens })
+          }
+          const receipts = this.contextService.compactDirectTools(activeMessages, historyEnd, Infinity, { plansOnly: true })
+          if (receipts) {
+            directActive = { messages: receipts.messages, through: this.messages.length }
+            activeMessages = receipts.messages
+            this.emit({ type: 'context:compressed', scope: 'plan-receipts', count: receipts.count, savedTokens: receipts.savedTokens })
+          }
+        }
+        const buildDirectRequest = () => this.buildRequestMessages(requestSystem,
+          [this.messages[0], ...(directHistory?.messages || this.messages.slice(1, historyEnd)),
+            ...(directActive ? [...directActive.messages, ...this.messages.slice(directActive.through)] : activeMessages)])
+        let requestMessages = directHistory || directActive
+          ? await buildDirectRequest()
           : await this.buildRequestMessages(requestSystem)
         const requestTools = this.state.execution.toolsEnabled ? this.plugins.getToolDefinitions(this).filter(t => !unattended || unattended.tools.includes(t.function.name)) : []
-        const requestSettings = this.settings.data
-        if (directChat && !directHistory && requestSettings.contextAutoCompress !== false) {
+        const preparingPlan = directChat && proposalShown && !this.hostOperationContext?.planSubmission?.approved
+        const holdProposal = directChat && ['general', 'complex'].includes(this.sageflowWorkMode) &&
+          this.hostOperationContext?.hostPlanApproval === true && !this.hostOperationContext?.planSubmission
+        const requestSettings = preparingPlan ? { ...this.settings.data, thinking: false } : this.settings.data
+        if (directChat && requestSettings.contextAutoCompress !== false) {
           const context = this.contextService
           const budget = context.resolveBudget(requestSettings)
           const promptTokens = context.estimateMessagesTokens(requestMessages) +
             context.estimateTextTokens(JSON.stringify(requestTools))
           if (budget.contextWindow > 0 && promptTokens + budget.maxTokens >= budget.contextWindow * budget.threshold) {
-            directHistory = context.compactDirectHistory(this.messages.slice(1, historyEnd))
-            if (directHistory) {
+            const history = context.compactDirectHistory(this.messages.slice(1, historyEnd))
+            if (history && (!directHistory || context.estimateMessagesTokens(history.messages) < context.estimateMessagesTokens(directHistory.messages))) {
+              directHistory = history
+              this.emit({ type: 'context:compressed', scope: 'history-card', count: history.through })
               this.emit({ type: 'status', text: '已将较早记录整理为任务进度卡，继续当前任务。' })
-              requestMessages = await this.buildRequestMessages(requestSystem,
-                [this.messages[0], ...directHistory.messages, ...this.messages.slice(historyEnd)])
+              requestMessages = await buildDirectRequest()
+            }
+            let savingsNeeded = context.estimateMessagesTokens(requestMessages) +
+              context.estimateTextTokens(JSON.stringify(requestTools)) + budget.maxTokens - budget.contextWindow * budget.threshold
+            if (savingsNeeded > 0) {
+              const older = context.compactDirectTools(directHistory?.messages || this.messages.slice(1, historyEnd),
+                directHistory?.through || 1, savingsNeeded)
+              if (older) {
+                directHistory = { ...directHistory, messages: older.messages, toolResultsReduced: true }
+                requestMessages = await buildDirectRequest()
+                savingsNeeded -= older.savedTokens
+                this.emit({ type: 'context:compressed', scope: 'history-tools', count: older.count, savedTokens: older.savedTokens })
+              }
+            }
+            if (savingsNeeded > 0) {
+              const reduced = context.compactDirectTools(activeMessages, historyEnd, savingsNeeded)
+              if (reduced) {
+                directActive = { messages: reduced.messages, through: this.messages.length }
+                activeMessages = reduced.messages
+                requestMessages = await buildDirectRequest()
+                this.emit({ type: 'context:compressed', scope: 'active-turn', count: reduced.count, savedTokens: reduced.savedTokens })
+                this.emit({ type: 'status', text: '已将本轮较大的工具结果整理为回执摘要，原始记录可回查，继续执行。' })
+              }
             }
           }
         }
@@ -180,6 +238,10 @@ async function run(userText, history, images, memory, uiActionId) {
             settings: requestSettings,
             messages: requestMessages,
             tools: requestTools,
+            localPlanning: directChat && ['general', 'complex'].includes(this.sageflowWorkMode) &&
+              this.hostOperationContext?.hostPlanApproval === true,
+            ...(preparingPlan ? { toolChoice: 'required' } : {}),
+            preferBackendOutputBudget: directChat && ['general', 'complex'].includes(this.sageflowWorkMode),
             /* telemetry：真实会话/轮次/请求标识随请求带下去供 waterfall 关联。
                buildBody 是白名单构造，本字段不会进 HTTP body。 */
             telemetry: { sessionId: String(this.sessionId || 'default'), turnId: String(this.state.execution.id || ''), requestId: requestId, step: this.state.execution.step, attempt: this.state.execution.attempt, model: requestSettings.model },
@@ -197,17 +259,62 @@ async function run(userText, history, images, memory, uiActionId) {
                   dsmlSuppressed = true
                   this.emit({ type: 'status', text: 'malformed tool-call text detected; cleaning up' })
                 }
-                if (not(dsmlSuppressed)) this.emit({ type: 'assistant:delta', requestId, text: delta.text })
+                if (not(dsmlSuppressed) && !holdProposal && !planPolicy?.suppressRestatement) this.emit({ type: 'assistant:delta', requestId, text: delta.text })
               }
               if (delta.type === 'thinking') {
                 inspectOutput('thinking', delta.text)
                 streamedThinking += delta.text
                 this.emit({ type: 'assistant:thinking', requestId, text: delta.text })
               }
+              if (holdProposal && delta.type === 'tool_call_delta' && !preparingTools) {
+                preparingTools = true
+                this.hostOperationContext?.onPreparationTiming?.('instructions-started')
+                this.emit({ type: 'status', text: '正在整理可执行清单' })
+              }
             }
           })
           if (unattended && Buffer.byteLength(JSON.stringify(result), 'utf8') > unattended.outputBytes) throw new Error('TASK_OUTPUT_LIMIT')
           contracts.assertModelResult(result)
+          const approvedRepair = directChat && require('../flow/sageflow-plan-repair').pendingRepair(this.hostOperationContext?.planSubmission)
+          if (approvedRepair && (!result.toolCalls?.length || result.toolCalls.some(call =>
+            call.function?.name === 'request_user_choice' && /继续|确认|执行/u.test(call.function.arguments || '')))) {
+            const error = Error('PLAN_REPAIR_REQUIRED: 已确认清单尚有可修复项，必须自动修正并补齐，不能要求再次确认或输入继续。')
+            error.code = 'PLAN_REPAIR_REQUIRED'
+            throw error
+          }
+          const unfinishedPreparation = this.hostOperationContext?.stagedPlan?.operations?.length > 0 &&
+            !this.hostOperationContext.planSubmission
+          if (directChat && ['general', 'complex'].includes(this.sageflowWorkMode) && !result.toolCalls?.length &&
+              this.hostOperationContext?.planSubmission?.result?.status !== 'rejected' &&
+              (unfinishedPreparation || isContinuationHandoff(result.content))) {
+            if (outputCorrections < limits.maxOutputCorrections && attempt + 1 < limits.maxAttempts) {
+              const error = Error('MODEL_OUTPUT_LOOP: 原方案未完成，必须自动继续准备或执行；不可要求用户输入继续。必要选择使用 request_user_choice 卡片。')
+              error.code = 'MODEL_OUTPUT_LOOP'
+              throw error
+            }
+            // Reuse the existing conversation interaction channel if the model still yields.
+            if (this.plugins.getTool('request_user_choice')) {
+              result = { ...result, content: '原方案尚未完成，已保留进度。请选择下一步。', toolCalls: [{
+                id: 'plan_continue_' + this.state.execution.id + '_' + iteration,
+                type: 'function', function: { name: 'request_user_choice', arguments: JSON.stringify({
+                  title: '继续原方案', prompt: '继续处理未完成动作，已成功步骤不重复执行。继续按钮不代替原清单的执行确认。',
+                  options: [{ id: 'continue', label: '继续执行' }, { id: 'stop', label: '停止本次任务' }]
+                }) }
+              }] }
+              streamedContent = ''
+            }
+          }
+          if (planPolicy?.suppressRestatement && isProposalRestatement(result.content)) {
+            if (!result.toolCalls?.length) {
+              const error = Error('MODEL_OUTPUT_LOOP: 已展示或确认的方案被重复输出，必须直接推进执行或报告真实回执。')
+              error.code = 'MODEL_OUTPUT_LOOP'
+              throw error
+            }
+            // Preserve actual tool calls, but never persist or display the repeated document.
+            result = { ...result, content: '' }
+            streamedContent = ''
+            this.emit({ type: 'status', text: '正在沿用原方案继续处理' })
+          }
           if (!streamedContent && result.content) inspectOutput('content', result.content)
           if (attempt > 0) this.emit({ type: 'status', text: '模型已响应，继续执行' })
           lastError = null
@@ -215,17 +322,26 @@ async function run(userText, history, images, memory, uiActionId) {
         } catch (error) {
           result = null
           lastError = error
-          const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: error && error.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error), outputCorrections, maxOutputCorrections: limits.maxOutputCorrections || 0 }), ['stop', 'without-tools', 'compact', 'reconnect', 'correct-output'])
+          const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: error && error.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error) || this.contextService.isPromptRejection?.(error), outputCorrections, maxOutputCorrections: limits.maxOutputCorrections || 0 }), ['stop', 'without-tools', 'compact', 'reconnect', 'correct-output', 'regenerate-tools', 'repair-plan'])
           // Correction retries retain the existing unattended request/token budgets.
-          let retry = unattended && !['reconnect', 'correct-output'].includes(proposed) ? 'stop' : proposed
+          let retry = unattended && !['reconnect', 'correct-output', 'regenerate-tools'].includes(proposed) ? 'stop' : proposed
           if (directChat && retry === 'compact') {
             const recovered = this.contextService.recoverDirectHistory(this.messages.slice(1, historyEnd), directHistory, requestMessages, error)
             if (recovered) directHistory = recovered
-            else retry = 'stop'
+            else {
+              const reduced = this.contextService.compactDirectTools(activeMessages, historyEnd)
+              if (reduced) {
+                directActive = { messages: reduced.messages, through: this.messages.length }
+                this.emit({ type: 'context:compressed', scope: 'active-turn', count: reduced.count, savedTokens: reduced.savedTokens })
+              } else retry = 'stop'
+            }
           }
-          if (directChat && retry === 'stop' && this.contextService.isContextLengthError(error))
-            lastError = new Error('模型的上下文容量不足，当前请求仍无法提交。会话消息和已完成的操作回执均已保留，可缩小当前任务范围后继续。')
-          if (unattended && ['reconnect', 'correct-output'].includes(retry) && taskRequests >= unattended.maxRequests) {
+          if (directChat && (this.contextService.isContextLengthError(error) || this.contextService.isPromptRejection?.(error))) {
+            this.emit({ type: 'context:rejected', estimatedInputTokens: this.contextService.estimateMessagesTokens(requestMessages) +
+              this.contextService.estimateTextTokens(JSON.stringify(requestTools)), contextWindow: requestSettings.contextWindowTokens,
+              reservedOutputTokens: requestSettings.maxTokens, retry })
+          }
+          if (unattended && ['reconnect', 'correct-output', 'regenerate-tools'].includes(retry) && taskRequests >= unattended.maxRequests) {
             lastError = new Error('TASK_BUDGET_EXCEEDED: request/token budget')
             retry = 'stop'
           }
@@ -241,15 +357,30 @@ async function run(userText, history, images, memory, uiActionId) {
             break
           }
           const delayMs = retry === 'reconnect' ? ((limits.reconnectDelaysMs || [])[attempt] || 0) : 0
-          const text = retry === 'correct-output' ? '检测到模型重复描述操作，正在纠偏一次；不会重放已完成的工具步骤。' : retry === 'reconnect'
+          const text = retry === 'repair-plan' ? '正在沿用原确认自动修正剩余动作，已成功项不会重复执行。' : retry === 'regenerate-tools' ? '模型本段工具参数未生成完整，正在自动缩小分片重新准备；已完成操作不重复执行。' : retry === 'correct-output' ? '检测到模型重复描述操作，正在纠偏一次；不会重放已完成的工具步骤。' : retry === 'reconnect'
             ? '模型连接中断，' + (delayMs ? (delayMs / 1000 + ' 秒后') : '即将') + '自动重连（第 ' + (attempt + 2) + '/' + limits.maxAttempts + ' 次）；不会重放已完成的工具步骤。'
             : (retry === 'without-tools' ? '模型不支持工具调用，正在重新生成本次回复。' :
-              directChat ? '模型上下文已满，正在收拢较早的记录后继续当前步骤。' : '正在调整上下文并重新生成本次回复。')
+              directChat ? '正在整理上下文，随后继续执行。' : '正在调整上下文并重新生成本次回复。')
+          if (retry === 'compact' && directChat) this.emit({ type: 'status', text })
+          if (retry === 'regenerate-tools' && !planPolicy?.suppressRestatement) {
+            // Text already shown before the interrupted arguments remains useful.
+            // Preserve it without committing any of that response's tool calls.
+            const content = streamedContent || (typeof error.content === 'string' ? error.content : '')
+            if (content && !capabilityNotice.hasLeakMarker(content)) {
+              this.appendMessage({ role: 'assistant', content, finishReason: 'length' })
+              if (!holdProposal) this.emit({ type: 'assistant:message', requestId, text: content })
+            }
+          }
           // Uncommitted output belongs to the failed request, never to the next one.
           this.emit({ type: 'assistant:retry', requestId, reason: retry, text, attempt: attempt + 2, maxAttempts: limits.maxAttempts, delayMs })
           streamedThinking = ''
           streamedContent = ''
           dsmlSuppressed = false
+          if (retry === 'repair-plan') continue
+          if (retry === 'regenerate-tools') {
+            toolCallCorrections += 1
+            continue
+          }
           if (retry === 'correct-output') {
             outputCorrections += 1
             continue
@@ -274,7 +405,8 @@ async function run(userText, history, images, memory, uiActionId) {
       }
       if (signal.aborted) break
       if (not(result)) throw (lastError || new Error('LLM_NO_RESULT'))
-      const assistant = { role: 'assistant', content: result.content || null }
+      const assistant = { role: 'assistant', content: result.content || null,
+        ...(result.finishReason ? { finishReason: result.finishReason } : {}) }
       const calls = flow.normalizeCalls(result.toolCalls, this.state.execution.id + '_' + iteration)
       /* 内置 skill：模型把工具调用当正文打印时抢救成真实调用，走统一闸口 */
       if (assistant.content && capabilityNotice.hasLeakMarker(assistant.content)) {
@@ -302,7 +434,25 @@ async function run(userText, history, images, memory, uiActionId) {
       /* 关键：assistant 必须携带 tool_calls，否则下一轮请求里 role:'tool' 消息没有前置 tool_calls，模型服务返回 400 */
       if (calls.length > 0) assistant.tool_calls = calls.slice()
       this.appendMessage(assistant)
-      if (assistant.content) this.emit({ type: 'assistant:message', requestId, text: assistant.content })
+      const awaitingManifest = directChat && ['general', 'complex'].includes(this.sageflowWorkMode) &&
+        this.hostOperationContext?.hostPlanApproval === true && !this.hostOperationContext?.planSubmission
+      const proposal = awaitingManifest && currentProposal(this, null, this.sageflowWorkMode)
+      const proposalReady = awaitingManifest && isWorkProposal(this.sageflowWorkMode, proposal)
+      const isDraft = awaitingManifest && (calls.length > 0 || result.finishReason === 'length' || proposalReady)
+      if (assistant.content && !isDraft) this.emit({ type: 'assistant:message', requestId, text: assistant.content })
+      if (proposalReady)
+        this.hostOperationContext?.onPreparationTiming?.('proposal-ready')
+      if (result.finishReason === 'length' && calls.length === 0 && assistant.content) {
+        this.emit({ type: 'status', text: '模型本段输出未结束，正在接着补全；不会重复已完成操作。' })
+        if (!systemContent.includes('<!--MODEL_OUTPUT_CONTINUE-->')) systemContent += '\n\n<!--MODEL_OUTPUT_CONTINUE-->上一段因供应商 length 原因截断。保留已输出内容，从断点接着完成当前方案或回答，不重复开头、不重新列已完成的表格、不把截断当作完成。原任务与授权范围保持不变。'
+        this.saveSession()
+        continue
+      }
+      if (isDraft && calls.length === 0 && proposalReady) {
+        this.emit({ type: 'status', text: '正在整理可执行清单，完成后显示方案与确认卡' })
+        this.saveSession()
+        continue
+      }
       const action = contracts.assertDecision(flow.next({ phase: 'assistant', execution: this.state.execution, calls, deniedCount: this.state.execution.deniedCount, maxDenied: limits.maxDenied, aborted: signal.aborted }), ['cancel', 'complete', 'tools', 'blocked'])
       if (action === 'cancel') { flowCancelled = true; break }
       if (action === 'blocked') {
@@ -366,10 +516,50 @@ async function run(userText, history, images, memory, uiActionId) {
         this.record(EVENTS.TOOL_END, { id: call.id, name, outcome })
         this.emit({ type: 'tool:result', id: call.id, name, outcome, result: toolContent })
         this.saveSession()
+        if (name === 'request_user_choice' && call.id.startsWith('plan_continue_')) {
+          const choice = safeJsonParse(toolContent)
+          if (choice?.choiceId !== 'continue') { flowCancelled = true; break }
+        }
         if (unattended && ['denied', 'disabled'].includes(outcome)) {
           for (const skipped of calls.slice(calls.indexOf(call) + 1)) this.appendMessage({ role: 'tool', tool_call_id: skipped.id, content: 'DENIED: unattended batch halted after blocked operation' })
           break
         }
+      }
+      if (flowCancelled) break
+      // A successful approved manifest needs no extra model round to restate its
+      // receipts. Reuse the existing durable UI tool and permission/state path.
+      const lastTool = this.messages[this.messages.length - 1]
+      const lastPlanReceipt = lastTool?.role === 'tool' && safeJsonParse(lastTool.content)
+      const finishedPlan = directChat && !signal.aborted && !this.steering?.length && calls.length === 1 &&
+        calls[0].function.name === 'host__hesyn__hesyn_plan' &&
+        lastTool.tool_call_id === calls[0].id && lastPlanReceipt?.status === 'succeeded' &&
+        lastPlanReceipt.planId === this.hostOperationContext?.planSubmission?.plan?.planId &&
+        require('../flow/sageflow-plan-result').planResult(this.hostOperationContext?.planSubmission, this.state.execution.id, this.hostOperationContext?.capabilityTitles)
+      if (finishedPlan) {
+        let published = false
+        const renderer = this.rendererCapabilities
+        if (renderer?.versions?.includes(2) && ['column', 'text', 'table'].every(kind => renderer.components?.includes(kind))) {
+          const id = 'plan_result_' + this.state.execution.id
+          const args = { operation: 'create', expectedRevision: 0, surface: finishedPlan.surface }
+          this.appendMessage({ role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name: 'render_ui', arguments: JSON.stringify(args) } }] })
+          this.record(EVENTS.TOOL_START, { id, name: 'render_ui' })
+          let output
+          try {
+            output = await this.plugins.executeTool('render_ui', args, { workspaceRoot: this.workspaceRoot,
+              settings: this.settings.data, signal, approve: this.approve, agent: this, toolCallId: id })
+            published = safeJsonParse(output)?.recorded === true
+          } catch (error) { output = 'ERROR: ' + error.message }
+          this.appendMessage({ role: 'tool', tool_call_id: id, content: String(output) })
+          this.record(EVENTS.TOOL_END, { id, name: 'render_ui', outcome: published ? 'success' : 'error' })
+        }
+        if (!published) {
+          this.appendMessage({ role: 'assistant', content: finishedPlan.text })
+          this.emit({ type: 'assistant:message', requestId, text: finishedPlan.text })
+        }
+        this.record(EVENTS.COMPLETE, {})
+        this.saveSession()
+        this.emit({ type: 'done', text: finishedPlan.text })
+        return
       }
       const afterTools = contracts.assertDecision(flow.next({ phase: 'tools', execution: this.state.execution, calls, deniedCount: this.state.execution.deniedCount, maxDenied: limits.maxDenied, aborted: signal.aborted }), ['cancel', 'complete', 'tools', 'blocked'])
       if (afterTools === 'cancel') { flowCancelled = true; break }
@@ -406,7 +596,10 @@ async function run(userText, history, images, memory, uiActionId) {
     if (signal.aborted || (error && error.message === 'ABORTED')) {
       this.emit({ type: 'status', text: timedOut ? 'turn deadline reached' : (flowCancelled ? 'stopped by flow policy' : 'stopped by user') })
     } else {
-      this.emit({ type: 'error', message: error && error.message ? error.message : String(error) })
+      const friendly = directChat && this.contextService.contextFailureMessage?.(error)
+      this.emit(friendly
+        ? { type: 'error', code: 'CONTEXT_RECOVERY_BLOCKED', message: friendly, diagnostic: String(error.message || error) }
+        : { type: 'error', message: error && error.message ? error.message : String(error) })
     }
   } finally {
     const deferred = this.steering

@@ -238,11 +238,16 @@ async function main() {
     const oversizedId = crypto.randomUUID(), oldLimit = service.repo.eventBufferMaxBytes
     service.repo.eventBufferMaxBytes = 256
     service.repo.event(oversizedId, final)
-    service.repo.event(oversizedId, { ...final, messages: [{ role: 'assistant', content: 'x'.repeat(1024) }] })
-    assert.equal(service.repo.eventCheckpoint(oversizedId, 0, service.repo.epoch), null, 'oversized new result must not expose stale result')
+    const completeLargeResult = { ...final, messages: [{ role: 'assistant', content: 'x'.repeat(1024) }] }
+    service.repo.event(oversizedId, completeLargeResult)
+    const largeCheckpoint = service.repo.eventCheckpoint(oversizedId, 0, service.repo.epoch)
+    assert.deepStrictEqual(largeCheckpoint.event, completeLargeResult, 'large final result must replace the old checkpoint without truncation')
+    assert.equal(service.repo.events(oversizedId, 0).length, 0, 'progress ring remains bounded')
+    assert(service.repo.eventGap(oversizedId, 0, service.repo.epoch), 'evicted progress requires recovery')
+    assert.equal(service.repo.eventCheckpoint(oversizedId, largeCheckpoint.cursor, service.repo.epoch), null, 'acknowledged results must not repeat')
     service.repo.eventBufferMaxBytes = oldLimit
     assert(!fs.readFileSync(service.repo.file, 'utf8').includes('full checkpoint'), 'checkpoint must not persist')
-    console.log('PASS bounded checkpoint: 601 evictions, epoch/auth isolation, oversized-result refusal')
+    console.log('PASS checkpoint recovery: 601 evictions, epoch/auth isolation, exact large latest result and bounded progress ring')
 
     const crossOriginWrite = await request({ port, path: route + '/cancel', method: 'POST', headers: { authorization: 'Bearer ' + token.body.token, origin: 'http://evil.example' }, body: {} })
     assert.equal(crossOriginWrite.status, 403, '面板令牌的写请求必须来自已登记 Origin')

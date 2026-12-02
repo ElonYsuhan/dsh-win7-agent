@@ -5,3 +5,6 @@ src/panel/** text eol=lf
 service/panel/** -text
 src/renderer/markdown.js text eol=lf
 src/renderer/highlight.js text eol=lf
+# Vendored Cordis bytes are checked against their pinned upstream digest.
+src/main/runtime/vendor/cordis/** text eol=lf
+src/renderer/vendor/cordis/** text eol=lf

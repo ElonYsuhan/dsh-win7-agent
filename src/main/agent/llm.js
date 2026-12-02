@@ -40,6 +40,63 @@ function appendToolCall(all, delta) {
    供应商明确拒绝 stream_options 时记住该 baseURL，后续请求自动降级，
    避免每次都先吃一个 400。仅进程内缓存，不落盘。 */
 const streamOptionsRejected = new Set()
+const localControlsCache = new Map()
+const localControlsRejected = new Set()
+
+async function localModelControls(settings, signal) {
+  const base = new URL(settings.baseURL)
+  const hostname = base.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const privateHost = hostname === 'localhost' || hostname === '::1' || hostname.endsWith('.local') ||
+    /^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(hostname)
+  if (!privateHost || !['http:', 'https:'].includes(base.protocol) || signal?.aborted) return {}
+  const key = base.origin + '\0' + settings.model
+  const cached = localControlsCache.get(key)
+  if (cached && cached.expires > Date.now()) return cached.value
+  const value = await new Promise(resolve => {
+    let settled = false, timer, request
+    const finish = value => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      request?.destroy()
+      resolve(value)
+    }
+    const abort = () => finish({})
+    try {
+      const url = new URL('/health', base)
+      request = networkRequest(url, { protocol: url.protocol, hostname: url.hostname, port: url.port,
+        path: url.pathname, method: 'GET', headers: settings.apiKey ? { authorization: 'Bearer ' + settings.apiKey } : {} }, response => {
+        let raw = ''
+        response.setEncoding('utf8')
+        response.on('error', () => finish({}))
+        response.on('aborted', () => finish({}))
+        response.on('data', chunk => { raw += chunk; if (raw.length > 65536) finish({}) })
+        response.on('end', () => {
+          const health = safeJsonParse(raw)
+          if (response.statusCode !== 200 || !Array.isArray(health?.supported)) return finish({})
+          finish({ enableThinking: health.supported.includes('enable_thinking'),
+            requiredTools: health.supported.includes('tool_choice') && health.tool_calls?.tool_choice?.includes('required') === true,
+            unboundedOutput: /^unbounded\b/i.test(String(health.max_tokens_default || '')) && health.max_tokens_cap == null })
+        })
+      })
+      request.on('error', () => finish({}))
+      signal?.addEventListener('abort', abort, { once: true })
+      timer = setTimeout(abort, 1500)
+      request.end()
+      if (signal?.aborted) abort()
+    } catch (_) { finish({}) }
+  })
+  if (!signal?.aborted) localControlsCache.set(key, { value, expires: Date.now() + 60000 })
+  return value
+}
+
+function isLocalControlRejection(error) {
+  const message = String(error?.message || '')
+  return /^LLM_HTTP_4/.test(message) &&
+    /(?:unknown|unsupported|unexpected|not supported|unrecognized|not permitted|not allowed)/i.test(message) &&
+    /enable_thinking|tool_choice/i.test(message)
+}
 
 function streamOptionsCacheKey(settings) {
   return String((settings && settings.baseURL) || '').trim().toLowerCase()
@@ -54,6 +111,14 @@ function isStreamOptionsRejection(error) {
 /* 真实供应商在 finish_reason 之后才发 usage 尾帧，因此不能在 finish_reason
    立刻收尾。宽限期兜底：万一供应商既不发 [DONE] 也不关连接，也不挂到总超时。 */
 const USAGE_GRACE_MS = 1000
+
+function incompleteToolCallError(content) {
+  const error = new Error('LLM_TOOL_CALL_INCOMPLETE: token limit interrupted a tool call')
+  error.code = 'LLM_TOOL_CALL_INCOMPLETE'
+  error.finishReason = 'length'
+  error.content = typeof content === 'string' ? content : ''
+  return error
+}
 
 function finiteNumber(value) {
   if (value === undefined || value === null || value === '') return null
@@ -205,7 +270,7 @@ function normalizeUsage(raw) {
   }
 }
 
-function requestChat(options) {
+async function requestChat(options) {
   const settings = options.settings
   if (not(settings.baseURL)) {
     throw new Error('MODEL_NOT_CONFIGURED: \u8bf7\u5148\u914d\u7f6e\u6a21\u578b\u670d\u52a1\u5730\u5740')
@@ -220,6 +285,9 @@ function requestChat(options) {
   const onDelta = options.onDelta || (() => undefined)
   const url = buildChatUrl(settings.baseURL)
   const parsed = new URL(url)
+  const localControls = options.localPlanning ? await localModelControls(settings, signal) : {}
+  const localControlKey = streamOptionsCacheKey(settings) + '\0' + settings.model
+  let useLocalControls = !localControlsRejected.has(localControlKey)
   const requestedMaxTokens = Number(options.maxTokens) || Number(settings.maxTokens) || 0
   const timeoutMs = Math.max(5000, Math.min(3600000, Number(settings.requestTimeoutMs) || 1800000))
   const cacheKey = streamOptionsCacheKey(settings)
@@ -235,7 +303,13 @@ function requestChat(options) {
       stream: true
     }
     if (tools.length > 0) payload.tools = tools
-    if (requestedMaxTokens > 0) payload.max_tokens = Math.floor(requestedMaxTokens)
+    if (useLocalControls && localControls.enableThinking && typeof settings.thinking === 'boolean')
+      payload.enable_thinking = settings.thinking
+    if (useLocalControls && localControls.requiredTools && options.toolChoice === 'required' && tools.length > 0)
+      payload.tool_choice = 'required'
+    const backendOutputBudget = options.preferBackendOutputBudget && localControls.unboundedOutput &&
+      options.maxTokens === undefined && requestedMaxTokens === 32768
+    if (requestedMaxTokens > 0 && !backendOutputBudget) payload.max_tokens = Math.floor(requestedMaxTokens)
     if (withUsage) payload.stream_options = { include_usage: true }
     return JSON.stringify(payload)
   }
@@ -289,7 +363,8 @@ function requestChat(options) {
         try { onDelta(delta); return !settled } catch (error) { finish(error); return false }
       }
       const complete = () => {
-        finish(null, { content: content.join(''), toolCalls: toolCalls, usage: normalizeUsage(usageRaw) })
+        if (finishReason === 'length' && toolCalls.length > 0) finish(incompleteToolCallError(content.join('')))
+        else finish(null, { content: content.join(''), toolCalls: toolCalls, usage: normalizeUsage(usageRaw), ...(finishReason ? { finishReason } : {}) })
         if (responseRef && typeof responseRef.destroy === 'function') responseRef.destroy()
       }
       /* finish_reason 已到：给 usage 尾帧留一个短宽限，等 [DONE]/end；
@@ -331,8 +406,7 @@ function requestChat(options) {
           }
         }
         if (choice.finish_reason) {
-          if (choice.finish_reason === 'length' && toolCalls.length > 0) finish(new Error('LLM_TOOL_CALL_INCOMPLETE: token limit interrupted a tool call'))
-          else { finishReason = choice.finish_reason; armGrace() }
+          finishReason = choice.finish_reason; armGrace()
         }
       }
       const request = networkRequest(parsed, {
@@ -368,7 +442,7 @@ function requestChat(options) {
             const choice = parsedBody.choices && parsedBody.choices[0]
             const message = choice && choice.message
             if (not(message)) return finish(new Error('LLM_BAD_RESPONSE: ' + raw.slice(0, 800)))
-            if (choice.finish_reason === 'length' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return finish(new Error('LLM_TOOL_CALL_INCOMPLETE: token limit interrupted a tool call'))
+            if (choice.finish_reason === 'length' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return finish(incompleteToolCallError(message.content))
             if (message.content && !emitDelta({ type: 'content', text: message.content })) return
             const reasoning = message.reasoning_content || message.reasoning
             if (reasoning && !emitDelta({ type: 'thinking', text: reasoning })) return
@@ -377,7 +451,7 @@ function requestChat(options) {
             }
             /* 非流式响应同样带 usage */
             if (parsedBody.usage && typeof parsedBody.usage === 'object') usageRaw = parsedBody.usage
-            finish(null, { content: message.content || '', toolCalls: toolCalls, usage: normalizeUsage(usageRaw) })
+            finish(null, { content: message.content || '', toolCalls: toolCalls, usage: normalizeUsage(usageRaw), ...(choice.finish_reason ? { finishReason: choice.finish_reason } : {}) })
           })
           return
         }
@@ -418,16 +492,20 @@ function requestChat(options) {
     })
   }
 
-  if (!wantUsage) return sendOnce(false)
-  /* 供应商因 stream_options 报 4xx：记住 baseURL 并降级重试一次（不带该参数）。
-     只重试这一次，不形成循环。 */
-  return sendOnce(true).catch((error) => {
-    if (isStreamOptionsRejection(error)) {
-      streamOptionsRejected.add(cacheKey)
-      return sendOnce(false)
+  let withUsage = wantUsage
+  // Only explicit parameter rejections negotiate a fallback. Context errors,
+  // transport failures and incomplete tool calls remain owned by the turn policy.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { return await sendOnce(withUsage) } catch (error) {
+      if (withUsage && isStreamOptionsRejection(error)) {
+        streamOptionsRejected.add(cacheKey); withUsage = false; continue
+      }
+      if (useLocalControls && isLocalControlRejection(error)) {
+        localControlsRejected.add(localControlKey); useLocalControls = false; continue
+      }
+      throw error
     }
-    throw error
-  })
+  }
 }
 
 function isOllamaSettings(settings) {
@@ -567,8 +645,8 @@ function requestOllamaChat(options) {
         for (const call of normalized) toolCalls.push(call)
       }
       if (parsedLine.done === true) {
-        if (parsedLine.done_reason === 'length' && toolCalls.length > 0) finish(new Error('LLM_TOOL_CALL_INCOMPLETE: token limit interrupted a tool call'))
-        else finish(null, { content: content.join(''), toolCalls: toolCalls, usage: normalizeUsage(usageRaw) })
+        if (parsedLine.done_reason === 'length' && toolCalls.length > 0) finish(incompleteToolCallError(content.join('')))
+        else finish(null, { content: content.join(''), toolCalls: toolCalls, usage: normalizeUsage(usageRaw), ...(parsedLine.done_reason ? { finishReason: parsedLine.done_reason } : {}) })
         if (responseRef && typeof responseRef.destroy === 'function') responseRef.destroy()
       }
     }

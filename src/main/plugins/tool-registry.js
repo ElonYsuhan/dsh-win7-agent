@@ -3,7 +3,8 @@
 const not = (value) => value ? false : true
 const defaultPolicy = require('../agent/permission-policy')
 const defaultContracts = require('../contracts')
-const { delegatesHesynApproval, requiresHesynPlan, hesynPlanStepAllowed } = require('../flow/service-policy')
+const { delegatesHesynApproval, requiresHesynPlan, isHesynTransientControl } = require('../flow/service-policy')
+const { needsScenePlan, proposalProblem, currentProposal } = require('../flow/sageflow-planning')
 
 class ToolRegistry {
   constructor(policy, contracts, authorize) {
@@ -122,13 +123,32 @@ class ToolRegistry {
     const permission = tool.permission || 'write'
     const workMode = context?.agent?.sageflowWorkMode
     const host = context?.agent?.hostOperationContext
+    if (tool.plugin === 'service/host-connector') host?.refreshContext?.()
     const planRequired = requiresHesynPlan(host, workMode)
     if ((planRequired || workMode === 'complex') && tool.plugin === 'service/host-connector' && permission !== 'read') {
-      if (name === 'host__hesyn__hesyn_plan') {
-        if (planRequired && !args.operations.every(hesynPlanStepAllowed))
-          return 'DENIED: 该清单包含当前工作入口不支持的操作。清单支持项目元数据、导航和非军事场景的字幕。'
-      } else if (!(name === 'host__hesyn__hesyn_call' && host?.readCapabilities?.has(args?.capabilityId))) {
-        return 'DENIED: 当前工作模式的宿主写入必须先提交原子操作清单并由用户确认'
+      if (name === 'host__hesyn__hesyn_plan' || name === 'host__hesyn__hesyn_batch') {
+        const operations = name === 'host__hesyn__hesyn_plan' ? require('../flow/sageflow-planning').assembledPlan(host, args).operations : args.operations
+        const unsupported = planRequired && operations.find(step =>
+          !host.planWriteCapabilities?.has(step.capabilityId) && !(host.registeredReadCapabilities || host.readCapabilities)?.has(step.capabilityId))
+        if (unsupported)
+          return 'NOT_READY: 当前页面尚未就绪的能力 ' + unsupported.capabilityId + '。请核对宿主能力目录和目标模块。'
+        if (planRequired && args.action !== 'stage' && !host?.planSubmission?.approved) {
+          const level = workMode === 'complex' || needsScenePlan(operations) ? 'complex' : 'general'
+          if (level !== workMode) {
+            context.agent.sageflowWorkMode = level
+            host.onWorkMode?.(level)
+          }
+          const problem = proposalProblem(level, currentProposal(context.agent, context.toolCallId, level))
+          if (problem) return 'ERROR: PROPOSAL_REQUIRED: ' + problem + '。按对应模板生成方案正文，并在同一次响应提交完整清单；程序校验通过后一起显示方案与确认卡。当前尚未向宿主下发操作。'
+          require('../flow/sageflow-plan-compiler').assertProposalActions(
+            currentProposal(context.agent, context.toolCallId, level), host.capabilityDefinitions)
+          const coverage = require('../flow/sageflow-planning').coverageProblem(level,
+            currentProposal(context.agent, context.toolCallId, level), operations)
+          if (coverage) return 'ERROR: INCOMPLETE_PLAN: ' + coverage
+        }
+      } else if (!(name === 'host__hesyn__hesyn_call' &&
+          (host?.readCapabilities?.has(args?.capabilityId) || (!settings.unattended && isHesynTransientControl(host, workMode, args))))) {
+        return 'DENIED: 当前工作模式的宿主写入必须提交原子操作清单，由宿主按权限设置处理'
       }
     }
     // 唯一的权限闸口：deny 直接拒绝，ask 先走审批，allow 才落到工具本体
