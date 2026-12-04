@@ -2950,6 +2950,9 @@ button.primary:hover:not(:disabled) {
   padding: 0 10px;
 }
 
+.follow-up-settings-row .select-control { width: auto; flex: none; }
+.follow-up-settings-row .dropdown-chevron { margin-left: auto; }
+
 .settings-row .dropdown-trigger [data-reply-label],
 .settings-row .dropdown-trigger [data-permission-label] {
   overflow: hidden;
@@ -5307,11 +5310,19 @@ button .dropdown-chevron svg, button .dropdown-check svg { width: 14px; height: 
 .composer-toolbar .toolbar-left,
 .composer-toolbar .toolbar-right { flex-wrap: wrap; max-width: 100%; }
 .composer-toolbar .toolbar-right { margin-inline-start: auto; justify-content: flex-end; }
-.composer-toolbar .session-association-label { flex: 0 1 auto; max-width: min(120px, 28cqw); }
-.composer-toolbar #composerMore,
+.composer-toolbar .composer-more-dropdown,
 .composer-toolbar .permission-dropdown { flex: none; }
-.follow-up-strategy { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--muted); font-size: var(--font-size-caption); white-space: nowrap; }
-.follow-up-strategy select { width: auto; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 5px; }
+.composer-toolbar #composerMore,
+.composer-toolbar .permission-icon-trigger { box-sizing: border-box; width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; }
+.composer-toolbar #composerMore[aria-expanded="true"],
+.composer-toolbar .permission-icon-trigger[aria-expanded="true"] { background: var(--hover-soft); }
+.composer-toolbar .composer-more-dropdown .dropdown-menu { left: 0; right: auto; width: 208px; min-width: 0; overflow-y: auto; }
+.composer-menu-group:not([hidden]) + .composer-menu-group:not([hidden]) { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+.composer-more-dropdown .dropdown-item { min-height: 32px; padding: 6px 8px; gap: 6px; }
+.composer-menu-shortcut { margin-left: auto; color: var(--muted); font-size: var(--font-size-caption); white-space: nowrap; }
+.composer-more-dropdown .dropdown-item:focus-visible,
+.permission-dropdown .dropdown-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.composer-knowledge-context { margin: 0 4px 6px; color: var(--muted); font-size: var(--font-size-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-queued-message { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .composer-queued-message > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-queued-message > button { flex: none; }
@@ -5322,25 +5333,20 @@ button .dropdown-chevron svg, button .dropdown-check svg { width: 14px; height: 
 .composer-toolbar .dropdown-menu { box-sizing: border-box; }
 .composer-toolbar .dropdown-item { white-space: normal; overflow-wrap: anywhere; }
 @container composer (max-width: 420px) {
-  .composer-toolbar .toolbar-right { width: 100%; }
-  .composer-toolbar .follow-up-strategy > span { display: none; }
+  .composer-toolbar .composer-model { max-width: min(180px, calc(100cqw - 120px)); }
+  .composer-toolbar .composer-more-dropdown,
   .composer-toolbar .permission-dropdown,
-  .composer-toolbar #composerModelDropdown,
-  .composer-toolbar .follow-up-strategy .select-control { position: static; }
+  .composer-toolbar #composerModelDropdown { position: static; }
+  .composer-toolbar .composer-more-dropdown .dropdown-menu,
   .composer-toolbar .permission-dropdown .dropdown-menu,
-  .composer-toolbar #composerModelDropdown .dropdown-menu,
-  .composer-toolbar .follow-up-strategy .select-control > .dropdown-menu {
+  .composer-toolbar #composerModelDropdown .dropdown-menu {
     left: 0;
     right: 0;
     top: auto;
     bottom: calc(100% + 6px);
+    width: auto;
     min-width: 0;
   }
-}
-@container composer (max-width: 190px) {
-  .composer-toolbar [data-permission-label],
-  .composer-toolbar .permission-dropdown .dropdown-chevron { display: none; }
-  .composer-toolbar .permission-dropdown .pill-button { padding: 6px; gap: 0; }
 }
 
 /* Matching explorer/tab headers; save state lives in the tab, not a second row. */
@@ -6601,8 +6607,6 @@ html.chat-hidden #app.knowledge-open.panel-open .main,html.chat-hidden #app.know
 #newSessionAssociation:hover { color:var(--text); background:var(--hover-soft); }
 #newSessionAssociation:hover::before { opacity:0; }
 #newSessionAssociation:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
-
-.session-association-label { font-size: var(--font-size-caption); color:var(--muted); max-width:160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
 /* Shared application-dialog tokens. Native OS pickers retain platform styling. */
 :root { --dialog-radius:14px; --dialog-padding:24px; --dialog-overlay:rgba(0,0,0,.58); --dialog-shadow:0 20px 64px rgba(0,0,0,.24); }

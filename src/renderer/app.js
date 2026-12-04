@@ -2248,9 +2248,13 @@ function syncFilePanelContext() {
 }
 
 function renderWorkspaceList() {
-  const associationLabel=byId('sessionAssociationLabel'),associationSession=currentSession();if(associationLabel)associationLabel.textContent=associationSession&&associationSession.knowledgeBaseId?'知识库 · '+associationSession.knowledgeBaseName:associationSession&&associationSession.scope==='project'?'项目会话':'普通会话'
+  const context = byId('composerKnowledgeContext')
+  const session = currentSession()
+  const knowledgeName = session?.knowledgeBaseId ? String(session.knowledgeBaseName || '').trim() : ''
+  context.textContent = knowledgeName ? '知识库：' + knowledgeName : ''
+  context.hidden = !knowledgeName
 
-  if(window.workflowChat)window.workflowChat.render(currentSession())
+  if(window.workflowChat)window.workflowChat.render(session)
   syncFilePanelContext()
   renderProjectList()
   renderChatList()
@@ -4221,7 +4225,9 @@ function closePermissionMenus(except) {
   for (const root of dropdowns) {
     if (except && root === except) continue
     const menu = root.querySelector('.dropdown-menu')
+    const trigger = root.querySelector('.dropdown-trigger')
     if (menu) menu.classList.add('hidden')
+    if (trigger) trigger.setAttribute('aria-expanded', 'false')
     root.classList.remove('open')
   }
 }
@@ -4232,15 +4238,19 @@ function renderPermission() {
   const dropdowns = document.querySelectorAll('[data-permission-dropdown]')
   for (const root of dropdowns) {
     root.setAttribute('data-permission-mode', info.mode)
-    const trigger = root.querySelector('.dropdown-trigger'); if (trigger) trigger.title = PERMISSION_HINTS[info.mode] || info.label
+    const trigger = root.querySelector('.dropdown-trigger')
+    const name = '权限模式：' + info.label
+    trigger.title = name + '。' + PERMISSION_HINTS[info.mode]
+    trigger.setAttribute('aria-label', name)
     const label = root.querySelector('[data-permission-label]')
     if (label) label.textContent = info.label
     const icon = root.querySelector('[data-permission-icon]')
     if (icon) { icon.setAttribute('data-icon', info.icon); if (window.renderIcon) icon.innerHTML = window.renderIcon(info.icon) }
     const items = root.querySelectorAll('[data-permission-option]')
     for (const item of items) {
-      const active = item.getAttribute('data-permission-option') === mode
+      const active = item.getAttribute('data-permission-option') === info.mode
       item.classList.toggle('active', active)
+      item.setAttribute('aria-pressed', String(active))
       const check = item.querySelector('.dropdown-check')
       if (check) check.classList.toggle('hidden', not(active))
     }
@@ -4270,24 +4280,49 @@ function setupPermissionDropdowns() {
     const trigger = root.querySelector('.dropdown-trigger')
     const menu = root.querySelector('.dropdown-menu')
     if (not(trigger) || not(menu)) continue
+    const items = Array.from(menu.querySelectorAll('[data-permission-option]'))
+    const open = () => {
+      closePermissionMenus(root)
+      if (root.closest('.composer-toolbar')) closeComposerModelMenu()
+      menu.classList.remove('hidden')
+      root.classList.add('open')
+      trigger.setAttribute('aria-expanded', 'true')
+      const selected = items.find(item => item.classList.contains('active')) || items[0]
+      selected.focus({ preventScroll: true })
+    }
     trigger.addEventListener('click', (event) => {
       event.stopPropagation()
-      const willOpen = menu.classList.contains('hidden')
-      closePermissionMenus(root)
-      menu.classList.toggle('hidden', not(willOpen))
-      root.classList.toggle('open', willOpen)
+      if (menu.classList.contains('hidden')) open()
+      else closePermissionMenus()
     })
-    const items = root.querySelectorAll('[data-permission-option]')
     for (const item of items) {
       item.addEventListener('click', (event) => {
         event.stopPropagation()
         const nextMode = item.getAttribute('data-permission-option')
         setPermissionMode(nextMode).catch((error) => addBubble('error', formatError(error && error.message ? error.message : String(error))))
         closePermissionMenus()
+        trigger.focus({ preventScroll: true })
       })
     }
+    root.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape' && !menu.classList.contains('hidden')) {
+        event.preventDefault()
+        event.stopPropagation()
+        closePermissionMenus()
+        trigger.focus({ preventScroll: true })
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (event.target === trigger) open()
+        else {
+          const index = items.indexOf(document.activeElement)
+          items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus()
+        }
+      }
+    })
   }
   document.addEventListener('click', () => closePermissionMenus())
+  document.addEventListener('focusin', (event) => closePermissionMenus(event.target.closest('[data-permission-dropdown]')))
 }
 /* 内置插件的展示信息：标题 / 图标 / 说明 */
 const PLUGIN_META = {
@@ -5503,6 +5538,7 @@ async function init() {
   if (window.agentUI) window.agentUI.init({
     status: setStatus, setInput: setInputContent, input: () => byId('input').textContent || '',
     attachFiles: addComposerFiles, association: openSessionAssociation, workspace: () => byId('createWorkspace').click(), retry: reloadPage,
+    closeComposerDropdowns: () => { closeComposerModelMenu(); closePermissionMenus() },
     logs: async () => { try { const info = await window.dsh.getState(); addBubble('notice', JSON.stringify({ runtime: info.runtime, executions: info.executions }, null, 2)) } catch (error) { addBubble('error', error.message) } }
   })
   const initial = await window.dsh.getState()
@@ -5707,7 +5743,7 @@ async function init() {
   if (byId('railNewSession')) byId('railNewSession').addEventListener('click', () => byId('newSession').click())
   if (byId('railCreateWorkspace')) byId('railCreateWorkspace').addEventListener('click', () => byId('createWorkspace').click())
   setupComposerModelDropdown()
-  byId('composerMore').addEventListener('click', () => window.agentUI ? window.agentUI.menu() : openSettings())
+  if (!window.agentUI) byId('composerMore').addEventListener('click', openSettings)
   setupPermissionDropdowns()
   setupReplyLanguageDropdown()
   byId('addModel').addEventListener('click', addModel)
@@ -5720,6 +5756,7 @@ async function init() {
   const followUp = byId('followUpStrategy')
   if (followUp) {
     followUp.value = localStorage.getItem('dsh-follow-up-strategy') === 'steer' ? 'steer' : 'queue'
+    if (window.agentSelect) window.agentSelect.refresh(followUp)
     followUp.addEventListener('change', () => {
       localStorage.setItem('dsh-follow-up-strategy', followUpStrategy())
       applyRunState()

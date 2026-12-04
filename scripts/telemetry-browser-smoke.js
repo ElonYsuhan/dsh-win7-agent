@@ -50,7 +50,7 @@ async function main(){
     const previousLabel = label.textContent
     label.textContent = 'qwen3.8-flash-next-with-a-long-model-name'
     const issues = []
-    const controls = [...card.querySelectorAll('#composerMore, .permission-dropdown > button, .follow-up-strategy .select-trigger, #composerModelTrigger, #send, .tm-pill, .tm-usage')]
+    const controls = [...card.querySelectorAll('#composerMore, .permission-dropdown > button, #composerModelTrigger, #send, .tm-pill, .tm-usage')]
     for (const width of [180, 280, 420, 640]) {
       card.style.maxWidth = width + 'px'
       const bounds = card.getBoundingClientRect()

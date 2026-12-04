@@ -6,6 +6,10 @@ const {BrowserDriver}=require('../src/main/agent/browser-driver')
 const ROOT=path.resolve(__dirname,'..')
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 async function wait(check,label){for(let i=0;i<100;i++){try{const v=await check();if(v)return v}catch(e){}await sleep(100)}throw Error('Timeout: '+label)}
+async function reloadSession(driver,sessionId,label){
+ await driver.evaluate('window.__agentUXBeforeReload=true;setTimeout(()=>location.reload(),0);true')
+ await wait(()=>driver.evaluate('!window.__agentUXBeforeReload && typeof state!=="undefined" && !!state.runPoll && currentSession()?.id==='+JSON.stringify(sessionId)),label)
+}
 async function port(){const s=http.createServer();await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve));const p=s.address().port;await new Promise(resolve=>s.close(resolve));return p}
 function get(url){return new Promise((resolve,reject)=>http.get(url,r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{try{resolve(JSON.parse(b))}catch(e){reject(e)}})}).on('error',reject))}
 let passed=0
@@ -13,23 +17,13 @@ function ok(name,value){assert(value,name);console.log('PASS '+name);passed++}
 async function main(){
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'agent-ux-browser-')),home=path.join(temp,'home'),workspace=path.join(temp,'workspace'),driver=new BrowserDriver()
  fs.mkdirSync(workspace,{recursive:true});fs.writeFileSync(path.join(workspace,'example.txt'),'reference file')
+ fs.mkdirSync(home,{recursive:true});fs.writeFileSync(path.join(home,'settings.json'),JSON.stringify({workspacePath:workspace,recentWorkspacePath:workspace}))
  const p=await port(),base='http://127.0.0.1:'+p
  const child=spawn(process.execPath,[path.join(ROOT,'server/index.js')],{cwd:ROOT,env:{...process.env,HOST:'127.0.0.1',PORT:String(p),PORT_MAX_ATTEMPTS:'1',AGENT_HOME:home,WORKSPACE_PATH:workspace},stdio:['ignore','pipe','pipe']})
  let logs='';child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c)
  try{
   await wait(()=>get(base+'/api/health'),'service')
-  const binary=path.join(ROOT,'node_modules/electron/dist',fs.readFileSync(path.join(ROOT,'node_modules/electron/path.txt'),'utf8').trim())
-  // Isolated sandboxed test entry: do not boot the desktop host.
-  const browserEntry=path.join(temp,'browser.cjs')
-  fs.mkdirSync(path.join(temp,'browser'),{recursive:true})
-  fs.writeFileSync(browserEntry,`const {app,BrowserWindow}=require('electron');let win;app.disableHardwareAcceleration();app.setPath('userData',process.argv[3]);app.whenReady().then(()=>{win=new BrowserWindow({width:1280,height:900,webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true}});win.loadURL(process.argv[2]);});app.on('window-all-closed',()=>app.quit());`)
-  const browserEnv={...process.env};delete browserEnv.ELECTRON_RUN_AS_NODE
-  driver.child=spawn(process.env.AGENT_BROWSER_EXECUTABLE||binary,[browserEntry,base+'/',path.join(temp,'browser'),'--remote-debugging-port=0','--no-first-run','--enable-logging=stderr'],{env:browserEnv,stdio:['ignore','pipe','pipe']})
-  driver.child.stdout.on('data',c=>logs+=c)
-  driver.child.stderr.on('data',c=>logs+=c)
-  driver.child.on('exit',(code,signal)=>{logs+=' Browser exit '+code+' '+signal})
-  driver.port=await driver.readDebugPort(driver.child.stderr,20000)
-  driver.cdp=await driver.attach(driver.port,base+'/');driver.launched=true;driver.wireCapture()
+  await driver.launch(base+'/', {electronPath:process.env.AGENT_BROWSER_EXECUTABLE||require('electron'),userDataDir:path.join(temp,'browser')})
   await wait(()=>driver.evaluate('typeof state!=="undefined" && state.settings && window.agentUI && document.getElementById("serviceConnection").textContent==="服务已连接"'),'UI ready')
   ok('空会话有示例任务入口',await driver.evaluate('document.querySelectorAll(".chat-empty button").length===3'))
   const data=await driver.evaluate(`(async()=>{clearInterval(state.runPoll);state.runPoll=null;const s=createSession('', '界面验收', 'recent');updateSessionMessages(s.id,[{role:'user',content:'验证计划恢复'}]);await selectSession(s.id);await syncRunningState();addRun(s.id);applyRunState();await handleEvent({type:'assistant:thinking',sessionId:s.id,text:'检查仓库结构'});await handleEvent({type:'tool:start',sessionId:s.id,name:'edit_file',args:{path:'example.txt',oldText:'old line',newText:'new line'}});await handleEvent({type:'tool:result',sessionId:s.id,name:'edit_file',outcome:'success',result:'edited example.txt matches=1'});await handleEvent({type:'tool:start',sessionId:s.id,name:'run_command',args:{command:'npm test'}});await handleEvent({type:'tool:result',sessionId:s.id,name:'run_command',outcome:'error',result:'exitCode=2\\n'+('output line\\n'.repeat(500))+'END-OF-OUTPUT'});return {id:s.id,steps:document.querySelectorAll('.tl-step').length,failed:document.querySelectorAll('.tl-err').length,diff:document.querySelector('.artifact-diff').textContent,tail:document.querySelectorAll('.tl-output')[1].textContent.endsWith('END-OF-OUTPUT'),status:document.getElementById('runStatus').className}})()`,{awaitPromise:true})
@@ -51,9 +45,10 @@ async function main(){
   await driver.evaluate(`(async()=>{await selectSession(${JSON.stringify(data.id)});return true})()`,{awaitPromise:true})
   ok('切回显示后台更新后的最新计划',await driver.evaluate('document.getElementById("taskPlan").textContent.includes("运行中修复") && !document.getElementById("taskPlan").textContent.includes("受阻")'))
   await wait(async()=>{const d=await get(base+'/api/ui-store');return Object.values(d.store.sessions).flat().some(s=>s.id===data.id&&JSON.stringify(s).includes('运行中修复'))},'live plan persistence')
-  await driver.open(base+'/');await wait(()=>driver.evaluate('typeof state!=="undefined" && currentSession() && currentSession().id==='+JSON.stringify(data.id)),'live plan reload')
+  await reloadSession(driver,data.id,'live plan reload')
   ok('未收到 finished 时重载页面也恢复计划',await driver.evaluate('document.getElementById("taskPlan").textContent.includes("运行中修复")'))
-  await driver.evaluate(`clearInterval(state.runPoll);state.runPoll=null;addRun(${JSON.stringify(data.id)});applyRunState();true`)
+  // The fixture simulates a host-side run, so rehydrate its active timeline before feeding more events.
+  await driver.evaluate(`clearInterval(state.runPoll);state.runPoll=null;addRun(${JSON.stringify(data.id)});renderMessages(currentSession());applyRunState();true`)
   const answer='变更检查完成。\n\n```mermaid\nflowchart TB\nA["模型"] --> B["工具"]\n```\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><script>window.__svgUnsafe=1</script><rect width="80" height="80" fill="#aaa" onclick="window.__svgUnsafe=2"/></svg>\n```'
   await driver.evaluate(`(async()=>{await handleEvent({type:'tool:start',sessionId:${JSON.stringify(data.id)},name:'update_plan',args:{steps:[]}});await handleEvent({type:'tool:result',sessionId:${JSON.stringify(data.id)},name:'update_plan',outcome:'success',result:${JSON.stringify(plan)}});await handleEvent({type:'assistant:message',sessionId:${JSON.stringify(data.id)},text:${JSON.stringify(answer)}});await handleEvent({type:'finished',sessionId:${JSON.stringify(data.id)},execution:{status:'failed'},messages:[{role:'user',content:'验证计划恢复'},{role:'tool',content:${JSON.stringify(plan)}},{role:'assistant',content:${JSON.stringify(answer)}}]});return true})()`,{awaitPromise:true})
   ok('计划按实际报告展示完成和受阻状态',await driver.evaluate('document.querySelectorAll("#taskPlan .plan-item").length===2 && document.getElementById("taskPlan").textContent.includes("受阻")'))
@@ -71,10 +66,11 @@ async function main(){
   await driver.evaluate('applyTheme("light");true')
   fs.writeFileSync(path.join(os.tmpdir(),'agent-cards-light.png'),Buffer.from(await driver.screenshot(),'base64'))
   await driver.evaluate('applyTheme("dark");true')
+  await driver.click('#composerMore');ok('加号打开分组气泡，不增加模态弹窗',await driver.evaluate('byId("composerMore").getAttribute("aria-expanded")==="true" && document.activeElement.dataset.composerAction==="attach" && !document.querySelector(".artifact-overlay") && Array.from(byId("composerMoreMenu").children).map(node=>node.getAttribute("aria-label")).join(",")==="文件,会话与工作区,命令"'))
+  await driver.keypress('ArrowDown');ok('加号气泡支持方向键',await driver.evaluate('document.activeElement.dataset.composerAction==="reference"'))
+  await driver.keypress('ESC');ok('气泡 Escape 关闭并返回加号，不拒绝待处理授权',await driver.evaluate('byId("composerMoreMenu").classList.contains("hidden") && document.activeElement===byId("composerMore") && !window.__approvalResult'))
   await driver.click('#approvalDeny');await wait(()=>driver.evaluate('Boolean(window.__approvalResult)'),'approval result')
   ok('拒绝按钮给出真实拒绝决定并收起卡片',await driver.evaluate('window.__approvalResult.approved===false && document.getElementById("approvalModal").classList.contains("hidden")'))
-  await driver.click('#composerMore');ok('加号打开附件、目录与命令入口',await driver.evaluate('document.querySelector(".quick-menu").textContent.includes("添加图片附件") && document.querySelector(".quick-menu").textContent.includes("/analyze")'))
-  await driver.keypress('ESC');ok('辅助菜单 Escape 关闭',await driver.evaluate('document.querySelectorAll(".artifact-overlay").length===0'))
   await driver.evaluate('setInputContent("@");document.getElementById("input").dispatchEvent(new InputEvent("input",{bubbles:true}));true')
   await wait(()=>driver.evaluate('document.querySelectorAll(".reference-list button").length>0'),'file roots')
   await driver.click('.reference-list button');await wait(()=>driver.evaluate('Array.from(document.querySelectorAll(".reference-list button")).some(x=>x.textContent.includes("example.txt"))'),'files')
@@ -87,7 +83,7 @@ async function main(){
   ok('连接异常有明确提示和重试入口',await driver.evaluate('!document.getElementById("connectionAlert").classList.contains("hidden") && !document.getElementById("statusRetry").classList.contains("hidden")'))
   await driver.evaluate('window.agentUI.connection(true);true')
   await wait(async()=>{const d=await get(base+'/api/ui-store');return Object.values(d.store.sessions).flat().some(s=>s.id===data.id&&s.processTimeline&&s.lastExecution)},'UI persistence')
-  await driver.open(base+'/');await wait(()=>driver.evaluate('typeof state!=="undefined" && currentSession() && currentSession().id==='+JSON.stringify(data.id)),'reload')
+  await reloadSession(driver,data.id,'completed session reload')
   ok('重开后计划、文件差异和失败步骤仍可查看',await driver.evaluate('document.querySelectorAll("#taskPlan .plan-item").length===2 && document.querySelectorAll(".file-change").length>0 && document.querySelectorAll(".tl-err").length>0'))
   await driver.evaluate('window.agentUI.planFromMessages(currentSession().messages.concat([{role:"user",content:"下一轮简单问题"}]),currentSession().processTimeline);true')
   ok('新一轮任务不会误显示上一轮计划',await driver.evaluate('document.getElementById("taskPlan").classList.contains("hidden")'))
@@ -99,7 +95,7 @@ async function main(){
   await driver.evaluate(`(async()=>{await selectSession(${JSON.stringify(data.id)});await selectSession(${JSON.stringify(historyId)});return true})()`,{awaitPromise:true})
   ok('长会话切走再切回不丢过程',await driver.evaluate('document.getElementById("messagesInner").textContent.includes("分页过程-35-结束")'))
   await wait(async()=>{const d=await get(base+'/api/ui-store');return Object.values(d.store.sessions).flat().some(s=>s.id===historyId&&s.processTimeline.length===36)},'long history persistence')
-  await driver.open(base+'/');await wait(()=>driver.evaluate('typeof state!=="undefined" && currentSession() && currentSession().id==='+JSON.stringify(historyId)),'long history reload')
+  await reloadSession(driver,historyId,'long history reload')
   ok('页面重载后长会话过程仍在',await driver.evaluate('document.getElementById("messagesInner").textContent.includes("分页过程-35-结束")'))
   for(let page=0;page<3&&await driver.evaluate('Boolean(document.querySelector(".history-more"))');page++){
     await driver.click('.history-more');await wait(()=>driver.evaluate('!historyJob'),'history page')

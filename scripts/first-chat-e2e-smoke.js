@@ -158,9 +158,8 @@ async function main() {
     const initialStore = await request('GET', base + '/api/ui-store')
     ok('初始没有任何会话记录', allSessions(initialStore.data.store.sessions).length === 0)
 
-    const binary = fs.readFileSync(path.join(ROOT, 'node_modules/electron/path.txt'), 'utf8').trim()
     const launched = await driver.launch(base + '/', {
-      electronPath: process.env.AGENT_ELECTRON || path.join(ROOT, 'node_modules/electron/dist', binary),
+      electronPath: process.env.AGENT_ELECTRON || require('electron'),
       userDataDir: path.join(root, 'browser'), width: 1100, height: 800,
       noSandbox: process.env.SMOKE_NO_SANDBOX === '1'
     })
@@ -199,8 +198,7 @@ async function main() {
         }
         try {
           document.getElementById('composerMore').click()
-          const choice = Array.from(document.querySelectorAll('.quick-menu button')).find(item => item.textContent === '添加文件')
-          choice.click()
+          document.querySelector('#composerMoreMenu [data-composer-action="attach"]').click()
           return true
         } finally { HTMLInputElement.prototype.click = click }
       })()`)

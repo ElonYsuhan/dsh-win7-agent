@@ -100,17 +100,33 @@
           <!-- 只在**并发池满**（再发会被 503 拒）时才露出来。别的会话在跑但池还有空位
                属于正常并发，不提示 —— 提示了反而像报错（用户 2026-09-19 问过这条是不是多余）。 -->
           <div id="composerRunHint" class="composer-run-hint hidden"></div>
+          <div id="composerKnowledgeContext" class="composer-knowledge-context" hidden></div>
           <div class="composer-status-row"></div>
           <div class="composer-toolbar">
             <div class="toolbar-left">
-              <span id="sessionAssociationLabel" class="session-association-label">普通会话</span><button id="composerMore" class="icon-button" title="更多"><span class="icon" data-icon="plus"></span></button>
+              <div class="dropdown composer-more-dropdown">
+                <button id="composerMore" class="icon-button" type="button" title="添加与命令" aria-label="添加与命令" aria-expanded="false" aria-controls="composerMoreMenu"><span class="icon" data-icon="plus" aria-hidden="true"></span></button>
+                <div id="composerMoreMenu" class="dropdown-menu hidden" role="group" aria-label="输入辅助">
+                  <div class="composer-menu-group" role="group" aria-label="文件">
+                    <button type="button" class="dropdown-item" data-composer-action="attach"><span class="icon" data-icon="file" aria-hidden="true"></span>添加文件</button>
+                    <button type="button" class="dropdown-item" data-composer-action="reference"><span class="icon" data-icon="folder-tree" aria-hidden="true"></span>引用文件<span class="composer-menu-shortcut" aria-hidden="true">@</span></button>
+                  </div>
+                  <div class="composer-menu-group" role="group" aria-label="会话与工作区">
+                    <button type="button" class="dropdown-item" data-composer-action="session"><span class="icon" data-icon="plus" aria-hidden="true"></span>新建会话</button>
+                    <button type="button" class="dropdown-item" data-composer-action="workspace"><span class="icon" data-icon="folder" aria-hidden="true"></span>新建工作区</button>
+                  </div>
+                  <div class="composer-menu-group" role="group" aria-label="命令" data-composer-commands>
+                    <button type="button" class="dropdown-item" data-composer-action="analyze">分析仓库<span class="composer-menu-shortcut">/analyze</span></button>
+                    <button type="button" class="dropdown-item" data-composer-action="fix">定位报错<span class="composer-menu-shortcut">/fix</span></button>
+                    <button type="button" class="dropdown-item" data-composer-action="review">检查代码<span class="composer-menu-shortcut">/review</span></button>
+                  </div>
+                </div>
+              </div>
               <div class="dropdown permission-dropdown" data-permission-dropdown>
-                <button type="button" class="pill-button dropdown-trigger" title="&#26435;&#38480;&#27169;&#24335;">
-                  <span class="icon" data-permission-icon data-icon="shield-edit"></span>
-                  <span data-permission-label>&#24037;&#20316;&#21306;&#20869;&#20462;&#25913;</span>
-                  <span class="icon dropdown-chevron" data-icon="chevron"></span>
+                <button type="button" class="icon-button dropdown-trigger permission-icon-trigger" title="权限模式：工作区内修改" aria-label="权限模式：工作区内修改" aria-expanded="false" aria-controls="composerPermissionMenu">
+                  <span class="icon" data-permission-icon data-icon="shield-edit" aria-hidden="true"></span>
                 </button>
-                <div class="dropdown-menu hidden">
+                <div id="composerPermissionMenu" class="dropdown-menu hidden" role="group" aria-label="权限模式">
                   <button type="button" class="dropdown-item" data-permission-option="readonly"><span class="icon" data-icon="shield-check"></span><span>&#20165;&#21487;&#26597;&#30475;</span><span class="dropdown-check icon" data-icon="check"></span></button>
                   <button type="button" class="dropdown-item" data-permission-option="workspace"><span class="icon" data-icon="shield-edit"></span><span>&#24037;&#20316;&#21306;&#20869;&#20462;&#25913;</span><span class="dropdown-check icon" data-icon="check"></span></button>
                   <button type="button" class="dropdown-item" data-permission-option="full"><span class="icon" data-icon="shield-warn"></span><span>&#23436;&#20840;&#26435;&#38480;</span><span class="dropdown-check icon" data-icon="check"></span></button>
@@ -118,13 +134,6 @@
               </div>
             </div>
             <div class="toolbar-right">
-              <label class="follow-up-strategy" title="运行中的后续消息处理方式。Ctrl + Enter 对本条使用另一种方式。">
-                <span>后续消息</span>
-                <select id="followUpStrategy" aria-label="后续消息处理方式">
-                  <option value="queue">排队</option>
-                  <option value="steer">引导</option>
-                </select>
-              </label>
               <div class="dropdown model-dropdown" id="composerModelDropdown">
                 <button id="composerModelTrigger" class="dropdown-trigger composer-model" title="&#20999;&#25442;&#27169;&#22411;"><span id="composerModelLabel">&#40664;&#35748;&#27169;&#22411;</span><span class="icon dropdown-chevron" data-icon="chevron"></span></button>
                 <div id="composerModelMenu" class="dropdown-menu hidden"></div>
@@ -493,17 +502,27 @@
           <div class="settings-row">
             <div class="settings-row-label"><div class="settings-row-title">&#26435;&#38480;</div><div class="settings-row-desc">&#36873;&#25321;&#26032;&#20250;&#35805;&#30340;&#40664;&#35748;&#26435;&#38480;&#27169;&#24335;</div></div>
             <div class="dropdown permission-dropdown" data-permission-dropdown>
-              <button type="button" class="pill-button dropdown-trigger" title="&#26435;&#38480;&#27169;&#24335;">
-                <span class="icon" data-permission-icon data-icon="shield-edit"></span>
+              <button type="button" class="pill-button dropdown-trigger" title="&#26435;&#38480;&#27169;&#24335;" aria-expanded="false" aria-controls="settingsPermissionMenu">
+                <span class="icon" data-permission-icon data-icon="shield-edit" aria-hidden="true"></span>
                 <span data-permission-label>&#24037;&#20316;&#21306;&#20869;&#20462;&#25913;</span>
-                <span class="icon dropdown-chevron" data-icon="chevron"></span>
+                <span class="icon dropdown-chevron" data-icon="chevron" aria-hidden="true"></span>
               </button>
-              <div class="dropdown-menu hidden">
+              <div id="settingsPermissionMenu" class="dropdown-menu hidden" role="group" aria-label="权限模式">
                 <button type="button" class="dropdown-item" data-permission-option="readonly"><span class="icon" data-icon="shield-check"></span><span>&#20165;&#21487;&#26597;&#30475;</span><span class="dropdown-check icon" data-icon="check"></span></button>
                 <button type="button" class="dropdown-item" data-permission-option="workspace"><span class="icon" data-icon="shield-edit"></span><span>&#24037;&#20316;&#21306;&#20869;&#20462;&#25913;</span><span class="dropdown-check icon" data-icon="check"></span></button>
                 <button type="button" class="dropdown-item" data-permission-option="full"><span class="icon" data-icon="shield-warn"></span><span>&#23436;&#20840;&#26435;&#38480;</span><span class="dropdown-check icon" data-icon="check"></span></button>
               </div>
             </div>
+          </div>
+          <div class="settings-row follow-up-settings-row">
+            <div class="settings-row-label">
+              <label class="settings-row-title" for="followUpStrategy">后续消息</label>
+              <div id="followUpStrategyHint" class="settings-row-desc">回复中发送新消息时，排队等待当前回复完成，或立即引导。按 Ctrl/⌘ + Enter 可为本条消息使用另一种方式。</div>
+            </div>
+            <select id="followUpStrategy" aria-label="后续消息" aria-describedby="followUpStrategyHint">
+              <option value="queue">排队</option>
+              <option value="steer">引导</option>
+            </select>
           </div>
           <div class="settings-row">
             <div class="settings-row-label">

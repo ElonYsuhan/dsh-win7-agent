@@ -204,22 +204,92 @@
     fill(FALLBACK_SUGGESTIONS);box.appendChild(list);container.appendChild(box)
     suggestions().then(fill).catch(()=>{})
   }
-  function composerMenu() {
-    const modal=el('div','artifact-overlay'), card=el('section','quick-menu');modal.setAttribute('role','dialog');modal.setAttribute('aria-modal','true');modal.setAttribute('aria-label','输入辅助')
-    let restore = /** @type {HTMLElement|null} */ (doc.activeElement)
-    const close=()=>{modal.remove();if(restore)restore.focus()}
-    const add=(text,fn)=>card.appendChild(button(text,()=>{close();fn()}))
-    add('引用文件 @',()=>filePicker())
-    add('添加文件',()=>{const input=el('input');input.type='file';input.multiple=true;input.addEventListener('change',()=>host.attachFiles(Array.from(input.files||[])));input.click()})
-    add('新建普通会话',()=>host.association())
-    add('新建关联项目的会话',()=>host.association('project'))
-    add('新建关联知识库的会话',()=>host.association('knowledge'))
-    add('选择工作目录',()=>host.workspace())
-    for(const [command,text] of [['/analyze','分析当前仓库结构，指出主要模块'],['/fix','定位以下报错并提出修复：'],['/review','检查当前代码的问题，给出具体文件和验证建议']])add(command+' · '+text,()=>{host.setInput(text);doc.getElementById('input').focus()})
-    add('关闭',()=>{})
-    modal.appendChild(card);doc.body.appendChild(modal);/** @type {HTMLElement} */ (card.querySelector('button')).focus()
-    modal.addEventListener('click',e=>{if(e.target===modal)close()})
-    modal.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();close()}if(e.key==='Tab'){const all=Array.from(card.querySelectorAll('button'));const i=all.indexOf(/** @type {Element} */ (doc.activeElement));if(e.shiftKey&&i===0){e.preventDefault();all[all.length-1].focus()}else if(!e.shiftKey&&i===all.length-1){e.preventDefault();all[0].focus()}}})
+  function setupComposerMenu(input) {
+    const trigger = doc.getElementById('composerMore')
+    const menu = doc.getElementById('composerMoreMenu')
+    const groups = Array.from(menu.querySelectorAll('.composer-menu-group'))
+    const visibleActions = () => Array.from(menu.querySelectorAll('.composer-menu-group:not([hidden]) button'))
+    let opener = null
+    const close = (restoreFocus) => {
+      if (!opener) return
+      const previous = opener
+      opener = null
+      menu.classList.add('hidden')
+      trigger.setAttribute('aria-expanded', 'false')
+      if (restoreFocus) previous.focus({ preventScroll: true })
+    }
+    const open = (from, last = false) => {
+      host.closeComposerDropdowns()
+      opener = from
+      for (const group of groups) group.hidden = from === input && !group.hasAttribute('data-composer-commands')
+      menu.classList.remove('hidden')
+      trigger.setAttribute('aria-expanded', 'true')
+      const space = trigger.getBoundingClientRect().top - 16
+      menu.style.maxHeight = Math.max(32, space) + 'px'
+      const items = visibleActions()
+      items[last ? items.length - 1 : 0].focus({ preventScroll: true })
+    }
+    const addFiles = () => {
+      const picker = el('input')
+      picker.type = 'file'
+      picker.multiple = true
+      picker.addEventListener('change', () => host.attachFiles(Array.from(picker.files || [])))
+      picker.click()
+    }
+    const prefill = text => () => { input.focus(); host.setInput(text) }
+    const actions = {
+      attach: addFiles,
+      reference: filePicker,
+      session: () => host.association(),
+      workspace: () => host.workspace(),
+      analyze: prefill('分析当前仓库结构，指出主要模块'),
+      fix: prefill('定位以下报错并提出修复：'),
+      review: prefill('检查当前代码的问题，给出具体文件和验证建议')
+    }
+    for (const item of menu.querySelectorAll('[data-composer-action]')) {
+      item.addEventListener('click', () => {
+        close(true)
+        actions[item.getAttribute('data-composer-action')]()
+      })
+    }
+    trigger.addEventListener('click', () => {
+      if (opener === trigger) close(true)
+      else open(trigger)
+    })
+    const dismissOnEscape = event => {
+      if (!opener || event.isComposing || event.keyCode === 229 || event.key !== 'Escape') return false
+      event.preventDefault()
+      event.stopPropagation()
+      close(true)
+      return true
+    }
+    trigger.addEventListener('keydown', event => {
+      if (dismissOnEscape(event) || event.isComposing || event.keyCode === 229) return
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+      event.preventDefault()
+      open(trigger, event.key === 'ArrowUp')
+    })
+    menu.addEventListener('keydown', event => {
+      if (dismissOnEscape(event) || event.isComposing || event.keyCode === 229) return
+      if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault()
+        const items = visibleActions()
+        const index = items.indexOf(doc.activeElement)
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+        items[next].focus()
+      }
+    })
+    const dismissOutside = event => {
+      if (!menu.contains(event.target) && !trigger.contains(event.target)) close(false)
+    }
+    doc.addEventListener('pointerdown', dismissOutside)
+    doc.addEventListener('focusin', dismissOutside)
+    input.addEventListener('input', event => {
+      if (event.isComposing) return
+      const text = host.input()
+      if (text === '@') filePicker()
+      else if (text === '/') open(input)
+    })
   }
   async function filePicker() {
     if(!root.dsh||typeof root.dsh.fsRoots!=='function'){notify('当前宿主不支持文件引用');return}
@@ -268,8 +338,7 @@
     api.clearPlan()
     if(result)api.planResult(result)
   }
-  api.menu=composerMenu
   let initialized=false
-  api.init=function(callbacks){host=callbacks;if(initialized)return;initialized=true;const input=doc.getElementById('input');input.addEventListener('input',e=>{const event=/** @type {InputEvent} */ (e);if(event.isComposing)return;const text=host.input();if(text==='/'||text==='@'){if(text==='@')filePicker();else composerMenu()}});doc.getElementById('statusRetry').addEventListener('click',()=>host.retry());doc.getElementById('statusLogs').addEventListener('click',()=>host.logs())}
+  api.init=function(callbacks){host=callbacks;if(initialized)return;initialized=true;setupComposerMenu(doc.getElementById('input'));doc.getElementById('statusRetry').addEventListener('click',()=>host.retry());doc.getElementById('statusLogs').addEventListener('click',()=>host.logs())}
   root.agentUI=api
 })(typeof window==='undefined'?null:window)

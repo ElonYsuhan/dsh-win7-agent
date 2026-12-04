@@ -146,10 +146,14 @@ async function run() {
     assert.strictEqual(await evaluate('window.dsh.memoryRequest("list",{}).then(value=>Array.isArray(value.items))'), true, 'packaged memory API must be reachable')
     assert.strictEqual(await evaluate('!!document.querySelector("[data-settings-tab=memory]")'), true, 'packaged settings must expose the memory tab')
     await evaluate('document.querySelector("#projectList [data-session-id=package_project_session]").click(); true')
+    let projectSessionSelected = false
     for (let i = 0; i < 80; i += 1) {
-      if (await evaluate('document.getElementById("sessionAssociationLabel").textContent==="项目会话"')) break
+      projectSessionSelected = await evaluate('currentSession()?.id==="package_project_session" && currentSession()?.scope==="project"')
+      if (projectSessionSelected) break
       await delay(100)
     }
+    assert(projectSessionSelected, 'the project conversation must be selected before creating an ordinary conversation')
+    assert.strictEqual(await evaluate('!document.querySelector(".composer-toolbar").textContent.includes("项目会话")'), true)
     await evaluate('document.getElementById("newSession").click(); true')
     let ordinary
     for (let i = 0; i < 80; i += 1) {
