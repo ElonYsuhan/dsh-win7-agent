@@ -507,18 +507,23 @@ async function main() {
       return snapshot.sessionId === panel.sessionId && Array.isArray(settings.models)
     })()`, { awaitPromise: true }), true, '401 retry must include refreshed authorization')
 
-    // A transient polling transport failure is explained and recovers without a reload.
-    await browser.evaluate(`(() => {
-      window.__realFetch = window.fetch
+    // Trigger one fallback poll without waiting for the idle live-stream interval.
+    await wait(() => browser.evaluate('!window.__panel._pollActive'), 'panel idle before poll failure')
+    assert.equal(await browser.evaluate(`(async () => {
+      const panel = window.__panel
+      const realFetch = window.fetch
       let failed = false
       window.fetch = function(url, options) {
         if (!failed && String(url).includes('/events?')) { failed = true; return Promise.reject(new TypeError('Failed to fetch')) }
-        return window.__realFetch.apply(this, arguments)
+        return realFetch.apply(this, arguments)
       }
-    })()`)
-    await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-error').textContent.includes('无法连接 Agent Service')`), 'poll failure explained')
+      try {
+        await panel._poll()
+        const error = panel.shadowRoot.querySelector('.panel-error')
+        return failed && !error.hidden && error.textContent.includes('无法连接 Agent Service')
+      } finally { window.fetch = realFetch }
+    })()`, { awaitPromise: true }), true, 'poll failure explained')
     await wait(() => browser.evaluate(`window.__panel.shadowRoot.querySelector('.panel-error').hidden && !window.__panel.shadowRoot.querySelector('textarea').disabled`), 'poll retry recovered')
-    await browser.evaluate('window.fetch = window.__realFetch; true')
 
     // 发送消息、观察流式回复与审批。
     await browser.evaluate(`(() => {
@@ -541,9 +546,9 @@ async function main() {
       return root.querySelectorAll('.panel-toolbar > button.panel-send').length === 1 &&
         button.getAttribute('aria-label') === '停止执行' && !button.disabled &&
         !root.querySelector('.panel-stop-icon').hasAttribute('hidden') && root.querySelector('.panel-send-icon').hasAttribute('hidden') &&
-        root.querySelector('.panel-state').textContent.includes('正在生成') &&
+        root.querySelector('.panel-state').textContent === '等待确认' &&
         getComputedStyle(root.querySelector('.panel-state')).width !== '1px'
-    })()`), 'running state must be visible and the composer action must switch to stop')
+    })()`), 'approval state must be visible and the composer action must switch to stop')
     const overflowSession = await browser.evaluate('window.__panel.sessionId')
     // The --gap scenario deliberately loses deltas; the default scenario still requires streaming.
     if (process.argv.includes('--gap')) {
@@ -615,9 +620,9 @@ async function main() {
 
     // 空闲轮询不得重绘消息区：用户上翻阅读时不能被拉回底部。
     const probe = await browser.evaluate(`(() => {
-      const host = document.querySelector('agent-panel')
+      const host = window.__panel
       host.style.height = '640px'
-      const area = window.__panel.shadowRoot.querySelector('.panel-messages')
+      const area = host.shadowRoot.querySelector('.panel-messages')
       for (let index = 0; index < 30; index++) {
         const line = document.createElement('p')
         line.className = 'scroll-probe'
@@ -625,12 +630,13 @@ async function main() {
         line.textContent = '阅读位置探针 ' + index
         area.appendChild(line)
       }
-      area.scrollTop = 0
+      area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) / 3)
       area.dispatchEvent(new Event('scroll'))
-      return { scrollable: area.scrollHeight > area.clientHeight, top: area.scrollTop, width: area.clientWidth, gutter: area.offsetWidth - area.clientWidth, selection: getComputedStyle(area).userSelect }
+      return { scrollable: area.scrollHeight > area.clientHeight, following: host._followBottom, top: area.scrollTop, width: area.clientWidth, gutter: area.offsetWidth - area.clientWidth, selection: getComputedStyle(area).userSelect }
     })()`)
-    assert(probe.scrollable, 'probe content must overflow the message area')
-    await sleep(2800)
+    assert(probe.scrollable && probe.top > 0 && !probe.following, 'probe must represent a scrolled reading position')
+    await wait(() => browser.evaluate('!window.__panel._pollActive'), 'panel idle before reading-position poll')
+    await browser.evaluate('window.__panel._poll()', { awaitPromise: true })
     const afterPoll = await browser.evaluate(`(() => {
       const area = window.__panel.shadowRoot.querySelector('.panel-messages')
       return { probes: area.querySelectorAll('.scroll-probe').length, top: area.scrollTop, width: area.clientWidth, gutter: area.offsetWidth - area.clientWidth }
@@ -665,7 +671,7 @@ async function main() {
     assert.equal(clearedTheme.mode, 'light')
     await browser.evaluate('window.__unmount(); true')
     await sleep(200)
-    assert.equal(await browser.evaluate('document.querySelector("agent-panel") === null'), true)
+    assert.equal(await browser.evaluate('!window.__panel.isConnected'), true)
     assert.equal(await browser.evaluate('window.__panelState.detached >= 1'), true, 'Host Connector detach hook must run')
     await browser.evaluate('window.__mount()', { awaitPromise: true })
     await wait(() => browser.evaluate('window.__panel && window.__panel.connected && !window.__panel.running'), 'panel remounted')
@@ -843,7 +849,7 @@ async function main() {
 
     // 销毁。
     await browser.evaluate('window.__destroy(); true')
-    assert.equal(await browser.evaluate('document.querySelector("agent-panel") === null'), true)
+    assert.equal(await browser.evaluate('!window.__panel.isConnected'), true)
     console.log('PASS 跨源加载、挂载、流式、审批、卸载/重载、刷新、Service 重启与销毁（测试 Host）')
 
     // 宿主不接管历史/新建时，组件内置历史列表必须可点击：搜索、重命名、删除、新建。
@@ -902,12 +908,12 @@ async function main() {
     await standaloneBrowser.launch(standalone.sessionUrl + '#launch=' + standalone.launchCredential, { electronPath: binary, width: 1000, height: 800, noSandbox: process.env.SMOKE_NO_SANDBOX === '1' })
     try { await wait(() => standaloneBrowser.evaluate('window.agentPanel && window.agentPanel.connected'), 'standalone page panel', 400) }
     catch (error) {
-      console.error('standalone:', await standaloneBrowser.evaluate('({error: document.getElementById("pageError") && document.getElementById("pageError").textContent, hidden: document.getElementById("pageError") && document.getElementById("pageError").hidden, panel: Boolean(window.agentPanel), text: document.querySelector("agent-panel") && document.querySelector("agent-panel").shadowRoot.querySelector(".panel-state").textContent})'), standaloneBrowser.consoleErrors, standaloneBrowser.networkErrors)
+      console.error('standalone:', await standaloneBrowser.evaluate('({error: document.getElementById("pageError") && document.getElementById("pageError").textContent, hidden: document.getElementById("pageError") && document.getElementById("pageError").hidden, panel: Boolean(window.agentPanel), text: window.agentPanel?.shadowRoot.querySelector(".panel-state")?.textContent})'), standaloneBrowser.consoleErrors, standaloneBrowser.networkErrors)
       throw error
     }
     assert.equal(await standaloneBrowser.evaluate('location.hash === ""'), true, '页面必须清除 URL 中的票据')
     assert.equal(await standaloneBrowser.evaluate('document.getElementById("pageError").hidden'), true)
-    assert.equal(await standaloneBrowser.evaluate('document.querySelector("agent-panel") === window.agentPanel'), true)
+    assert.equal(await standaloneBrowser.evaluate('window.agentPanel.isConnected && window.agentPanel.version === ' + JSON.stringify(VERSION)), true)
     await wait(() => standaloneBrowser.evaluate(`window.agentPanel.shadowRoot.querySelector('.panel-model-label').textContent === '默认模型'`), 'standalone model label')
     console.log('PASS 独立远程会话页复用 AgentPanel（cookie 授权模式）')
 

@@ -687,11 +687,11 @@ function insertPlainLineBreak() {
   const range = selection.getRangeAt(0)
   if (not(input.contains(range.startContainer))) return
   let top = range.startContainer
-  while (top && top.parentNode !== input) top = top.parentNode
+  while (top && top !== input && top.parentNode !== input) top = top.parentNode
   if (not(top)) return
-  if (top.nodeType !== 1) {
+  if (top === input || top.nodeType !== 1) {
     document.execCommand('insertLineBreak')
-    autoResizeComposer()
+    resizeComposerAtCaret()
     return
   }
   const plain = document.createElement('div')
@@ -712,7 +712,7 @@ function insertPlainLineBreak() {
     selection.removeAllRanges()
     selection.addRange(caret)
   } catch (error) {}
-  autoResizeComposer()
+  resizeComposerAtCaret()
 }
 function setInputContent(text) {
   const input = byId('input')
@@ -3090,7 +3090,7 @@ function paintAssistantBody(body) {
   body.__paintedRaw = value
   if (typeof window.renderMarkdown === 'function') body.innerHTML = window.renderMarkdown(value)
   else body.textContent = value
-  if (window.agentUI) window.agentUI.artifacts(body)
+  attachCodeBlockActions(body, false)
 }
 
 function clearPendingPaint(body) {
@@ -3120,13 +3120,96 @@ function scheduleStreamPaint(body) {
   }, Math.max(16, wait - (now - last))))
 }
 
-function setBubbleText(body, text, markdown) {
+function projectCodeTarget() {
+  if (location.protocol !== 'file:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return null
+  if (!window.filePanel?.runCodeInTerminal || !window.dsh?.termStart || !window.dsh?.termWrite) return null
+  const session = findSessionById(state.currentSessionId)
+  if (session?.scope !== 'project' || session.knowledgeBaseId || !session.projectId) return null
+  const project = (state.settings?.projects || []).find(item => item.id === session.projectId)
+  const cwd = project?.folders?.[0]
+  const windows = /^win/i.test(navigator.platform || '')
+  if (typeof cwd !== 'string' || !(windows ? /^[a-z]:[/\\]/i.test(cwd) : cwd.startsWith('/'))) return null
+  if (/[\x00-\x1f\x7f-\x9f]|\p{Cf}|\p{Zl}|\p{Zp}/u.test(cwd)) return null
+  return { sessionId: session.id, projectId: project.id, cwd, windows }
+}
+
+function terminalCodeCommand(language, source, windows) {
+  if (source.length > 2048 || /[^\S ]|[\u0000-\u001f\u007f-\u009f]|\p{Cf}/u.test(source)) return null
+  const text = source.trim()
+  if (!text) return null
+  if (windows) {
+    const shellNames = ['cmd.exe', 'cmd']
+    if (language === 'cmd' && !text.endsWith('^')) return { text, shellNames, label: 'cmd.exe' }
+    if (['powershell', 'ps1'].includes(language) && !/["%!^&|<>()`]/.test(text)) {
+      return { text: '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -Command "' + text + '"', shellNames, label: 'Windows PowerShell' }
+    }
+    return null
+  }
+  if (!['bash', 'sh'].includes(language) || text.endsWith('\\') || text.includes('<<')) return null
+  return { text, shellNames: language === 'bash' ? ['bash'] : ['sh', 'bash', 'dash'], label: language }
+}
+
+function attachCodeBlockActions(body, complete) {
+  window.agentUI?.artifacts(body, complete)
+  for (const code of body.querySelectorAll('pre > code')) {
+    if (code.dataset.artifactReady || code.dataset.codeActions) continue
+    code.dataset.codeActions = 'true'
+    const pre = code.parentElement
+    const block = document.createElement('div')
+    block.className = 'reply-code-block'
+    const bar = document.createElement('div')
+    bar.className = 'reply-code-actions'
+    const makeButton = (name, text, handler) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'code-icon-button'
+      button.title = text
+      button.setAttribute('aria-label', text)
+      const icon = document.createElement('span')
+      icon.className = 'icon'
+      icon.setAttribute('aria-hidden', 'true')
+      if (window.renderIcon) icon.innerHTML = window.renderIcon(name)
+      button.appendChild(icon)
+      button.addEventListener('click', event => handler(event, button))
+      bar.appendChild(button)
+    }
+    const source = code.textContent || ''
+    const target = complete && pre.dataset.fenceClosed ? projectCodeTarget() : null
+    const command = target && terminalCodeCommand(code.dataset.lang, source, target.windows)
+    if (command) makeButton('terminal', '运行', async (event, button) => {
+      if (!event.isTrusted || button.disabled) return
+      const stillCurrent = () => {
+        const current = projectCodeTarget()
+        return code.isConnected && current?.sessionId === target.sessionId && current.projectId === target.projectId && current.cwd === target.cwd
+      }
+      if (!stillCurrent()) return
+      button.disabled = true
+      try {
+        const confirmed = await window.appDialogs.confirm('在新项目终端运行以下命令？\n\n目录：' + target.cwd + '\n解释器：' + command.label + '\n\n' + source)
+        if (confirmed && stillCurrent()) await window.filePanel.runCodeInTerminal(target.cwd, command.text, command.shellNames, stillCurrent)
+      } catch (error) {
+        setStatus('运行失败：' + error.message)
+      } finally {
+        button.disabled = false
+      }
+    })
+    makeButton('copy', '复制', async () => {
+      const copied = await copyToClipboard(source)
+      setStatus(copied ? '已复制代码' : '没有可复制的代码或复制失败')
+    })
+    pre.parentNode.insertBefore(block, pre)
+    block.appendChild(bar)
+    block.appendChild(pre)
+  }
+}
+
+function setBubbleText(body, text, markdown, complete = true) {
   const value = String(text === undefined || text === null ? '' : text)
   clearPendingPaint(body)
   if (markdown && typeof window.renderMarkdown === 'function') {
     window.agentMessageView.setContent(body, value, true)
     syncAssistantImages(body)
-    if (window.agentUI) window.agentUI.artifacts(body)
+    attachCodeBlockActions(body, complete)
     return
   }
   body.textContent = value
@@ -3508,16 +3591,16 @@ function reconcileAssistantAttempt(requestId) {
   if (body && requestId && body.dataset.requestId && body.dataset.requestId !== requestId) discardAssistantDraft()
 }
 
-function endAssistant(finalText) {
+function endAssistant(finalText, complete = true) {
   const body = beginAssistant()
   /* 收尾事件没带正文时（被停止 / 报错 / 模型只走了增量），用累积的增量自己渲染一遍，
      否则气泡会永远停在源码形态。 */
   const value = finalText === undefined || finalText === null || finalText === ''
     ? (body.dataset.raw || '')
     : String(finalText)
-  setBubbleText(body, value, true)
+  setBubbleText(body, value, true, complete)
   if (!liveChatDeliveryScope?.scope?.current()) renderLiveChatDeliveries(currentSession())
-  linkInlineOfficeFiles(body, liveChatDeliveryScope.scope)
+  linkInlineOfficeFiles(body, liveChatDeliveryScope?.scope)
   state.currentAssistant = null
 }
 
@@ -4139,13 +4222,12 @@ function recordApprovalFeedback(sessionId, text, failed = false) {
 }
 
 async function handleChatApproval(sessionId, event) {
-  const request = event.request || {}
-  const title = request.title || 'Approve action'
-  if (event.expired === true) {
+  if (event.expired === true || event.cancelled === true) {
     expireApproval(event.id)
-    recordApprovalFeedback(sessionId, '授权请求已超时，按拒绝处理：' + title)
     return
   }
+  const request = event.request || {}
+  const title = request.title || 'Approve action'
   const session = findSessionById(sessionId)
   const grant = approvalGrant(request, session)
   const label = sessionId === state.currentSessionId ? '' : session?.title || sessionId
@@ -4524,7 +4606,7 @@ async function handleEvent(event) {
   if (event.type === 'done') {
     clearWaitingTimer()
     endThinking()
-    if (state.currentAssistant) endAssistant(event.text || '')
+    if (state.currentAssistant) endAssistant(event.text || '', false)
   }
 }
 
@@ -4551,14 +4633,6 @@ function queueMessage(text, images, bubble, sessionId = state.currentSessionId) 
   if (sessionId === state.currentSessionId) setStatus('queued')
   updateComposerRunHint()
   scheduleQueueFlush()
-}
-
-function pendingCountForCurrent() {
-  let count = 0
-  for (const item of state.pendingMessages) {
-    if (item.sessionId === state.currentSessionId) count += 1
-  }
-  return count
 }
 
 const steeringRestarts = new Set()
@@ -4711,6 +4785,14 @@ function runningTotal() {
    本会话自己也在跑时不说这句 —— 那时他按的是「停止」，Enter 也只会走 SESSION_BUSY 排队，
    「再发会被拒」不成立。
    runLimit 未知（旧宿主没回报 maxConcurrentRuns）时不猜 —— 宁可不提示，也不误报。 */
+function pendingCountForCurrent() {
+  let count = 0
+  for (const item of state.pendingMessages) {
+    if (item.sessionId === state.currentSessionId) count += 1
+  }
+  return count
+}
+
 function updateComposerRunHint() {
   const hint = byId('composerRunHint')
   if (not(hint)) return
@@ -5394,19 +5476,51 @@ function autoResizeComposer() {
   /* 空输入框直接把内联高度撤掉、回落到 CSS（min-height 52）——
      任何路径留下的脏内联高度（发完消息/编辑填入/恢复会话）到这里一律归零。
      用户两次报「重启后输入框又变高了」，与其追每条路径不如空了就归位。 */
+  const content = String(input.innerText || '')
   const hasAttachment = input.querySelector && input.querySelector('img')
-  if (String(input.innerText || '').trim() === '' && not(hasAttachment)) {
+  if (content.trim() === '' && !content.includes('\n') && not(hasAttachment)) {
     input.style.height = ''
     input.classList.remove('needs-scroll')
     return
   }
+  const scrollTop = input.scrollTop
   input.style.height = 'auto'
-  /* 上限钉死 180px，和 style.css .composer-input 的 max-height 一致（守卫在 renderer-smoke）。
-     别用 innerHeight 的比例 —— 大窗口上 40% 就是半屏，用户骂过「输入框为啥变得这么高」。 */
-  const maxHeight = 180
-  const nextHeight = Math.min(input.scrollHeight, maxHeight)
-  input.style.height = nextHeight + 'px'
-  input.classList.toggle('needs-scroll', input.scrollHeight > maxHeight)
+  input.style.height = input.scrollHeight + 'px'
+  input.classList.toggle('needs-scroll', input.scrollHeight > input.clientHeight)
+  input.scrollTop = scrollTop
+}
+
+function resizeComposerAtCaret() {
+  autoResizeComposer()
+  const input = byId('input')
+  if (document.activeElement !== input || !input.classList.contains('needs-scroll')) return
+  const selection = window.getSelection()
+  const node = selection?.focusNode
+  if (!node || !input.contains(node)) return
+  const offset = selection.focusOffset
+  const caret = document.createRange()
+  caret.setStart(node, offset)
+  caret.collapse(true)
+  let rect = caret.getBoundingClientRect()
+  if (!rect.height) {
+    // Chromium may return an empty range for the trailing line added by insertLineBreak.
+    if (node.nodeType === 3 && node.parentNode === input && /^\n*$/.test(node.nodeValue.slice(offset))) {
+      let next = node.nextSibling
+      while (next && (next.nodeName === 'BR' || next.nodeType === 3 && /^\n*$/.test(next.nodeValue))) next = next.nextSibling
+      if (!next) {
+        input.scrollTop = input.scrollHeight
+        return
+      }
+    }
+    const line = node === input ? node.childNodes[offset] || node.childNodes[offset - 1] : node
+    if (line?.nodeType !== 1) return
+    rect = line.getBoundingClientRect()
+  }
+  if (!rect.height) return
+  const top = input.getBoundingClientRect().top + input.clientTop
+  const bottom = top + input.clientHeight
+  if (rect.bottom > bottom - 4) input.scrollTop += rect.bottom - bottom + 4
+  else if (rect.top < top + 4) input.scrollTop += rect.top - top - 4
 }
 
 function recentWorkspaceFor() {
@@ -6114,75 +6228,80 @@ function setupMessageResize() {
   const left = byId('contentResizeLeft')
   const right = byId('contentResizeRight')
   const frame = byId('contentFrame')
-  if (not(left) || not(right) || not(frame)) return
+  const messages = byId('messages')
+  const content = byId('messagesInner')
+  if (not(left) || not(right) || not(frame) || not(messages) || not(content)) return
+  const widthStyle = document.documentElement.style
   const saved = Number(localStorage.getItem('dsh-message-width'))
-  if (saved >= 480) {
-    document.documentElement.style.setProperty('--message-width', saved + 'px')
-  }
-  const handleHeight = 96
-  let resizingSide = ''
-  const moveHandle = (handle, y, frameHeight) => {
-    const top = Math.max(0, Math.min(frameHeight - handleHeight, y - handleHeight / 2))
-    handle.style.top = top + 'px'
-  }
-  frame.addEventListener('mousemove', (event) => {
+  if (saved >= 480) widthStyle.setProperty('--message-width', saved + 'px')
+  const gap = 8, handleWidth = 8, handleHeight = 96
+  let drag = null, hover = null
+  const placeHandles = event => {
     const rect = frame.getBoundingClientRect()
-    const contentRect = byId('messagesInner').getBoundingClientRect()
-    const x = event.clientX - contentRect.left
-    const y = event.clientY - rect.top
-    if (resizingSide) {
-      const handle = resizingSide === 'left' ? left : right
-      moveHandle(handle, y, rect.height)
-      handle.classList.add('visible')
-      if (resizingSide === 'left') right.classList.remove('visible')
-      else left.classList.remove('visible')
-      return
+    const bounds = content.getBoundingClientRect()
+    const viewLeft = messages.getBoundingClientRect().left + messages.clientLeft
+    const viewRight = viewLeft + messages.clientWidth
+    const leftEnd = bounds.left - gap
+    const rightStart = bounds.right + gap
+    const y = event ? event.clientY - rect.top : 0
+    const top = Math.max(0, Math.min(rect.height - handleHeight, y - handleHeight / 2))
+    const place = (handle, start, end) => {
+      const width = Math.max(0, end - start)
+      handle.style.left = start - rect.left + 'px'
+      handle.style.width = width + 'px'
+      handle.style.top = top + 'px'
+      const hovered = event && !event.buttons && y >= 0 && y < rect.height && event.clientX >= start && event.clientX < end
+      handle.classList.toggle('visible', width >= 1 && (drag ? drag.handle === handle : !!hovered))
     }
-    if (x >= -18 && x <= 18) {
-      moveHandle(left, y, rect.height)
-      left.classList.add('visible')
-    } else {
-      left.classList.remove('visible')
-    }
-    if (Math.abs(contentRect.width - x) <= 18) {
-      moveHandle(right, y, rect.height)
-      right.classList.add('visible')
-    } else {
-      right.classList.remove('visible')
-    }
-  })
-  frame.addEventListener('mouseleave', () => {
-    if (resizingSide) return
-    left.classList.remove('visible')
-    right.classList.remove('visible')
-  })
-  const startResize = (event, side, handle) => {
-    event.preventDefault()
-    resizingSide = side
-    handle.classList.add('visible')
-    const startX = event.clientX
-    const startWidth = byId('messagesInner').getBoundingClientRect().width
-    document.body.classList.add('resizing')
-    const onMove = (moveEvent) => {
-      const delta = side === 'right' ? moveEvent.clientX - startX : startX - moveEvent.clientX
-      const maxWidth = Math.min(frame.getBoundingClientRect().width - 36, 1400)
-      const nextWidth = Math.max(Math.min(480, maxWidth), Math.min(maxWidth, startWidth + delta * 2))
-      document.documentElement.style.setProperty('--message-width', nextWidth + 'px')
-    }
-    const onUp = () => {
-      resizingSide = ''
-      document.body.classList.remove('resizing')
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-      const width = Math.round(byId('messagesInner').getBoundingClientRect().width)
-      localStorage.setItem('dsh-message-width', String(width))
-      scheduleUiStorePush()
-    }
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
+    place(left, Math.max(viewLeft, leftEnd - handleWidth), leftEnd)
+    place(right, rightStart, Math.min(viewRight, rightStart + handleWidth))
   }
-  left.addEventListener('mousedown', (event) => startResize(event, 'left', left))
-  right.addEventListener('mousedown', (event) => startResize(event, 'right', right))
+  frame.addEventListener('pointermove', event => {
+    if (drag && event.pointerId !== drag.pointerId) return
+    if (drag) {
+      const delta = (event.clientX - drag.x) * (drag.handle === right ? 2 : -2)
+      const maxWidth = Math.min(frame.getBoundingClientRect().width - 36, 1400)
+      const width = Math.max(Math.min(480, maxWidth), Math.min(maxWidth, drag.width + delta))
+      widthStyle.setProperty('--message-width', width + 'px')
+    } else hover = event
+    placeHandles(event)
+  })
+  frame.addEventListener('pointerleave', () => {
+    hover = null
+    if (!drag) placeHandles()
+  })
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => { if (!drag) placeHandles(hover) })
+    observer.observe(messages)
+    observer.observe(content)
+  }
+  placeHandles()
+  for (const handle of [left, right]) {
+    handle.addEventListener('pointerdown', event => {
+      if (drag || event.button !== 0 || !handle.classList.contains('visible')) return
+      event.preventDefault()
+      handle.setPointerCapture(event.pointerId)
+      drag = { handle, pointerId: event.pointerId, x: event.clientX, width: content.getBoundingClientRect().width,
+        previous: widthStyle.getPropertyValue('--message-width') }
+      document.body.classList.add('resizing')
+      placeHandles(event)
+    })
+    const finish = event => {
+      if (!drag || event.pointerId !== drag.pointerId) return
+      if (event.type === 'pointerup') {
+        const width = Math.round(content.getBoundingClientRect().width)
+        localStorage.setItem('dsh-message-width', String(width))
+        scheduleUiStorePush()
+      } else widthStyle.setProperty('--message-width', drag.previous)
+      drag = null
+      hover = event.type === 'pointerup' ? event : null
+      document.body.classList.remove('resizing')
+      placeHandles(hover)
+    }
+    handle.addEventListener('pointerup', finish)
+    handle.addEventListener('pointercancel', finish)
+    handle.addEventListener('lostpointercapture', finish)
+  }
 }
 
 /** 品牌行后面的系统徽章（用户：不同系统搞一个不同的标签，如 WIN7 / MAC / LINUX）。
@@ -6213,10 +6332,11 @@ function setupComposer() {
   if (not(input)) return
   input.addEventListener('input', () => {
     clearedSendDrafts.delete(state.currentSessionId)
-    autoResizeComposer()
+    resizeComposerAtCaret()
   })
   const fileDrag = event => Array.from(event.dataTransfer?.types || []).includes('Files')
   const composer = input.closest('.composer-card')
+  window.addEventListener('resize', resizeComposerAtCaret)
   const highlightDrop = active => composer?.classList.toggle('is-file-dragover', active)
   document.addEventListener('dragover', event => {
     if (!fileDrag(event)) return
@@ -6278,6 +6398,7 @@ async function init() {
       const session = currentSession()
       return (session ? session.scope === 'project' : state.activeProjectId) ? null : sessionWorkspacePath(session)
     },
+    previewShare: window.dsh.previewShare,
     attachFiles: addComposerFiles, association: openSessionAssociation, workspace: () => byId('createWorkspace').click(), retry: reloadPage,
     closeComposerDropdowns: () => { closeComposerModelMenu(); closePermissionMenus() },
     logs: async () => { try { const info = await window.dsh.getState(); addBubble('notice', JSON.stringify({ runtime: info.runtime, executions: info.executions }, null, 2)) } catch (error) { addBubble('error', error.message) } }

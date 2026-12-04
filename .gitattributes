@@ -1,5 +1,6 @@
 # License fallback hashes are pinned to upstream bytes; preserve LF on Windows.
 ui/generative-ui/licenses/**/LICENSE text eol=lf
+src/main/agent/md-skills/01-app-builtin/workflow-process-designer/LICENSE.txt text eol=lf
 # AgentPanel 的构建摘要按原始字节校验；源码与版本化产物必须保持 LF。
 src/panel/** text eol=lf
 service/panel/** -text -whitespace
@@ -8,5 +9,8 @@ src/renderer/highlight.js text eol=lf
 # Vendored Cordis bytes are checked against their pinned upstream digest.
 src/main/runtime/vendor/cordis/** text eol=lf
 src/renderer/vendor/cordis/** text eol=lf
+# LiteGraph includes both LF and mixed-EOL assets with pinned raw-byte hashes.
+src/renderer/vendor/litegraph/litegraph.* -text -whitespace
+src/renderer/vendor/litegraph/LICENSE -text -whitespace
 # The embedded Python distribution is verified byte-for-byte against its manifest.
 src/main/workflows/vendor/python/win32-x64/** -text -whitespace

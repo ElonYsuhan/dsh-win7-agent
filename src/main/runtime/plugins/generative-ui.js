@@ -55,11 +55,22 @@ module.exports = {
     }
     ctx.effect(() => ctx.prompts.add(context => {
       const capabilities = context.rendererCapabilities === undefined && testing ? UI.capabilities() : context.rendererCapabilities
-      if (!capabilities?.components.length) return ''
-      const visual = capabilities.versions.includes(2) && capabilities.components.includes('visual')
+      const config = context.settings?.data || context.settings
+      const canPublish = capabilities?.components.length && !config?.unattended && !config?.disabledPlugins?.includes('core/generative-ui')
+      const canPublishVisual = canPublish && capabilities.versions.includes(2) && capabilities.components.includes('visual')
+      const delivery = [
+        'When the user asks to design, preview or show a custom web page or HTML/SVG visual in this conversation (including “直接渲染”), deliver the actual inline preview, not a path, validation report or screenshot. Do not start a browser, headless screenshot command or local HTTP server just to present chat output. Explicitly requested browser checks or screenshots are separate tasks.',
+        'When previewing an existing file, reuse its complete original source, reading it with permitted workspace tools if needed. Do not regenerate or modify it just to show it.',
+        canPublishVisual
+          ? 'Prefer render_ui to publish a v2 visual for a complete static page. If the tool is unavailable or cannot publish the complete source, use the fenced fallback below.'
+          : 'For inline HTML or SVG preview, use the fenced fallback below instead of trying to publish an unsupported visual.',
+        'Fenced fallback: return the complete source in one closed Markdown code block tagged `html` or `svg` in the final reply. The preview is static: scripts and external assets do not run. If the complete document cannot fit or be read, state the limitation and give the existing file path if known; do not truncate it and claim it was rendered.'
+      ]
+      if (!canPublish) return delivery.join('\n')
       return [
+        ...delivery,
         'Use render_ui for interactive data when useful; ordinary prose does not need a UI. The client can display committed surfaces; recorded:true is durable publication, not proof of display or a completed user action.',
-        ...(visual ? ['For a custom drawing or visual in chat, publish a v2 visual component with render_ui. When asked for an HTML page, its html must be the actual self-contained static HTML/CSS page, not a file name, link, code block, or SVG substitute. Omit height for the default 60vh. Saving a file does not publish it in chat. Do NOT use browser_launch, browser_act, browser_eval, browser_close or a screenshot to present chat output; chat renders the page in its own sandbox regardless of installed browsers. If publication fails, say so.'] : []),
+        ...(canPublishVisual ? ['For a custom drawing or visual in chat, publish a v2 visual component with render_ui. When asked for an HTML page, its html must be the actual self-contained static HTML/CSS page, not a file name, link, code block, or SVG substitute. Omit height for the default 60vh. Saving a file does not publish it in chat. Do NOT use browser_launch, browser_act, browser_eval, browser_close or a screenshot to present chat output; chat renders the page in its own sandbox regardless of installed browsers. If publication fails, use the fenced fallback or report the limitation.'] : []),
         'Negotiated renderer: ' + JSON.stringify(capabilities) + '. Never use unlisted versions or components. New business components require version 2; version 1 histories remain readable.',
         'Surface: {version,id,revision,title,root,state,components,actions}. IDs begin with an ASCII letter and contain only letters, digits, underscore or hyphen. Every component must belong to one bounded tree.',
         'Available component shapes: ' + capabilities.components.filter(kind => capabilities.versions.includes(2) || UI.LEGACY_COMPONENTS.includes(kind)).map(kind => guides[kind]).filter(Boolean).join('; '),

@@ -700,9 +700,8 @@ const panelStatic = {
   /* 拖动时打晕 iframe（PDF），不然鼠标划过去事件被吃掉、像卡住 */
   iframeDisabledWhileResizing: /body\.resizing iframe\s*\{[^}]*pointer-events:\s*none/.test(cssSrc),
   /* ---- 2026-09-19 用户截图续报的两条 ---- */
-  /* 输入框上限钉死 180px（innerHeight 比例会让输入框长到半屏） */
-  composerMaxHeightFixed: appSrc.indexOf('const maxHeight = 180') !== -1
-    && appSrc.indexOf('innerHeight * 0.4') === -1,
+  composerMaxHeightFixed: /\.composer-input\s*\{[^}]*max-height:\s*180px/.test(cssSrc)
+    && appSrc.indexOf('const maxHeight = 180') === -1,
   /* style.css 不得再用 40vh 当 composer 上限（两套 max-height 打架时后者赢） */
   composerNoVhCap: cssSrc.indexOf('max-height: 40vh') === -1,
   /* 拖拽 rAF 节流：mousemove 只记事件，帧里才 apply（一帧最多一次整列重排） */
@@ -966,7 +965,7 @@ const pageStatic = {
     && /display:\s*none/.test(blockOf(cssSrc, '\n.composer-run-hint.hidden {') || ''),
   hintLogic: appSrc.indexOf('function updateComposerRunHint') !== -1
     && appSrc.indexOf('function runningTotal') !== -1
-    /* 触发条件是「池满」，不是「有别的会话在跑」 */
+    /* 仅提示并发池满或当前会话有待发送消息。 */
     && appSrc.indexOf('total >= state.runLimit') !== -1
     && appSrc.indexOf("hint.classList.toggle('hidden', !full && !queued)") !== -1
     /* 旧的「别的会话在跑就提示」必须删干净，否则又变成噪音。

@@ -77,7 +77,7 @@ async function run() {
       const live=currentSession(), history=findSessionById('published_history');
       const messages=JSON.parse(JSON.stringify(history.messages.slice(0,4)));
       messages[1].tool_calls[0].id='finished-publish'; messages[2].tool_call_id='finished-publish';
-      const snapshot=structuredClone(buildUiStorePayload()); snapshot.sessions.__recent__.find(item=>item.id===live.id).messages=messages;
+      const snapshot=JSON.parse(JSON.stringify(buildUiStorePayload())); snapshot.sessions.__recent__.find(item=>item.id===live.id).messages=messages;
       await window.dsh.uiStorePut(snapshot);
       addRun(live.id); state.liveRun=true;
       await handleEvent({type:'finished',sessionId:live.id,messages,execution:{status:'completed'}});

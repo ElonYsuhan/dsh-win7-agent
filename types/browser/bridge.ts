@@ -85,6 +85,10 @@ export interface RendererGlobals {
   filePanel?: FilePanel
   copyToClipboard?(text: string): Promise<boolean>
   agentUI?: unknown
+  agentVisualDocument: {
+    buildArtifactPreview(source: string, kind: 'html' | 'svg', reducedMotion: boolean): { html: string; ratio: number }
+  }
+  renderIcon?(name: string): string
   renderMarkdown?(input: string): string
   state?: RendererState
   createGenerativeUIChat?(options: Readonly<Record<string, unknown>>): unknown

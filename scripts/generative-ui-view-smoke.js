@@ -113,20 +113,22 @@ function typecheckDraftScripts() {
   const contractDir = path.join(testRoot, 'src/main/contracts')
   fs.mkdirSync(contractDir, { recursive: true })
   for (const name of ['generative-ui.js', 'generative-ui-interaction.js']) fs.copyFileSync(path.join(root, 'src/main/contracts', name), path.join(contractDir, name))
-  const geometryDir = path.join(testRoot, 'src/renderer')
-  fs.mkdirSync(geometryDir, { recursive: true })
-  for (const name of ['workflow-auto-layout.js', 'workflow-link-routing.js']) fs.copyFileSync(path.join(root, 'src/renderer', name), path.join(geometryDir, name))
+  const rendererDir = path.join(testRoot, 'src/renderer')
+  fs.mkdirSync(rendererDir, { recursive: true })
+  for (const name of ['workflow-auto-layout.js', 'workflow-link-routing.js', 'visual-document.js']) fs.copyFileSync(path.join(root, 'src/renderer', name), path.join(rendererDir, name))
   const stubs = path.join(testRoot, 'draft-stubs.d.ts')
   fs.writeFileSync(stubs, [
     "declare module '*.vue' { const value: import('vue').DefineComponent; export default value }",
     'declare function defineProps<T>(): Readonly<T>',
     'declare function defineEmits<T extends { [K in keyof T]: unknown[] }>(): <K extends keyof T>(event: K, ...args: T[K]) => void'
   ].join('\n'))
+  const [vue, cesium, naiveUi, echarts] = ['vue', '@cesium/engine', 'naive-ui', 'echarts']
+    .map(name => path.dirname(require.resolve(name + '/package.json')))
   const program = ts.createProgram([stubs, ...inputs], {
     strict: true, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS,
     moduleResolution: ts.ModuleResolutionKind.Node10, allowJs: true, checkJs: false,
     skipLibCheck: true, types: [], lib: ['lib.es2020.d.ts', 'lib.dom.d.ts'], noEmit: true,
-    baseUrl: root, paths: { 'vue': ['node_modules/vue'], '@cesium/engine': ['node_modules/@cesium/engine'], 'naive-ui': ['node_modules/naive-ui'], 'echarts/*': ['node_modules/echarts/*'] }
+    paths: { vue: [vue], '@cesium/engine': [cesium], 'naive-ui': [naiveUi], 'echarts/*': [path.join(echarts, '*')] }
   })
   const diagnostics = ts.getPreEmitDiagnostics(program)
   if (diagnostics.length) throw new Error('Draft SFC script type check failed:\n' + diagnostics.map(d => {
@@ -262,7 +264,7 @@ try {
   fs.writeFileSync(path.join(missingLicense, 'package.json'), JSON.stringify({ name: 'missing-test-license', version: '1.0.0' }))
   assert.throws(() => build.notices(new Set([missingLicense])), /GENERATIVE_UI_LICENSE_MISSING/, 'a bundled package without a license fails closed')
   assert.throws(() => build.verifyRenderedPackages(new Set([missingLicense])), /GENERATIVE_UI_TRANSITIVE_VERSION/, 'a rendered package without a lockfile entry fails closed')
-  const rootFile = path.join(root, 'node_modules/lodash-es/_root.js')
+  const rootFile = require.resolve('lodash-es/_root.js')
   const upstream = fs.readFileSync(rootFile, 'utf8'), transforms = []
   const plugin = build.lodashCspPlugin(transforms)
   const transformed = plugin.transform(upstream, rootFile)

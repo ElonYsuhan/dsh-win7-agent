@@ -226,6 +226,7 @@ contextBridge.exposeInMainWorld('dsh', {
   uploadChatAttachment: (name, bytes) => ipcRenderer.invoke('chat:attachment-upload', name, bytes),
   openChatAttachment: id => ipcRenderer.invoke('chat:attachment-open', id),
   previewChatAttachment: id => ipcRenderer.invoke('chat:attachment-preview', id),
+  previewShare: (request) => ipcRenderer.invoke('preview-share:request', request),
   generativeUiRead: (request) => ipcRenderer.invoke('generative-ui:read', request),
   generativeUiChange: (request) => ipcRenderer.invoke('generative-ui:change', request),
   generativeUiAction: (request, capabilities) => ipcRenderer.invoke('generative-ui:action', request, capabilities),

@@ -437,6 +437,18 @@ async function main() {
     assert(!JSON.stringify(modelBodies[0].messages).includes('fixture-large-detail'))
     assert.strictEqual(modelBodies[0].max_tokens, 4096)
     assert.strictEqual(metadataRequests, 0)
+    const modelCountBeforeConfirmation = modelBodies.length
+    const hostCountBeforeConfirmation = hostCalls.length
+    const confirmation = await send(panelA.route, panelA.token, 'direct_unbound_confirm', '确认，一步到位，', undefined, [
+      { role: 'user', content: '整理示例文档' },
+      { role: 'assistant', content: '计划是给示例文档添加一个标题，请确认。' },
+    ])
+    assert.strictEqual(confirmation.failed, true)
+    assert(confirmation.messages.at(-1).content.includes('本轮未执行操作'))
+    assert.strictEqual(modelBodies.length, modelCountBeforeConfirmation)
+    assert.strictEqual(hostCalls.length, hostCountBeforeConfirmation)
+    console.log('PASS unbound chat confirmation cannot call a model or the host')
+
     console.log('PASS published direct context permits ordinary answers without a context.get RPC')
     // 面板令牌来自 Authorization 头：跨源页面写模型设置不再被 ORIGIN_DENIED 拒绝。
     const foreignOrigin = 'http://192.168.50.9:7777'
@@ -476,6 +488,7 @@ async function main() {
     console.log('PASS missing context and project mismatch fail closed immediately, without model or tool effects')
 
     assert.strictEqual((await context('project-a', 'fresh-context')).status, 200)
+
     scenario = 'capabilities'
     const capability = await send(panelA.route, panelA.token, 'direct_context_capabilities')
     assert.notStrictEqual(capability.failed, true); assert(capability.messages.some(m => m.role === 'assistant' && m.content === '当前有 3 项能力。'))

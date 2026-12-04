@@ -97,7 +97,7 @@
         <button id="scrollToLatest" class="scroll-to-latest hidden" type="button" aria-label="回到最下方" title="回到最下方"><span class="icon" data-icon="chevron" aria-hidden="true"></span></button>
         <div id="workflowChatContext" class="workflow-chat-context hidden" role="group" aria-label="工作流引用"></div><div class="composer-card">
           <div id="composerAttachments" class="composer-attachments"></div>
-          <div id="input" class="composer-input" contenteditable="true" data-placeholder="描述任务，@ 引用文件，/ 选择命令；Enter 发送"></div>
+          <div id="input" class="composer-input" contenteditable="true" role="textbox" aria-label="消息输入框" aria-multiline="true" data-placeholder="描述任务，@ 引用文件，/ 选择命令；Enter 发送"></div>
           <!-- 只在**并发池满**（再发会被 503 拒）时才露出来。别的会话在跑但池还有空位
                属于正常并发，不提示 —— 提示了反而像报错（用户 2026-09-19 问过这条是不是多余）。 -->
           <div id="composerRunHint" class="composer-run-hint hidden"></div>
@@ -629,6 +629,7 @@
   <!-- xterm.js 5.5.0（VS Code 终端内核，纯 JS 零依赖，vendor 内置离线）：必须在 panel.js 之前 -->
   <script src="vendor/xterm/xterm.js"></script>
   <script src="vendor/xterm/addon-fit.js"></script>
+  <script src="visual-document.js"></script>
   <script src="ui-enhancements.js"></script>
   <script src="select-control.js"></script>
   <script src="tasks.js"></script>

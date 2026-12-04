@@ -9,7 +9,11 @@ const path = require('path')
 const { spawnSync } = require('child_process')
 const root = path.resolve(__dirname, '..')
 const configs = ['tsconfig.types.json', 'tsconfig.core.json', 'tsconfig.preload.json', 'tsconfig.renderer.json', 'tsconfig.adapters.json']
-const tsc = path.join(root, 'node_modules', 'typescript', 'bin', 'tsc')
+const tsc = require.resolve('typescript/bin/tsc')
+const typeRoots = require.resolve.paths('@types/node')
+  .map(directory => path.join(directory, '@types'))
+  .find(directory => fs.existsSync(path.join(directory, 'node/package.json')))
+assert(typeRoots, 'installed Node type definitions are required')
 
 function files(dir, result = []) {
   for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
@@ -37,7 +41,7 @@ assert(baseConfig.includes('"noEmit": true'), 'type contracts must not emit runt
 
 let checked = 0
 for (const config of configs) {
-  const result = spawnSync(process.execPath, [tsc, '-p', path.join(root, config)], { cwd: root, encoding: 'utf8', timeout: 120000 })
+  const result = spawnSync(process.execPath, [tsc, '-p', path.join(root, config), '--typeRoots', typeRoots], { cwd: root, encoding: 'utf8', timeout: 120000 })
   const output = String(result.stdout || '') + String(result.stderr || '')
   if (result.error) throw result.error
   assert.strictEqual(result.status, 0, config + ' failed:\n' + output)

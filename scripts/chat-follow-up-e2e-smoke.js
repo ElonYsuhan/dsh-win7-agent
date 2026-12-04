@@ -6,8 +6,24 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { BrowserDriver } = require('../src/main/agent/browser-driver')
+const { CdpSession, MiniWebSocket } = require('../src/main/agent/cdp-client')
 
 const root = path.resolve(__dirname, '..')
+const windows = process.platform === 'win32'
+const shell = windows ? 'cmd' : 'sh'
+const single = windows ? 'echo %CD%' : 'pwd'
+const fence = (language, source) => '```' + language + '\n' + source + '\n```'
+const codeExample = '<tag>&  '
+const previewRequest = '把已经生成的 preview.html 直接在聊天里渲染出来'
+const htmlFixture = url => '<!doctype html><html><head>'
+  + '<style>#preview-content { color: rgb(17, 68, 102); animation: pulse 2s infinite alternate; background-image: url("' + url + '/preview-style") } @keyframes pulse { from { opacity: .2 } to { opacity: 1 } }</style>'
+  + '</head><body><h2 id="preview-content" onclick="document.body.dataset.clicked=1">HTML 静态内容</h2>'
+  + '<script>document.body.dataset.ran=1</script><img src="' + url + '/preview-image">'
+  + '<iframe src="' + url + '/preview-frame"></iframe><a href="' + url + '/preview-link">链接</a></body></html>'
+const svgSource = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520"><rect id="svg-motion" width="240" height="520" fill="#369"><animate attributeName="x" from="0" to="500" dur="2s" repeatCount="indefinite"/><animate attributeName="href" to="/forbidden" dur="1s"/></rect></svg>'
+const replyEnd = '\n```\n\n' + fence(shell, single + '\n' + single) + '\n\n' + fence('', '无语言')
+  + (windows ? '\n\n' + fence('powershell', "Write-Output 'PS_CODE_CHECK' ; Get-Location") : '')
+  + '\n\n' + fence('diff', '+保留变更预览') + '\n\n' + fence('svg', svgSource) + '\n\n' + fence('svg', '<svg') + '\n\n```' + shell + '\n' + single
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function wait(check, label) {
   for (let attempt = 0; attempt < 160; attempt++) {
@@ -16,6 +32,32 @@ async function wait(check, label) {
     await sleep(50)
   }
   throw Error('Timeout: ' + label)
+}
+
+async function previewValue(driver, cdp, expression, accept, includeTarget = () => true) {
+  const evaluate = async (session, contextId) => {
+    const { result } = await session.send('Runtime.evaluate', { expression, contextId, returnByValue: true })
+    return result.value
+  }
+  const { frameTree } = await cdp.send('Page.getFrameTree')
+  for (const { frame } of frameTree.childFrames || []) {
+    if (frame.url !== 'about:srcdoc') continue
+    try {
+      const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'preview-smoke' })
+      const value = await evaluate(cdp, executionContextId)
+      if (accept(value)) return value
+    } catch (_) {}
+  }
+  const { targetInfos } = await cdp.send('Target.getTargets')
+  for (const target of targetInfos.filter(info => info.type === 'iframe' && info.url === 'about:srcdoc' && includeTarget(info))) {
+    const socket = new MiniWebSocket()
+    try {
+      await socket.connect('127.0.0.1', driver.port, '/devtools/page/' + target.targetId, 2000)
+      const value = await evaluate(new CdpSession(socket))
+      if (accept(value)) return value
+    } catch (_) {} finally { socket.close() }
+  }
+  return false
 }
 
 async function listen(server) {
@@ -39,7 +81,15 @@ async function main() {
   const workspaceRequests = []
   let modelCalls = 0, pausedWorkspaceRead, rewriteWithTool = false
   const rewrites = []
+  const projectPath = path.join(fixtureRoot, 'preview-project')
+  const previewRequests = []
+  let replyStart, htmlSource, previewTurn
   const model = http.createServer(async (request, response) => {
+    if (request.url.startsWith('/preview-')) {
+      previewRequests.push(request.url)
+      response.writeHead(204).end()
+      return
+    }
     let body = ''
     for await (const part of request) body += part
     const payload = JSON.parse(body)
@@ -82,9 +132,10 @@ async function main() {
       } else if (kind !== '500') failureRequests.at(-1).finish()
       return
     }
+    const codeReply = text === previewRequest
     response.writeHead(200, { 'content-type': 'text/event-stream' })
-    const chunk = (content, finishReason = null) => response.write('data: ' + JSON.stringify({
-      choices: [{ delta: { content }, finish_reason: finishReason }]
+    const chunk = (delta, finishReason = null) => response.write('data: ' + JSON.stringify({
+      choices: [{ delta, finish_reason: finishReason }]
     }) + '\n\n')
     if (text === '审批测试请求') {
       const toolCall = { index: 0, id: 'approval-probe', type: 'function', function: { name: 'approval_probe', arguments: '{}' } }
@@ -96,7 +147,7 @@ async function main() {
       const result = conversation.slice(conversation.indexOf(user) + 1).find(item => item.role === 'tool')
       workspaceRequests.push({ key: workspaceRead, result: result?.content, text })
       if (result) {
-        chunk('已完成目录读取：' + workspaceRead, 'stop')
+        chunk({ content: '已完成目录读取：' + workspaceRead }, 'stop')
         response.end('data: [DONE]\n\n')
         return
       }
@@ -112,13 +163,32 @@ async function main() {
       } else finish()
       return
     }
-    chunk('回复前半段：' + text)
-    requests.push({ text, response, finish() { chunk('，回复后半段', 'stop'); response.end('data: [DONE]\n\n') } })
+    if (codeReply) {
+      const file = payload.messages.find(message => message.role === 'tool' && message.tool_call_id === 'read-html-source')
+      if (!file && !previewTurn) {
+        previewTurn = {
+          prompt: payload.messages.find(message => message.role === 'system')?.content,
+          tools: payload.tools?.map(tool => tool.function.name) || []
+        }
+        chunk({ tool_calls: [{ index: 0, id: 'read-html-source', type: 'function',
+          function: { name: 'read_file', arguments: JSON.stringify({ path: 'preview.html' }) } }] }, 'tool_calls')
+        response.end('data: [DONE]\n\n')
+        return
+      }
+      previewTurn.file = file?.content
+    }
+    chunk({ content: codeReply ? replyStart : '回复前半段：' + text })
+    requests.push({ text, response, finish() {
+      chunk({ content: codeReply ? replyEnd : '，回复后半段' }, 'stop')
+      response.end('data: [DONE]\n\n')
+    } })
   })
   let service, logs = ''
   const evaluate = expression => driver.evaluate(expression, { awaitPromise: true })
   try {
     const modelUrl = await listen(model)
+    htmlSource = htmlFixture(modelUrl)
+    replyStart = fence(shell, single) + '\n\n' + fence('html', htmlSource) + '\n\n```mystery\n' + codeExample
     const probe = http.createServer()
     const base = await listen(probe)
     await new Promise(resolve => probe.close(resolve))
@@ -128,9 +198,11 @@ async function main() {
       fs.writeFileSync(path.join(workspace, markerFile), marker)
     }
     fs.mkdirSync(extraWorkspace)
+    fs.mkdirSync(projectPath)
+    fs.writeFileSync(path.join(projectPath, 'preview.html'), htmlSource)
     fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
       workspacePath: home, recentWorkspacePath: recentWorkspace,
-      projects: [{ id: 'workspace-a', name: '项目甲', folders: [workspaceA, extraWorkspace] }, { id: 'workspace-b', name: '项目乙', folders: [workspaceB] }],
+      projects: [{ id: 'workspace-a', name: '项目甲', folders: [workspaceA, extraWorkspace] }, { id: 'workspace-b', name: '项目乙', folders: [workspaceB] }, { id: 'smoke-project', name: '预览测试项目', folders: [projectPath] }],
       models: [{ id: 'mock', name: 'mock', baseURL: modelUrl + '/v1', model: 'mock', apiKey: 'test', protocol: 'openai-completions' }],
       currentModelId: 'mock', contextAutoCompress: false, permissionMode: 'readonly', approvalAllow: []
     }))
@@ -143,7 +215,8 @@ async function main() {
         })
       }
     }`)
-    service = spawn(process.execPath, ['server/index.js'], {
+    const fixtureEntry = `require('./src/main/agent-service').lanInterfaces = () => [{ address: '127.0.0.1', netmask: '255.255.255.255' }]; require('./server/index.js')`
+    service = spawn(process.execPath, ['-e', fixtureEntry], {
       cwd: root, env: { ...process.env, AGENT_HOME: home, HOST: '127.0.0.1', PORT: new URL(base).port, PORT_MAX_ATTEMPTS: '0' },
       stdio: ['ignore', 'pipe', 'pipe']
     })
@@ -288,10 +361,12 @@ async function main() {
     assert.equal(await evaluate('byId("send").disabled'), true)
     await evaluate('restoreComposer({text:"第二轮",images:[]});void sendMessage();true')
     await wait(async () => requests.length === 4, 'second turn')
-    await evaluate('queueMessage("直接从队列引导",[],null,followUpA); document.querySelector(".composer-queued-message button").click()')
+    await evaluate('queueMessage("直接从队列引导",[],null,followUpA)')
+    await driver.click('#composerRunHint .composer-queued-message button:first-of-type')
     await wait(async () => requests.length === 5, 'queue item interrupts immediately')
     assert(requests[3].response.destroyed)
     assert.match(requests[4].text, /直接从队列引导/)
+    assert.equal(await evaluate('getComputedStyle(byId("composerRunHint")).display'), 'none')
     requests[4].finish()
     await wait(() => evaluate('!isSessionRunning(followUpA)'), 'steered turn settled')
     await evaluate('restoreComposer({text:"待停止的消息",images:[]});byId("send").click();true')
@@ -671,12 +746,27 @@ async function main() {
     await wait(() => evaluate(`document.querySelector('.reference-list')?.textContent.includes(${JSON.stringify(markerFile)})`), 'file reference opens chat folder')
     assert.match(await evaluate(`document.querySelector('[aria-label="选择引用文件"] .workspace-path-full').textContent`), /当前聊天文件夹/)
     assert.ok(await evaluate(`document.querySelector('[aria-label="选择引用文件"] .workspace-path-full').textContent.includes(${JSON.stringify(recentWorkspace)})`))
-    await driver.keypress('Escape')
+    await driver.click('.quick-menu button:last-child')
+    await wait(() => evaluate('!document.querySelector(\'.reference-list\')'), 'file reference closes before panel interaction')
     await evaluate('restoreComposer(null)')
     await driver.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1060, height: 840, deviceScaleFactor: 1, mobile: false })
     await driver.click('#panelToggle')
     await wait(() => evaluate(`byId('app').classList.contains('panel-open') && byId('filePanel').textContent.includes('当前聊天文件夹')`), 'file panel opens chat folder')
     assert.ok(await evaluate(`byId('filePanel').querySelector('.workspace-path-full').textContent.includes(${JSON.stringify(recentWorkspace)})`))
+    await selectWorkspaceSession(workspaces.b)
+    if (!await evaluate(`byId('app').classList.contains('panel-open')`)) await driver.click('#panelToggle')
+    const fileRow = '#panelTree .tree-row[data-dir="0"]'
+    await wait(() => evaluate(`document.querySelector(${JSON.stringify(fileRow)})?.textContent.includes(${JSON.stringify(markerFile)})`), 'workspace file row')
+    const menuPoint = await driver.centerOf(fileRow)
+    await driver.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...menuPoint, button: 'right', buttons: 2, clickCount: 1 })
+    await driver.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...menuPoint, button: 'right', clickCount: 1 })
+    const fileMenu = '.workspace-file-menu [role="menuitem"]:not([hidden])'
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(fileMenu)}), button => button.textContent)`), ['在右侧预览', '复制路径', '下载原文件'])
+    await driver.keypress('Escape')
+    assert.equal(await evaluate(`document.activeElement.matches(${JSON.stringify(fileRow)}) && !document.querySelector('.workspace-file-menu')`), true)
+    await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'F10',shiftKey:true,bubbles:true,cancelable:true}));true`)
+    await driver.click('.workspace-file-menu [role="menuitem"]:first-child')
+    await wait(() => evaluate('window.filePanel._state.active && !!document.querySelector(".workspace-file-bar")'), 'file context menu opens right-side preview')
     const readWidths = `({chat:document.querySelector('.main').getBoundingClientRect().width, panel:byId('filePanel').getBoundingClientRect().width, target:window.filePanel._state.width})`
     const settledWidths = () => evaluate(readWidths).then(value => Math.abs(value.panel - value.target) < 1 && value)
     await wait(settledWidths, 'panel opening transition settles')
@@ -703,7 +793,335 @@ async function main() {
     assert.notEqual(localModel.apiKey, 'test')
     await driver.click('#closeSettings')
     console.log('Browser UI: ordinary chat suggestion, workspace reference and sidebar, 520px chat resize limit, full settings path, copied path and saved Ollama template passed')
+    await evaluate(`window.dsh.saveSettings({currentModelId:'mock',models:[{id:'mock',name:'mock',baseURL:${JSON.stringify(modelUrl + '/v1')},model:'mock',apiKey:'test',protocol:'openai-completions'}]})`)
+    const previewRequestIndex = requests.length
+    await driver.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false })
+    await driver.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+    await driver.cdp.send('Network.enable')
+    await driver.cdp.send('Network.setBlockedURLs', { urls: [base + '/generative-ui/agent-generative-ui.css'] })
+    await driver.open(base + '/')
+    await wait(() => evaluate('typeof activeModel === "function" && activeModel()?.id === "mock" && !!window.agentUI'), 'static preview renderer')
+    await evaluate('window.followUpB = createSession("", "普通预览测试", "recent").id; true')
+    await evaluate('window.codeSession = createSession("smoke-project", "代码回归", "project").id; selectSession(codeSession)')
+    await evaluate(`restoreComposer({text:${JSON.stringify(previewRequest)},images:[]});void sendMessage();true`)
+    await wait(async () => requests.length === previewRequestIndex + 1, 'code response after reading the existing HTML')
+    assert.match(previewTurn.prompt, /one closed Markdown code block tagged `html` or `svg`/)
+    assert.match(previewTurn.prompt, /Do not start a browser, headless screenshot command or local HTTP server/)
+    assert.match(previewTurn.prompt, /reuse its complete original source/)
+    assert(!previewTurn.tools.includes('render_ui') && previewTurn.tools.includes('read_file'))
+    assert(previewTurn.file?.includes(htmlSource), 'the model receives the complete existing HTML from the scoped file tool')
+    const labels = () => evaluate(`Array.from(messagesContent().querySelectorAll('.reply-code-actions'), bar =>
+      Array.from(bar.querySelectorAll('button'), button => button.getAttribute('aria-label')).join(''))`)
+    await wait(async () => (await labels()).length === 3, 'streamed code blocks')
+    assert.deepEqual(await labels(), ['复制', '复制', '复制'])
+    assert.equal(await evaluate('document.querySelector(".artifact-html-frame")'), null, 'closed HTML stays source-only while streaming')
+    requests[previewRequestIndex].finish()
+    const projectLabels = ['运行复制', '复制', '复制', '复制', ...(windows ? ['运行复制'] : []), '复制']
+    await wait(async () => (await labels()).join(',') === projectLabels.join(','), 'final code block actions')
+    assert.equal(await evaluate(`(() => {
+      const body = messagesContent()
+      const artifact = body.querySelector('.artifact-actions').lastElementChild
+      const buttons = [...body.querySelectorAll('.reply-code-actions button'), artifact]
+      return artifact.getAttribute('aria-label') === '复制' && buttons.every(button =>
+        button.querySelector('svg') && !button.textContent.trim() && button.title === button.getAttribute('aria-label') &&
+        button.offsetWidth === button.offsetHeight)
+    })()`), true, 'code actions are square icons with accessible tooltips')
+    await evaluate(`navigator.clipboard.writeText = async text => { window.copiedPreviewSource = text }; true`)
+    await evaluate('messagesContent().querySelectorAll(".reply-code-actions")[1].lastElementChild.id = "copySmoke";true')
+    await driver.click('#copySmoke')
+    assert.equal(await evaluate('window.copiedPreviewSource'), codeExample)
+
+    const htmlCard = '.artifact-card:has(.artifact-html-frame)'
+    const svgCard = '.artifact-card:has(.artifact-svg-frame)'
+    const previewState = card => evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(card)})
+      const shown = selector => getComputedStyle(card.querySelector(selector)).display !== 'none'
+      return [shown('.artifact-preview'), shown('pre'), card.querySelector('button[aria-pressed=true]').textContent]
+    })()`)
+    assert.deepEqual(await previewState(htmlCard), [true, false, '预览'])
+    assert.deepEqual(await previewState(svgCard), [true, false, '预览'])
+    assert.equal(await evaluate(`(() => {
+      const frame = document.querySelector('.artifact-html-frame')
+      return frame.getAttribute('sandbox') === '' && frame.referrerPolicy === 'no-referrer' && !frame.contentDocument &&
+        !document.querySelector('#preview-content')
+    })()`), true, 'preview has no same-origin access and is not in the chat DOM')
+    const expression = `(() => {
+      const content = document.querySelector('#preview-content')
+      return { text: content?.textContent, color: content && getComputedStyle(content).color, origin: self.origin,
+        unsafe: !!document.querySelector('script, iframe, a, [onclick], img[src]'), ran: !!document.body.dataset.ran,
+        animated: !!content?.getAnimations().some(animation => animation.playState === 'running') }
+    })()`
+    const preview = await wait(() => previewValue(driver, driver.cdp, expression, value => value?.text && value.animated), 'loaded and animated HTML preview frame')
+    assert.deepEqual(preview, { text: 'HTML 静态内容', color: 'rgb(17, 68, 102)', origin: 'null', unsafe: false, ran: false, animated: true })
+    const svgProbe = `(() => {
+      const rect = document.getElementById('svg-motion')
+      return rect && { x: rect.x.animVal.value, origin: self.origin, count: document.querySelectorAll('animate').length,
+        fits: document.scrollingElement.scrollHeight <= innerHeight && document.scrollingElement.scrollWidth <= innerWidth }
+    })()`
+    const previewSvgHasMotion = await evaluate(`(() => {
+      const frame = document.querySelector('.artifact-svg-frame')
+      frame.scrollIntoView({ block: 'center' })
+      return frame.srcdoc.includes('<animate attributeName="x"')
+    })()`)
+    assert(previewSvgHasMotion, 'the safe animation survives the preview sanitizer')
+    const svg = await wait(() => previewValue(driver, driver.cdp, svgProbe, value => value?.x > 0), 'autoplaying isolated SVG')
+    assert.equal(svg.origin, 'null')
+    assert.equal(svg.count, 1, 'an animation cannot change an href')
+    assert(svg.fits)
+    assert.deepEqual(await evaluate(`(() => {
+      const html = document.querySelector('.artifact-html-frame')
+      const svg = document.querySelector('.artifact-svg-frame')
+      const box = svg.getBoundingClientRect()
+      const width = Math.min(svg.parentElement.clientWidth, .5 * innerHeight * 800 / 520)
+      return [Math.abs(html.clientHeight - .6 * innerHeight) <= 1, Math.abs(box.width - width) <= 1,
+        Math.abs(box.height - width * 520 / 800) <= 1, getComputedStyle(svg.parentElement).overflow === 'hidden']
+    })()`), [true, true, true, true])
+    await driver.click(htmlCard + ' button[aria-label="复制"]')
+    assert.equal(await evaluate('window.copiedPreviewSource'), htmlSource)
+    await evaluate(`document.querySelector('${htmlCard} .artifact-view-switch button:first-child').focus()`)
+    await driver.keypress('Tab')
+    assert.equal(await evaluate('document.activeElement.textContent'), '源码')
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }
+    await driver.cdp.send('Input.dispatchKeyEvent', { ...enter, type: 'keyDown', text: '\r' })
+    await driver.cdp.send('Input.dispatchKeyEvent', { ...enter, type: 'keyUp' })
+    assert.deepEqual(await previewState(htmlCard), [false, true, '源码'])
+    assert.equal(await evaluate(`document.querySelector('${htmlCard} pre code').textContent`), htmlSource)
+    await driver.click(htmlCard + ' .artifact-view-switch button:first-child')
+    assert.deepEqual(await previewState(htmlCard), [true, false, '预览'])
+    await driver.click(svgCard + ' .artifact-view-switch button:last-child')
+    assert.deepEqual(await previewState(svgCard), [false, true, '源码'])
+    await driver.click(svgCard + ' button[aria-label="复制"]')
+    assert.equal(await evaluate('window.copiedPreviewSource'), svgSource)
+    await driver.click(svgCard + ' .artifact-view-switch button:first-child')
+    assert.deepEqual(await previewState(svgCard), [true, false, '预览'])
+    const svgEnlarge = await evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(svgCard)})
+      Array.from(card.querySelectorAll('button')).find(button => button.textContent === '放大').click()
+      return Boolean(document.querySelector('.artifact-viewer .artifact-svg-frame[sandbox]'))
+    })()`)
+    assert(svgEnlarge)
+    await driver.keypress('Escape')
+    assert.equal(await evaluate('Boolean(document.querySelector(".artifact-viewer"))'), false)
+    assert.equal(await evaluate(`(() => {
+      const reduced = window.agentVisualDocument.buildArtifactPreview(${JSON.stringify(svgSource)}, 'svg', true)
+      return !reduced.html.includes('<animate') && reduced.html.includes('animation:none!important')
+    })()`), true)
+    const shareSelector = htmlCard + ' .artifact-actions button'
+    const findShare = `Array.from(document.querySelectorAll(${JSON.stringify(shareSelector)})).find(button => button.textContent === '分享预览')`
+    await evaluate(`${findShare}.id = 'shareSmoke';true`)
+    const shareRequests = []
+    driver.cdp.on('Network.requestWillBeSent', event => {
+      if (event.request.url === base + '/api/preview-share') shareRequests.push(JSON.parse(event.request.postData).action)
+    })
+    await driver.click('#shareSmoke')
+    await wait(() => evaluate('!byId("confirmModal").classList.contains("hidden")'), 'share confirmation')
+    assert.equal(await evaluate('document.activeElement.id'), 'confirmCancel')
+    await driver.keypress('Escape')
+    assert.deepEqual(shareRequests, ['addresses'])
+    await driver.click('#shareSmoke')
+    await wait(() => evaluate('!byId("confirmModal").classList.contains("hidden")'), 'confirm repeat share')
+    await driver.click('#confirmOk')
+    const shareUrl = await wait(() => evaluate('document.querySelector(".artifact-share-result input")?.value'), 'share link')
+    assert.deepEqual(shareRequests, ['addresses', 'addresses', 'create'])
+    assert.notEqual(new URL(shareUrl).origin, base)
+    const visitor = new BrowserDriver()
+    try {
+      await visitor.launch(shareUrl, { electronPath: browser, userDataDir: path.join(temp, 'share-visitor') })
+      await wait(() => visitor.evaluate(`(() => {
+        const frame = document.querySelector('iframe')
+        return frame?.getAttribute('sandbox') === '' && frame.srcdoc.includes('HTML 静态内容') &&
+          !frame.srcdoc.includes('<script') && !frame.contentDocument && !document.querySelector('#preview-content')
+      })()`), 'visitor share shell builds the sandboxed preview')
+      const shared = await wait(() => previewValue(visitor, visitor.cdp, expression, value => value?.text), 'visitor sees the actual shared HTML content')
+      assert.equal(shared.text, 'HTML 静态内容')
+      assert.equal(shared.color, 'rgb(17, 68, 102)')
+      assert.equal(shared.origin, 'null')
+      assert.equal(shared.unsafe, false)
+      assert.equal(shared.ran, false)
+    } finally {
+      await visitor.close()
+    }
+    assert.equal(await evaluate(`(() => {
+      const invalid = Array.from(messagesContent().querySelectorAll('.artifact-card')).find(card => card.textContent.includes('SVG 格式无效'))
+      return invalid?.querySelector('pre code').textContent === '<svg' && !!invalid.querySelector('button[aria-label="复制"]')
+    })()`), true, 'invalid SVG retains its source and copy action')
+    assert.deepEqual(previewRequests, [], 'HTML preview does not request external images, styles or frames')
+
+    const runSelector = '.reply-code-actions button[aria-label="运行"]'
+    const tabCount = () => evaluate('window.filePanel._state.terminalTabs.length')
+    const oldTabs = await tabCount()
+    await evaluate(`document.querySelector(${JSON.stringify(runSelector)}).click();true`)
+    assert.equal(await evaluate('byId("confirmModal").classList.contains("hidden")'), true)
+    await driver.click(runSelector)
+    assert.equal(await evaluate('document.activeElement.id'), 'confirmCancel')
+    assert.match(await evaluate('byId("confirmMessage").textContent'), new RegExp(windows ? 'cmd\\.exe' : 'sh'))
+    await driver.keypress('Escape')
+    assert.equal(await tabCount(), oldTabs)
+    await driver.click(runSelector)
+    await evaluate('selectSession(followUpB)')
+    assert.equal(await evaluate('messagesContent().querySelector(".reply-code-actions")'), null)
+    await driver.click('#confirmOk')
+    assert.equal(await tabCount(), oldTabs)
+    await evaluate(`addBubble('assistant', ${JSON.stringify(replyStart + replyEnd)}, {markdown:true});true`)
+    assert((await labels()).every(label => label === '复制'), 'ordinary sessions must never offer run')
+    await evaluate('selectSession(codeSession)')
+    await wait(async () => (await labels()).join(',') === projectLabels.join(','), 'restored code block actions')
+    assert.deepEqual(await previewState(htmlCard), [true, false, '预览'])
+    assert.deepEqual(await previewState(svgCard), [true, false, '预览'])
+    await driver.click(runSelector)
+    assert.equal(await evaluate('document.activeElement.id'), 'confirmCancel')
+    fs.renameSync(projectPath, projectPath + '-moved')
+    await driver.click('#confirmOk')
+    await wait(() => evaluate('byId("statusLine").textContent.includes("终端未使用指定项目目录")'), 'no fallback execution')
+    assert.equal(await tabCount(), oldTabs)
+    fs.mkdirSync(projectPath, { recursive: true })
+    await driver.click(runSelector)
+    await driver.click('#confirmOk')
+    await wait(async () => (await tabCount()) === oldTabs + 1, 'new project terminal')
+    const terminal = await evaluate('({sid:window.filePanel._state.terminal.sid,cwd:window.filePanel._state.terminal.cwd})')
+    assert.equal(terminal.cwd, projectPath)
+    const terminalOutputHas = text => evaluate(`(() => {
+      const tab = window.filePanel._state.terminal
+      const expected = ${JSON.stringify(text)}
+      const matches = line => line === expected || line.endsWith('>' + expected)
+      if (!tab.xterm) return tab.buffer.split(/\\r?\\n/).some(matches)
+      const buffer = tab.xterm.buffer.active
+      const lines = []
+      for (let i = 0; i < buffer.length; i++) {
+        const line = buffer.getLine(i)
+        if (line.isWrapped && lines.length) lines[lines.length - 1] += line.translateToString(true)
+        else lines.push(line.translateToString(true))
+      }
+      return lines.some(matches)
+    })()`)
+    await wait(() => terminalOutputHas(projectPath), 'command prints the project cwd')
+    if (windows) {
+      await evaluate('document.querySelectorAll(\'.reply-code-actions button[aria-label="运行"]\')[1].id = "psRunSmoke";true')
+      await driver.click('#psRunSmoke')
+      await driver.click('#confirmOk')
+      await wait(() => terminalOutputHas('PS_CODE_CHECK'), 'PowerShell command output')
+      assert.equal(await tabCount(), oldTabs + 2)
+      assert.equal(await evaluate(`window.filePanel._state.terminalTabs.some(tab => tab.sid === ${JSON.stringify(terminal.sid)})`), true)
+    }
+    console.log('Streaming/final/history code actions, exact copy, confirmation and real project terminal output passed')
+
+    assert.equal(await evaluate('document.querySelector("#composerExpand")'), null)
+    const editorHeight = () => evaluate('byId("input").clientHeight')
+    await evaluate('setInputContent("短草稿");true')
+    const shortHeight = await editorHeight()
+    await evaluate('setInputContent("第一行\\n第二行\\n第三行\\n第四行");true')
+    const grownHeight = await editorHeight()
+    assert(grownHeight > shortHeight && grownHeight < 180, 'the editor grows with the draft')
+    assert.equal(await evaluate('getComputedStyle(byId("input")).overflowY'), 'hidden')
+    await evaluate(`(() => {
+      const input = byId('input')
+      input.innerHTML = Array.from({length: 55}, (_, i) => '<div>草稿第 ' + i + ' 行</div>').join('')
+      input.focus()
+      const range = document.createRange()
+      range.setStart(input.children[30].firstChild, 3)
+      range.collapse(true)
+      window.getSelection().removeAllRanges()
+      window.getSelection().addRange(range)
+      autoResizeComposer()
+      return true
+    })()`)
+    assert.equal(await editorHeight(), 180)
+    assert.equal(await evaluate('getComputedStyle(byId("input")).overflowY'), 'auto')
+    assert.equal(await evaluate('window.getSelection().focusOffset'), 3)
+    await evaluate('byId("input").scrollTop = 0; window.priorMessageScroll = byId("messages").scrollTop; true')
+    const shiftEnter = async () => {
+      const event = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 8 }
+      await driver.cdp.send('Input.dispatchKeyEvent', { ...event, type: 'keyDown' })
+      await driver.cdp.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
+    }
+    await shiftEnter()
+    const caret = await evaluate(`(() => {
+      const input = byId('input'), selection = window.getSelection(), node = selection.focusNode
+      const rect = node.getBoundingClientRect(), clip = input.getBoundingClientRect()
+      return { focused: document.activeElement === input, nextLine: node === input.children[31], scrolled: input.scrollTop > 0,
+        visible: rect.top >= clip.top && rect.bottom <= clip.bottom, chatStill: byId('messages').scrollTop === priorMessageScroll }
+    })()`)
+    for (const [check, passed] of Object.entries(caret)) assert.equal(passed, true, 'long draft: ' + check)
+    const caretDraft = await evaluate('byId("input").innerText')
+    await evaluate('byId("input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",shiftKey:true,isComposing:true,bubbles:true}));true')
+    assert.equal(await evaluate('byId("input").innerText'), caretDraft)
+    await evaluate(`(() => {
+      const input = byId('input')
+      setInputContent('普通文本\\n'.repeat(55) + '最后一行')
+      window.getSelection().collapse(input.firstChild, input.firstChild.length)
+      input.scrollTop = input.scrollHeight
+      window.previousEditorScroll = input.scrollTop
+      return true
+    })()`)
+    await shiftEnter()
+    const end = await evaluate(`(() => {
+      const input = byId('input'), selection = window.getSelection()
+      const caret = selection.getRangeAt(0).getBoundingClientRect()
+      const clip = input.getBoundingClientRect()
+      return { focused: input === document.activeElement, scroll: input.scrollTop, previous: previousEditorScroll,
+        height: input.clientHeight, contentHeight: input.scrollHeight, caret: [caret.top, caret.bottom], clip: [clip.top, clip.bottom],
+        node: selection.focusNode.nodeName, offset: selection.focusOffset, tail: input.innerHTML.slice(-65) }
+    })()`)
+    assert(end.focused && end.scroll > end.previous, JSON.stringify(end))
+    assert.equal(requests.length, previewRequestIndex + 1)
+    console.log('Composer automatic growth, capped scrolling, middle and end-line caret visibility, focus and IME guard passed')
+
+    await driver.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
+    const edge = await evaluate(`(() => {
+      window.filePanel.close()
+      document.documentElement.style.setProperty('--message-width', '640px')
+      setInputContent('')
+      const bubble = addBubble('assistant','靠近边缘选中这段文字，拖动正文不会调整列宽。',{markdown:true})
+      const text = bubble.querySelector('.md-p')
+      text.scrollIntoView({ block: 'center' })
+      const bounds = byId('messagesInner').getBoundingClientRect(), line = text.getBoundingClientRect()
+      window.getSelection().removeAllRanges()
+      return { x: Math.round(bounds.left + 2), y: Math.round(line.top + line.height / 2), end: Math.round(line.left + 165), width: bounds.width }
+    })()`)
+    const mouse = (type, x, y, extra = {}) => driver.cdp.send('Input.dispatchMouseEvent', { type, x, y, ...extra })
+    const drag = async (x, y, end) => {
+      await mouse('mouseMoved', x, y)
+      await mouse('mousePressed', x, y, { button: 'left', buttons: 1, clickCount: 1 })
+      await mouse('mouseMoved', end, y, { button: 'left', buttons: 1 })
+      await mouse('mouseReleased', end, y, { button: 'left', clickCount: 1 })
+    }
+    await drag(edge.x, edge.y, edge.end)
+    assert.match(await evaluate('window.getSelection().toString()'), /选中这段文字/)
+    assert.equal(await evaluate('byId("messagesInner").getBoundingClientRect().width'), edge.width)
+    const handle = await wait(() => evaluate(`(() => {
+      const handle = byId('contentResizeRight'), r = handle.getBoundingClientRect()
+      const bounds = byId('messagesInner').getBoundingClientRect()
+      if (r.width < 1 || Math.abs(r.left - bounds.right - 8) > 1) return false
+      document.addEventListener('pointermove', e => { window.dragProbe = { x: e.clientX, y: e.clientY, buttons: e.buttons, frame: e.composedPath().includes(byId('contentFrame')) } }, { capture: true, once: true })
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(byId('contentFrame').getBoundingClientRect().top + 100), inactive: getComputedStyle(handle).pointerEvents === 'none' }
+    })()`), 'positioned outer drag handle')
+    assert(handle.inactive)
+    await mouse('mouseMoved', handle.x, handle.y)
+    assert.equal(await evaluate('byId("contentResizeRight").classList.contains("visible")'), true,
+      JSON.stringify(await evaluate(`(() => {
+        const hit = document.elementFromPoint(${handle.x}, ${handle.y})
+        const rect = id => byId(id).getBoundingClientRect().toJSON()
+        return { pointer: window.dragProbe, hit: [hit?.id || hit?.className, !!hit?.closest('#contentFrame')], handle: rect('contentResizeRight'), content: rect('messagesInner'), frame: rect('contentFrame') }
+      })()`)))
+    await drag(handle.x, handle.y, handle.x - 46)
+    const width = await evaluate('byId("messagesInner").getBoundingClientRect().width')
+    assert(width < edge.width - 70)
+    assert.equal(await evaluate('localStorage.getItem("dsh-message-width")'), String(Math.round(width)))
+    await driver.cdp.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 700, deviceScaleFactor: 1, mobile: false })
+    await wait(() => evaluate(`(() => {
+      const content = byId('messagesInner').getBoundingClientRect(), messages = byId('messages')
+      const left = byId('contentResizeLeft').getBoundingClientRect(), right = byId('contentResizeRight').getBoundingClientRect()
+      const viewLeft = messages.getBoundingClientRect().left + messages.clientLeft
+      return messages.scrollHeight > messages.clientHeight && (!left.width || (left.right <= content.left - 7 && left.left >= viewLeft - 1)) &&
+        (!right.width || (right.left >= content.right + 7 && right.right <= viewLeft + messages.clientWidth + 1))
+    })()`), 'narrow layout keeps hit areas outside the content and scrollbar')
+    assert.deepEqual(previewRequests, [])
+    console.log('HTML 60vh, fitted SVG 50vh, CSS and SMIL autoplay, sandboxed share, source switching, clipboard, and width handles passed')
   } catch (error) {
+    if (driver.isOpen) {
+      const status = await evaluate('({status: byId("statusLine")?.textContent, errors: Array.from(document.querySelectorAll(".bubble.error"), e => e.textContent)})').catch(() => null)
+      if (status) console.error(status)
+    }
     console.error(logs.slice(-1500))
     throw error
   } finally {

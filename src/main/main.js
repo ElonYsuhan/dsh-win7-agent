@@ -419,6 +419,8 @@ licensedHandle('workspace:clear', () => {
   return ''
 })
 
+licensedHandle('preview-share:request', (_event, request) => pluginHost.requireService('previewShare').request(request))
+
 for (const [channel, method] of [['read', 'read'], ['change', 'change'], ['action', 'dispatch']]) {
   licensedHandle('generative-ui:' + channel, (_event, request, capabilities) => pluginHost.requireService('generativeUi')[method](pool, request, capabilities))
 }

@@ -280,6 +280,7 @@
     retryChat: (sessionId, retryTurnId, uiCapabilities, workspacePath) =>
       sendChat({ sessionId, retryTurnId, uiCapabilities, workspacePath }),
     rewriteChat: (sessionId, rewriteTurnId, workspacePath) => sendChat({ sessionId, rewriteTurnId, workspacePath }),
+    previewShare: ['127.0.0.1', 'localhost', '[::1]'].includes(window.location?.hostname) ? payload => request('POST', '/api/preview-share', payload) : undefined,
     generativeUiRead: (payload) => request('POST', '/api/generative-ui/read', payload),
     generativeUiChange: (payload) => request('POST', '/api/generative-ui/change', payload),
     generativeUiAction: (payload, capabilities) => waitForEvents().then(() => request('POST', '/api/generative-ui/action', { ...payload, capabilities })),

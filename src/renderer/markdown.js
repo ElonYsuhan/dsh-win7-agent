@@ -109,17 +109,18 @@ function renderMarkdown(input) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     const trimmed = line.trim()
-    if (trimmed.startsWith('```')) {
+    if (state.code ? trimmed === '```' : trimmed.startsWith('```')) {
       closeAll(state, output)
       if (state.code) {
         const attr = codeLang ? ' data-lang="' + codeLang + '"' : ''
-        output.push('<pre><code' + attr + '>' + codeLines.join('\n') + '</code></pre>')
+        output.push('<pre data-fence-closed="true"><code' + attr + '>' + codeLines.join('\n') + '</code></pre>')
         codeLines.length = 0
         state.code = false
         codeLang = ''
       } else {
         state.code = true
-        codeLang = trimmed.slice(3).trim().split(/\s+/)[0].replace(/[^\w#+.-]/g, '')
+        const language = trimmed.slice(3).trim().split(/\s+/)[0]
+        codeLang = /^[\w#+.-]+$/.test(language) ? language.toLowerCase() : ''
       }
       continue
     }
@@ -222,7 +223,8 @@ function renderMarkdown(input) {
     output.push('<div class="md-p">' + renderInline(line) + '</div>')
   }
   if (state.code) {
-    output.push('<pre><code>' + codeLines.join('\n') + '</code></pre>')
+    const attr = codeLang ? ' data-lang="' + codeLang + '"' : ''
+    output.push('<pre><code' + attr + '>' + codeLines.join('\n') + '</code></pre>')
   }
   closeAll(state, output)
   while (state.details > 0) { output.push('</details>'); state.details -= 1 }

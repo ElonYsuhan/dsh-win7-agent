@@ -59,6 +59,12 @@ async function main() {
     return { first: seen[0], last: seen[seen.length - 1] }
   }
   function toolNames(input) { return (input.tools || []).map(tool => tool.function.name) }
+  function assertPreviewPrompt(prefersVisual) {
+    assert(prompts[0].includes('one closed Markdown code block tagged `html` or `svg`'))
+    assert(prompts[0].includes('reuse its complete original source'))
+    assert(prompts[0].includes('Do not start a browser, headless screenshot command or local HTTP server'))
+    assert.strictEqual(prompts[0].includes('Prefer render_ui to publish a v2 visual'), prefersVisual)
+  }
   function persisted(session) { return host.requireService('sessions').load(pool.acquire(session)) }
   function surfaceIds(session) { return Object.keys(persisted(session).ui.surfaces) }
   try {
@@ -66,10 +72,11 @@ async function main() {
     await host.replace('core/llm', { name: 'core/llm', apply(ctx) { ctx.provide('llm', { request: async input => { seen.push(input); const next = script.shift(); if (!next) throw new Error('UNEXPECTED_MODEL_REQUEST'); return next } }) } })
     const ui = host.requireService('generativeUi')
 
-    // 1. No renderer negotiation: ordinary chat, no UI tools or UI prompt.
+    // 1. No renderer negotiation: no UI tools or negotiated component guide.
     await turn('plain', '你好', undefined, [{ content: '普通回复', toolCalls: [] }])
     assert(!toolNames(seen[0]).includes('render_ui') && !toolNames(seen[0]).includes('update_ui'))
     assert(!prompts[0].includes('Negotiated renderer'))
+    assertPreviewPrompt(false)
     assert.strictEqual(pool.acquire('plain').rendererCapabilities, null)
     assert.deepStrictEqual(surfaceIds('plain'), [])
 
@@ -89,6 +96,7 @@ async function main() {
       { content: '已拒绝超出渲染能力的界面。', toolCalls: [] }
     ])
     assert(toolNames(seen[0]).includes('render_ui'))
+    assertPreviewPrompt(false)
     assert(seen[1].messages.some(message => message.role === 'tool' && /renderer capability mismatch/.test(message.content)))
     assert.deepStrictEqual(surfaceIds('legacy'), [])
     await turn('legacy', '生成旧版图表', LEGACY, [
@@ -113,6 +121,7 @@ async function main() {
       { content: '', toolCalls: [call('visual-guess', 'render_ui', { operation: 'create', expectedRevision: 0, surface: visualSurface(1) })] },
       { content: '已拒绝。', toolCalls: [] }
     ])
+    assertPreviewPrompt(false)
     assert(seen[1].messages.some(message => message.role === 'tool' && /renderer capability mismatch/.test(message.content)))
     assert.deepStrictEqual(surfaceIds('visual-basic'), [])
     assert(!prompts[0].includes('the actual self-contained static HTML/CSS page'))
@@ -127,6 +136,7 @@ async function main() {
     assert(!prompts[0].includes('No scripts, HTML'))
     assert.match(seen[0].tools.find(tool => tool.function.name === 'render_ui').function.description, /static HTML\/CSS/)
     assert.strictEqual(persisted('visual').messages.flatMap(message => message.content || []).find(part => part.type === 'ui').surface.components[0].html, visualSurface(1).components[0].html)
+    assertPreviewPrompt(true)
     assert.throws(() => UI.assertSurface({ ...visualSurface(1), components: [{ ...visualSurface(1).components[0], height: 900 }] }), /visual height/)
     assert.throws(() => UI.assertSurface({ ...visualSurface(1), components: [{ ...visualSurface(1).components[0], src: 'https://invalid.example/' }] }), /not allowed/)
     assert.throws(() => UI.assertSurface({ ...visualSurface(1), components: [{ ...visualSurface(1).components[0], html: '' }] }), /visual.html/)
@@ -192,6 +202,9 @@ async function main() {
     assert(!host.getToolDefinitions({ rendererCapabilities: FULL }).some(tool => tool.function.name === 'render_ui'))
     const disabled = await tools.execute('render_ui', { operation: 'create', expectedRevision: 0, surface: businessSurface(2) }, { agent: { rendererCapabilities: FULL }, settings: { permissionMode: 'readonly', disabledPlugins: ['core/generative-ui'] } })
     assert(/^DISABLED: render_ui/.test(disabled))
+    await turn('disabled-preview', '在聊天里直接渲染 HTML', FULL, [{ content: '```html\n<p>静态回退</p>\n```', toolCalls: [] }])
+    assert(!toolNames(seen[0]).includes('render_ui'))
+    assertPreviewPrompt(false)
     assert.throws(() => ui.change(pool, { ...edits[2], expectedStateVersion: 3, requestId: 'disabled' }), /GENERATIVE_UI_DISABLED/)
     delete settings.data.disabledPlugins
 

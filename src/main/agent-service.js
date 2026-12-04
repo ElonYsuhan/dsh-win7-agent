@@ -18,21 +18,22 @@ function privateLan(ip) {
   const [a, b] = parts
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
 }
-function lanAddresses() {
+function lanInterfaces() {
   const result = []
   let interfaces = {}
   try { interfaces = os.networkInterfaces() } catch (error) { return result }
   for (const name of Object.keys(interfaces)) {
     for (const info of interfaces[name] || []) {
-      if (!info || info.internal || info.family !== 'IPv4') continue
-      if (!privateLan(info.address)) continue
-      if (result.indexOf(info.address) === -1) result.push(info.address)
+      if (!info || info.internal || (info.family !== 'IPv4' && info.family !== 4)) continue
+      if (!net.isIPv4(info.address) || !privateLan(info.address)) continue
+      if (!result.some(item => item.address === info.address)) result.push({ address: info.address, netmask: info.netmask })
     }
   }
   // 常见局域网优先 192.168.x，其次 10.x、172.16-31.x，避免先把 VPN 网段报给用户。
   const rank = ip => (ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : 2)
-  return result.sort((left, right) => rank(left) - rank(right) || left.localeCompare(right))
+  return result.sort((left, right) => rank(left.address) - rank(right.address) || left.address.localeCompare(right.address))
 }
+function lanAddresses() { return lanInterfaces().map(item => item.address) }
 
 async function freePort(host) {
   return new Promise((resolve, reject) => {
@@ -165,4 +166,4 @@ class AgentService {
   }
   dispose() { return this.stop() }
 }
-module.exports = { AgentService, DEFAULT_PORT }
+module.exports = { AgentService, DEFAULT_PORT, lanInterfaces }

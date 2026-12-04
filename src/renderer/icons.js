@@ -43,6 +43,7 @@
     'shield-warn': '<svg ' + base + '><path d="M12 3l7 3v5c0 4.4-2.9 7.4-7 9-4.1-1.6-7-4.6-7-9V6z"/><path d="M12 9v4M12 16h.01"/></svg>',
     mic: '<svg ' + base + '><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/></svg>',
     send: '<svg ' + base + '><path d="M12 20V4"/><path d="M5 11l7-7 7 7"/></svg>',
+    steer: '<svg ' + base + '><path d="M5 20v-6a5 5 0 0 1 5-5h9m-5-5 5 5-5 5"/></svg>',
     stop: '<svg ' + base + '><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
     theme: '<svg ' + base + '><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     panel: '<svg ' + base + '><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>',

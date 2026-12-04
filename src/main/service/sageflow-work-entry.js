@@ -15,8 +15,9 @@ const PAGES = {
 }
 
 function pageNavigation(command, context) {
-  const page = /^(?:打开|进入(?:到)?|切换到|返回(?:到)?|回(?:到)?|去)(主页|首页|主页面|项目首页|数据管理|数据中心|概念设计|场景构建|场景|汇报演示)[。！!]?$/u.exec(command)
+  const page = /^(?:打开|进入(?:到)?|切换到|返回(?:到)?|回(?:到)?|去)(主页|首页|主页面|项目首页|数据管理|数据中心|GIS ?资源管理|概念设计|场景构建|场景|汇报演示)[。！!]?$/iu.exec(command)
   if (page) {
+    if (/^gis/i.test(page[1])) return { mode: 'simple', capabilityId: 'app.navigate', label: page[1], input: { destination: 'data', dataPage: 'gis' } }
     const destination = PAGES[page[1]]
     if (destination === 'home' || destination === 'data')
       return { mode: 'simple', capabilityId: 'app.navigate', label: page[1], input: { destination } }

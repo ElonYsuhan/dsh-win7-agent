@@ -2402,6 +2402,33 @@
     }
   }
 
+  async function runCodeInTerminal(cwd, text, shellNames, stillCurrent) {
+    const api = termApi()
+    if (!api || !stillCurrent()) return
+    const started = await api.termStart(cwd)
+    if (!started?.sid) throw new Error('无法启动终端')
+    const shell = String(started.shell || '').toLowerCase()
+    const windows = shell === 'cmd.exe' || shell === 'cmd'
+    const directoryKey = value => windows
+      ? String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      : String(value || '').replace(/\/+$/, '')
+    const current = stillCurrent()
+    if (!current || !started.cwd || directoryKey(cwd) !== directoryKey(started.cwd) || !shellNames.includes(shell)) {
+      await api.termKill(started.sid)
+      if (current) throw new Error('终端未使用指定项目目录或所需的解释器')
+      return
+    }
+    const tab = createTerminalTab({ sid: started.sid, cwd: started.cwd, title: baseOf(started.cwd), picker: false })
+    setOpen(true)
+    setTerminalMode(true)
+    if (!stillCurrent() || tabById(tab.tabId) !== tab || tab.sid !== started.sid) {
+      if (tabById(tab.tabId) === tab) closeTerminalTab(tab.tabId)
+      return
+    }
+    const result = await api.termWrite(started.sid, text)
+    if (result?.ok !== true) throw new Error('终端未接受命令')
+  }
+
   function toggleTerminal() {
     setTerminalMode(not(panel.terminalView))
   }
@@ -3088,6 +3115,7 @@
     toggleMarkdownPreview: toggleMarkdownPreview,
     closeActive: () => panel.active ? closeTab(panel.active) : Promise.resolve(),
     menuState: () => ({ file: Boolean(panel.active), markdown: Boolean(panel.active && isMarkdownFile(panel.active)), panel: panel.open, preview: panel.markdownPreview }),
+    runCodeInTerminal,
     open: () => setOpen(true),
     close: () => setOpen(false),
     isOpen: () => panel.open,

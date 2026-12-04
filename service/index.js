@@ -109,6 +109,9 @@ function trackPhase(run, phase) {
   run.phase = phase
   run.phaseStartedAt = now
 }
+function isUnboundConfirmation(text) {
+  return /^(?:确认|同意|执行吧|继续执行)(?:[，,、；;。！!\s]*(?:请)?(?:执行|继续执行|按计划执行|一步到位|直接执行|开始执行))?[，,。！!\s]*$/u.test(text.trim())
+}
 async function createService(options) {
   let config = options.config
   const sageflowExtensions = extensionPolicy(config.sageflowExtensions)
@@ -1428,6 +1431,20 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
           let failureMessages = input.history.slice()
           failureMessages.push(controller.displayMessage)
           try {
+            if (direct && binding.hostId === 'hesyn' && binding.userId === 'direct' &&
+                isUnboundConfirmation(input.text)) {
+              // A chat acknowledgement carries no durable plan or operation authorization.
+              repo.data.receipts[key].status = 'blocked'
+              controller.displayMessage.elapsedMs = Math.max(0, Date.now() - controller.startedAt)
+              const reply = '这条确认没有绑定可执行的计划，已停止，本轮未执行操作。请重新明确本次要操作的对象和动作。'
+              repo.event(id, {
+                type: 'finished', requestId: input.requestId, failed: true,
+                messages: attachments.displayMessages(failureMessages.concat({ role: 'assistant', content: reply })),
+                memory: null
+              })
+              repo.audit('message.blocked', { sessionId: id, requestId: input.requestId, reason: 'UNBOUND_CONFIRMATION' })
+              return
+            }
             let context, windowBinding, directWindow
             if (direct && binding.hostId === 'hesyn' && binding.userId === 'direct') {
               // 浏览器宿主直接上报快照；多个面板按各自 clientId 取上下文，只认会话绑定的那个。

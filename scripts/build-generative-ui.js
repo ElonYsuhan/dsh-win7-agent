@@ -10,7 +10,8 @@ const os = require('os')
 const stageManifest = require('./desktop/generative-ui-manifest')
 const ROOT = path.resolve(__dirname, '..')
 const SOURCE = path.join(ROOT, 'ui/generative-ui')
-const NODE_MODULES = path.join(ROOT, 'node_modules')
+const NODE_MODULES = require.resolve.paths('vue')
+  .find(directory => fs.existsSync(path.join(directory, 'vue/package.json'))) || path.join(ROOT, 'node_modules')
 const EXPECTED = Object.freeze({ vue: '3.5.22', 'naive-ui': '2.39.0', echarts: '5.5.1', vite: '5.4.21', '@vitejs/plugin-vue': '5.2.4', typescript: '5.9.3', cesium: '1.104.0' })
 const LODASH_ROOT_SHA256 = 'df58ff96c454ca91ace20d20e6af49b354c70dfba7e737adc00cd23e8ff77168'
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex')
@@ -28,14 +29,19 @@ function readCesiumAssets() {
   return Array.from({ length: 28 }, (_, index) => {
     const suffix = 'Assets/IAU2006_XYS/IAU2006_XYS_' + index + '.json'
     const source = 'node_modules/@cesium/engine/Source/' + suffix
-    return { path: 'cesium/' + suffix, data: fs.readFileSync(path.join(ROOT, source)), source }
+    return { path: 'cesium/' + suffix, data: fs.readFileSync(path.join(NODE_MODULES, '@cesium/engine/Source', suffix)), source }
   })
 }
 function packageRoot(moduleId) {
   const file = moduleId.split('?')[0]
-  if (!path.isAbsolute(file) || !file.startsWith(NODE_MODULES + path.sep)) return null
+  if (!path.isAbsolute(file)) return null
+  const inside = dir => {
+    const relative = path.relative(NODE_MODULES, dir)
+    return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+  }
+  if (!inside(file)) return null
   let dir = path.dirname(file)
-  while (dir.startsWith(NODE_MODULES + path.sep)) {
+  while (inside(dir)) {
     const manifest = path.join(dir, 'package.json')
     if (fs.existsSync(manifest)) {
       const info = JSON.parse(fs.readFileSync(manifest, 'utf8'))
@@ -69,13 +75,26 @@ function licenseCollector(used, renderedModules) {
 // All actually bundled transitive packages must match the lockfile, not just
 // the six top-level build tools. Lock integrity identifies the npm artifact;
 // individual rendered-source hashes below record the installed build inputs.
+function dependencyPath(file) {
+  return 'node_modules/' + path.relative(NODE_MODULES, file).split(path.sep).join('/')
+}
+function renderedLockEntry(lock, directory, metadata) {
+  const relative = dependencyPath(directory)
+  if (relative.startsWith('node_modules/../')) return null
+  const suffix = '/node_modules/' + metadata.name
+  const candidates = relative.startsWith('node_modules/.pnpm/') && relative.endsWith(suffix)
+    ? Object.entries(lock.packages).filter(([key]) => ('/' + key).endsWith(suffix)).map(([, entry]) => entry)
+    : [lock.packages[relative]]
+  const matching = candidates.filter(entry => entry?.version === metadata.version && typeof entry.integrity === 'string' && entry.integrity)
+  return matching.length && matching.every(entry => entry.integrity === matching[0].integrity) ? matching[0] : null
+}
 function verifyRenderedPackages(directories) {
   const lock = require('../package-lock.json'), entries = new Map(), seen = new Map()
   for (const directory of directories) {
-    const relative = path.relative(ROOT, directory).split(path.sep).join('/')
+    const relative = dependencyPath(directory)
     const metadata = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'))
-    const entry = lock.packages[relative]
-    if (!relative.startsWith('node_modules/') || !entry || entry.version !== metadata.version || typeof entry.integrity !== 'string' || !entry.integrity) throw new Error('GENERATIVE_UI_TRANSITIVE_VERSION: ' + relative)
+    const entry = renderedLockEntry(lock, directory, metadata)
+    if (!entry) throw new Error('GENERATIVE_UI_TRANSITIVE_VERSION: ' + relative)
     const key = metadata.name + '@' + metadata.version
     if (seen.has(key) && seen.get(key) !== entry.integrity) throw new Error('GENERATIVE_UI_TRANSITIVE_INTEGRITY: ' + key)
     seen.set(key, entry.integrity)
@@ -84,15 +103,13 @@ function verifyRenderedPackages(directories) {
   return entries
 }
 function renderedSourceHashes(modules) {
-  return [...modules].sort().map(file => ({ path: path.relative(ROOT, file).split(path.sep).join('/'), sha256: sha256(fs.readFileSync(file)) }))
+  return [...modules].sort().map(file => ({ path: dependencyPath(file), sha256: sha256(fs.readFileSync(file)) }))
 }
 // lodash-es detects unknown JS hosts with Function('return this'). The UI
 // target is a Chromium renderer with `self`, so fail closed outside known
 // browser/Node globals rather than carrying an unsafe-eval fallback. Apply only
 // to the exact pinned, hashed upstream file; never modify node_modules itself.
 function lodashCspPlugin(transforms) {
-  const target = path.join(NODE_MODULES, 'lodash-es', '_root.js')
-  const commonjsTarget = path.join(NODE_MODULES, 'lodash', '_root.js')
   const commonjsHash = '32ea714f25057679fdd3099c2693cb6be437252e78eea3a5a7882a1282078348'
   const before = "var root = freeGlobal || freeSelf || Function('return this')();"
   const after = "var root = freeGlobal || freeSelf;\nif (!root) throw new Error('GENERATIVE_UI_GLOBAL_UNAVAILABLE');"
@@ -100,12 +117,14 @@ function lodashCspPlugin(transforms) {
     name: 'agent-gui-lodash-csp',
     enforce: 'pre',
     transform(code, id) {
-      const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
-      const resolved = normalize(id.split('?')[0])
-      if (resolved !== normalize(target) && resolved !== normalize(commonjsTarget)) return null
-      const packageName = resolved === normalize(target) ? 'lodash-es' : 'lodash'
-      const expectedHash = resolved === normalize(target) ? LODASH_ROOT_SHA256 : commonjsHash
-      const manifest = readPackage(packageName)
+      const file = id.split('?')[0]
+      if (path.basename(file).toLowerCase() !== '_root.js') return null
+      const directory = packageRoot(file)
+      if (!directory || path.relative(directory, file).toLowerCase() !== '_root.js') return null
+      const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'))
+      const packageName = manifest.name
+      if (packageName !== 'lodash-es' && packageName !== 'lodash') return null
+      const expectedHash = packageName === 'lodash-es' ? LODASH_ROOT_SHA256 : commonjsHash
       if (manifest.version !== '4.18.1' || sha256(code) !== expectedHash || code.split(before).length !== 2) throw new Error('GENERATIVE_UI_CSP_TRANSFORM_MISMATCH: ' + packageName + '/_root.js')
       const result = code.replace(before, after)
       transforms.push({ package: packageName, version: manifest.version, path: '_root.js', inputSha256: expectedHash, outputSha256: sha256(result), reason: 'remove unsafe-eval global fallback for the Chromium renderer' })
@@ -154,7 +173,7 @@ function notices(directories) {
       const source = JSON.parse(fs.readFileSync(path.join(fallback, 'source.json'), 'utf8'))
       const content = fs.readFileSync(path.join(fallback, 'LICENSE'))
       const lock = require('../package-lock.json')
-      const lockEntry = lock.packages[path.relative(ROOT, directory).split(path.sep).join('/')]
+      const lockEntry = renderedLockEntry(lock, directory, metadata)
       if (source.package !== metadata.name || source.version !== metadata.version || sha256(content) !== source.licenseSha256 || !lockEntry || lockEntry.integrity !== source.npmIntegrity) throw new Error('GENERATIVE_UI_LICENSE_FALLBACK_INTEGRITY: ' + key)
       if (source.license !== undefined) {
         if (typeof source.license !== 'string' || !source.license.trim() || source.license.length > 160) throw new Error('GENERATIVE_UI_LICENSE_FALLBACK_INTEGRITY: ' + key)
@@ -187,7 +206,7 @@ function sourceFiles() {
     }
   }
   walk(SOURCE)
-  for (const relative of ['src/main/contracts/generative-ui.js', 'src/main/contracts/generative-ui-interaction.js', 'src/renderer/workflow-auto-layout.js', 'src/renderer/workflow-link-routing.js', 'scripts/build-generative-ui.js', 'scripts/desktop/generative-ui-manifest.js', 'scripts/desktop/source-protection.js', 'package.json', 'package-lock.json']) {
+  for (const relative of ['src/main/contracts/generative-ui.js', 'src/main/contracts/generative-ui-interaction.js', 'src/renderer/workflow-auto-layout.js', 'src/renderer/workflow-link-routing.js', 'src/renderer/visual-document.js', 'scripts/build-generative-ui.js', 'scripts/desktop/generative-ui-manifest.js', 'scripts/desktop/source-protection.js', 'package.json', 'package-lock.json']) {
     const file = path.join(ROOT, relative)
     result.push({ path: relative, sha256: sha256(fs.readFileSync(file)) })
   }
@@ -224,7 +243,7 @@ async function compileBrowserBundles() {
     plugins: [vuePlugin(), licenseCollector(used, renderedModules)],
     build: {
       ...commonBuild,
-      commonjsOptions: { include: [/node_modules/, /[\\/]src[\\/]main[\\/]contracts[\\/]generative-ui(?:-interaction)?\.js$/, /[\\/]src[\\/]renderer[\\/]workflow-(?:auto-layout|link-routing)\.js$/] },
+      commonjsOptions: { include: [/node_modules/, /[\\/]src[\\/]main[\\/]contracts[\\/]generative-ui(?:-interaction)?\.js$/, /[\\/]src[\\/]renderer[\\/](?:workflow-(?:auto-layout|link-routing)|visual-document)\.js$/] },
       lib: { entry: path.join(SOURCE, 'src/index.ts'), name: 'AgentGenerativeUI', formats: ['iife'], fileName: () => 'agent-generative-ui.js' },
       rollupOptions: { external: Object.keys(globals), output: { globals, assetFileNames: 'agent-generative-ui[extname]' } }
     }

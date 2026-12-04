@@ -59,7 +59,7 @@ async function main() {
   check('NSIS: 中文包含文件有 BOM，日志真正追加', nsis.charCodeAt(0) === 0xfeff && nsis.includes('FileSeek $R8 0 END'))
   const init = nsis.split('!macro customInit')[1].split('!macroend')[0]
   const running = nsis.split('!macro customCheckAppRunning')[1].split('!macroend')[0]
-  const section = read(path.join(__dirname, '..', 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'installSection.nsh'))
+  const section = read(require.resolve('app-builder-lib/templates/nsis/installSection.nsh'))
   check('NSIS: 初始化不终止进程', !/TerminateProcess|taskkill/i.test(init))
   check('NSIS: 检查位于卸载和覆盖前', section.indexOf('!insertmacro CHECK_APP_RUNNING') >= 0 && section.indexOf('!insertmacro CHECK_APP_RUNNING') < section.indexOf('!insertmacro uninstallOldVersion'))
   check('NSIS: 匹配目标和登记完整路径', /GetFullPathName \$R1/.test(running) && /GetFullPathName \$R2/.test(running) && /StrCmp \$5 \$R1/.test(running) && /StrCmp \$5 \$R2/.test(running))

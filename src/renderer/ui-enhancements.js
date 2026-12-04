@@ -118,20 +118,48 @@
     }
     return parsed.documentElement
   }
-  function fitSvg(svg) {
-    const number = value => /^[+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px)?$/i.test(value || '') ? Number(value.replace(/px$/i, '')) : 0
-    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number)
-    const validBox = box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0 && Number.isFinite(box[2] / box[3]) && box[2] / box[3] > 0
-    const width = validBox ? box[2] : (number(svg.getAttribute('width')) || 300)
-    const height = validBox ? box[3] : (number(svg.getAttribute('height')) || 150)
-    const ratio = width / height
-    if (Number.isFinite(ratio) && ratio > 0) {
-      if (!validBox) svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height)
-      svg.style.setProperty('--artifact-ratio', String(ratio))
-    } else {
-      svg.setAttribute('viewBox', '0 0 300 150')
-    }
-    return svg
+  function artifactFrame(content, kind) {
+    const frame = el('iframe', 'artifact-' + kind + '-frame')
+    frame.title = kind === 'svg' ? 'SVG 预览' : 'HTML 预览'
+    frame.setAttribute('sandbox', '')
+    frame.setAttribute('referrerpolicy', 'no-referrer')
+    if (content.ratio) frame.style.setProperty('--artifact-ratio', String(content.ratio))
+    frame.srcdoc = content.html
+    return frame
+  }
+  function enableShare(card, actions, source, kind) {
+    if (!host?.previewShare) return
+    const share = button('分享预览', async event => {
+      if (!event.isTrusted || share.disabled) return
+      share.disabled = true
+      try {
+        const { addresses } = await host.previewShare({ action: 'addresses' })
+        if (!share.isConnected) return
+        if (!addresses.length) throw new Error('没有可用的局域网 IPv4 地址')
+        let address = addresses[0]
+        if (addresses.length > 1) {
+          const selected = await root.appDialogs.prompt('选择分享用的局域网地址（从以下地址中填写）：\n' + addresses.join('\n'), address)
+          if (selected == null) return
+          address = selected.trim()
+          if (!addresses.includes(address)) throw new Error('请选择列表中的局域网地址')
+        }
+        if (!share.isConnected || !await root.appDialogs.confirm('确认分享当前预览？同一局域网内持有链接的人均可查看。链接使用明文 HTTP，24 小时后过期；退出应用或关闭服务会提前失效。') || !share.isConnected) return
+        const { url, expiresAt } = await host.previewShare({ action: 'create', address, kind, source })
+        if (!share.isConnected) return
+        const result = el('div', 'artifact-share-result')
+        const input = el('input')
+        input.type = 'text'; input.readOnly = true; input.value = url
+        input.setAttribute('aria-label', '局域网分享链接')
+        const copyLink = button('复制链接', () => copy(url))
+        result.append(el('span', 'muted', '有效至 ' + new Date(expiresAt).toLocaleString()), input, copyLink)
+        card.querySelector('.artifact-share-result')?.remove()
+        card.insertBefore(result, actions.nextSibling)
+        copyLink.focus()
+      } catch (error) {
+        if (share.isConnected) await root.appDialogs.alert('无法分享预览：' + error.message)
+      } finally { share.disabled = false }
+    })
+    actions.appendChild(share)
   }
   function enlarge(svg) {
     const overlay = el('div','artifact-overlay'), card = el('section','artifact-viewer')
@@ -141,15 +169,18 @@
     overlay.addEventListener('click', e => { if (e.target === overlay) close.click() })
     overlay.addEventListener('keydown', e => { if(e.key==='Escape'){e.stopPropagation();close.click()} if(e.key==='Tab'){e.preventDefault();close.focus()} })
   }
-  api.artifacts = function (body) {
-    for (const code of body.querySelectorAll('code[data-lang]')) {
+  api.artifacts = function (body, complete) {
+    for (const code of body.querySelectorAll('pre > code[data-lang]')) {
       const language = code.getAttribute('data-lang')
-      if (!['mermaid','svg','diff'].includes(language) || code.dataset.artifactReady) continue
+      const html = language === 'html' || language === 'htm'
+      const switchable = html || language === 'svg'
+      const block = code.parentElement
+      if (code.dataset.artifactReady || (switchable ? !complete || block.dataset.fenceClosed !== 'true' : !['mermaid','diff'].includes(language))) continue
       code.dataset.artifactReady = '1'
-      const source = code.textContent, block = code.parentElement, card = el('section','artifact-card')
+      const source = code.textContent, card = el('section','artifact-card')
       const actions = el('div','artifact-actions')
-      actions.appendChild(el('strong','',language==='diff'?'文件变更':language==='mermaid'?'流程图 · 简化布局':'图形产物'))
-      actions.appendChild(button('复制源码',()=>copy(source)))
+      actions.appendChild(el('strong','',html?'HTML':language==='svg'?'SVG':language==='diff'?'文件变更':'流程图 · 简化布局'))
+      block.parentNode.insertBefore(card, block)
       card.appendChild(actions)
       try {
         if (language === 'diff') {
@@ -157,17 +188,60 @@
           for (const line of source.split('\n')) pre.appendChild(el('div',line.startsWith('+')?'diff-add':line.startsWith('-')?'diff-remove':'',line))
           card.appendChild(pre)
         } else {
-          const svg = safeSvg(language==='mermaid'?flowSvg(source):source)
-          const preview = el('div', language === 'svg' ? 'artifact-preview artifact-preview-fit' : 'artifact-preview')
-          const inline = doc.importNode(svg, true)
-          preview.appendChild(language === 'svg' ? fitSvg(inline) : inline)
+          const preview = el('div','artifact-preview')
+          if (switchable) {
+            const kind = html ? 'html' : 'svg'
+            const visual = root.agentVisualDocument.buildArtifactPreview(source, kind, root.matchMedia('(prefers-reduced-motion: reduce)').matches)
+            preview.classList.add('artifact-' + kind + '-preview')
+            preview.appendChild(artifactFrame(visual, kind))
+            if (!html) {
+              actions.appendChild(button('放大', () => enlarge(artifactFrame(visual, kind))))
+              actions.appendChild(button('导出 SVG', () => download(new XMLSerializer().serializeToString(safeSvg(source)), 'agent-diagram.svg', 'image/svg+xml')))
+            }
+            enableShare(card, actions, source, kind)
+          } else {
+            const svg = safeSvg(flowSvg(source))
+            preview.appendChild(doc.importNode(svg,true))
+            actions.appendChild(button('放大',()=>enlarge(svg)))
+            actions.appendChild(button('导出 SVG',()=>download(new XMLSerializer().serializeToString(svg),'agent-diagram.svg','image/svg+xml')))
+          }
           card.appendChild(preview)
-          actions.appendChild(button('放大',()=>enlarge(svg)))
-          actions.appendChild(button('导出 SVG',()=>download(new XMLSerializer().serializeToString(svg),'agent-diagram.svg','image/svg+xml')))
+          if (switchable) {
+            const switcher = el('div', 'artifact-view-switch')
+            switcher.setAttribute('role', 'group')
+            switcher.setAttribute('aria-label', '代码块视图')
+            const showPreview = button('预览', () => setView(true))
+            const showSource = button('源码', () => setView(false))
+            function setView(previewing) {
+              preview.hidden = !previewing
+              block.hidden = previewing
+              showPreview.setAttribute('aria-pressed', String(previewing))
+              showSource.setAttribute('aria-pressed', String(!previewing))
+            }
+            switcher.append(showPreview, showSource)
+            actions.insertBefore(switcher, actions.children[1] || null)
+            card.appendChild(block)
+            setView(true)
+          }
         }
-        const details = el('details'), summary=el('summary','','查看源码');details.appendChild(summary)
-        block.parentNode.insertBefore(card,block); details.appendChild(block);card.appendChild(details)
-      } catch(error) { card.appendChild(el('p','muted',error.message)); block.parentNode.insertBefore(card,block) }
+        if (!switchable) {
+          const details = el('details'), summary=el('summary','','查看源码')
+          details.append(summary, block)
+          card.appendChild(details)
+        }
+      } catch(error) {
+        card.appendChild(el('p','muted',switchable && html ? 'HTML 无法预览，请查看源码。' : error.message))
+        card.appendChild(block)
+      }
+      const copyButton = button('',()=>copy(source))
+      copyButton.className = 'code-icon-button'
+      copyButton.title = '复制'
+      copyButton.setAttribute('aria-label', '复制')
+      const icon = el('span','icon')
+      icon.setAttribute('aria-hidden', 'true')
+      if (root.renderIcon) icon.innerHTML = root.renderIcon('copy')
+      copyButton.appendChild(icon)
+      actions.appendChild(copyButton)
     }
   }
   api.diffPreview = function(step,name,args,result) {

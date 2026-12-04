@@ -297,6 +297,21 @@ async function handleApi(request, response, url) {
   }
   const safe=['/api/ui-store','/api/stop','/api/reset','/api/shutdown','/api/tasks/stop','/api/workflows/stop','/api/workflows/pause','/api/workflows/cancelDesign','/api/term/kill']
   if(!['GET','HEAD'].includes(request.method)&&!safe.includes(url.pathname))pluginHost.requireService('licensing').assert('all')
+  if (url.pathname === '/api/preview-share' && request.method === 'POST') {
+    const host = request.headers.host
+    const localHosts = ['127.0.0.1', 'localhost', '[::1]'].map(name => name + (currentPort === 80 ? '' : ':' + currentPort))
+    if (!isLoopbackAddress(request.socket.remoteAddress) || !localHosts.includes(host) || request.headers.origin !== 'http://' + host) {
+      json(response, 403, { error: 'FORBIDDEN_ORIGIN' })
+      return true
+    }
+    if (!/^application\/json(?:\s*;|$)/i.test(String(request.headers['content-type'] || ''))) { json(response, 415, { error: 'JSON_REQUIRED' }); return true }
+    response.setHeader('Cache-Control', 'no-store')
+    try {
+      const input = await readBodyLimit(request, 2 * 1024 * 1024)
+      json(response, 200, await pluginHost.requireService('previewShare').request(input))
+    } catch (error) { json(response, 400, { error: error.message }) }
+    return true
+  }
   if (url.pathname === '/api/agent-service' && request.method === 'POST') {
     if (!isLoopbackAddress(request.socket && request.socket.remoteAddress)) { json(response, 403, { error: 'FORBIDDEN' }); return true }
     let host

@@ -52,26 +52,34 @@ async function main(){
   const answer='变更检查完成。\n\n```mermaid\nflowchart TB\nA["模型"] --> B["工具"]\n```\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><script>window.__svgUnsafe=1</script><rect width="80" height="80" fill="#aaa" onclick="window.__svgUnsafe=2"/></svg>\n```'
   await driver.evaluate(`(async()=>{await handleEvent({type:'tool:start',sessionId:${JSON.stringify(data.id)},name:'update_plan',args:{steps:[]}});await handleEvent({type:'tool:result',sessionId:${JSON.stringify(data.id)},name:'update_plan',outcome:'success',result:${JSON.stringify(plan)}});await handleEvent({type:'assistant:message',sessionId:${JSON.stringify(data.id)},text:${JSON.stringify(answer)}});await handleEvent({type:'finished',sessionId:${JSON.stringify(data.id)},execution:{status:'failed'},messages:[{role:'user',content:'验证计划恢复'},{role:'tool',content:${JSON.stringify(plan)}},{role:'assistant',content:${JSON.stringify(answer)}}]});return true})()`,{awaitPromise:true})
   ok('计划按实际报告展示完成和受阻状态',await driver.evaluate('document.querySelectorAll("#taskPlan .plan-item").length===2 && document.getElementById("taskPlan").textContent.includes("受阻")'))
-  ok('流程图与 SVG 原生预览并提供导出按钮',await driver.evaluate('document.querySelectorAll(".artifact-preview svg").length===2 && Array.from(document.querySelectorAll(".artifact-actions button")).some(x=>x.textContent==="导出 SVG")'))
+  ok('流程图与隔离 SVG 预览并提供导出按钮',await driver.evaluate('document.querySelectorAll(".artifact-preview svg").length===1 && !!document.querySelector("iframe.artifact-svg-frame[sandbox]") && Array.from(document.querySelectorAll(".artifact-actions button")).some(x=>x.textContent==="导出 SVG")'))
   ok('SVG 脚本和事件属性不进入页面',await driver.evaluate('!window.__svgUnsafe && document.querySelectorAll(".artifact-preview script,.artifact-preview [onclick]").length===0'))
   ok('围栏 SVG 在窄栏内保持比例且没有内层滚动', await driver.evaluate(`(() => {
     const host = document.createElement('div'); host.style.width = '180px'; document.body.append(host);
     const cases = [['viewBox="0 0 400 1600"', 1/4], ['viewBox="0 0 1600 400"', 4], ['width="80" height="400"', 1/5], ['viewBox="invalid"', 2]];
     const measured = cases.every(([attrs, ratio]) => {
-      host.innerHTML = '<pre><code data-lang="svg"></code></pre>';
+      host.innerHTML = '<pre data-fence-closed="true"><code data-lang="svg"></code></pre>';
       host.querySelector('code').textContent = '<svg xmlns="http://www.w3.org/2000/svg" ' + attrs + '><rect width="80" height="80"/></svg>';
-      window.agentUI.artifacts(host);
-      const preview = host.querySelector('.artifact-preview'), box = preview.querySelector('svg').getBoundingClientRect();
+      window.agentUI.artifacts(host, true);
+      const preview = host.querySelector('.artifact-svg-preview'), box = preview.querySelector('iframe').getBoundingClientRect();
       return box.width > 0 && box.height > 0 && box.width <= preview.clientWidth + 1 && box.height <= innerHeight/2 + 1 &&
-        Math.abs(box.width / box.height - ratio) < 0.02 && getComputedStyle(preview).overflow === 'visible' && preview.scrollHeight <= preview.clientHeight + 1;
+        Math.abs(box.width - ratio * box.height) <= 1 && preview.scrollHeight <= preview.clientHeight + 1;
     });
     host.remove(); return measured;
   })()`))
-  await driver.click('.artifact-preview-fit ~ details summary')
-  await driver.click('.artifact-preview-fit ~ details summary')
-  await driver.evaluate('Array.from(document.querySelectorAll(".artifact-preview-fit"))[0].parentElement.querySelectorAll("button")[1].click();true')
-  ok('SVG 放大层仍可用并支持 Escape', await driver.evaluate('Boolean(document.querySelector(".artifact-viewer svg"))'))
-  await driver.keypress('ESC')
+  const svgCard = '.artifact-card:has(.artifact-svg-preview)'
+  const switchView = async (index, mode) => {
+    await driver.evaluate(`document.querySelector(${JSON.stringify(svgCard + ' .artifact-view-switch button:nth-child(' + index + ')')}).click();true`)
+    assert.equal(await driver.evaluate(`document.querySelector(${JSON.stringify(svgCard + ' .artifact-view-switch button[aria-pressed="true"]')}).textContent`), mode)
+  }
+  await switchView(2, '源码')
+  await switchView(1, '预览')
+  await driver.evaluate('(()=>{const button=Array.from(document.querySelectorAll(".artifact-card:has(.artifact-svg-preview) .artifact-actions button")).find(button=>button.textContent==="放大");button.focus();button.click();return true})()')
+  ok('SVG 放大层仍可用', await driver.evaluate('Boolean(document.querySelector(".artifact-viewer iframe[sandbox]"))'))
+  await driver.evaluate('document.querySelector(".artifact-viewer > button").dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true}));true')
+  const previewClosed = await driver.evaluate('({closed:!document.querySelector(".artifact-viewer"), focus:document.activeElement.textContent.slice(0,30), tag:document.activeElement.tagName})')
+  assert.deepStrictEqual(previewClosed, {closed:true, focus:'放大', tag:'BUTTON'})
+  ok('SVG 放大层按 Escape 关闭并恢复焦点', true)
   ok('结束后动画、状态行与发送按钮一致',await driver.evaluate('!currentRunning() && document.querySelectorAll(".thinking-active").length===0 && document.getElementById("runStatus").classList.contains("hidden")'))
   await driver.evaluate(`(async()=>{await selectSession(${JSON.stringify(other)});await selectSession(${JSON.stringify(data.id)});return true})()`,{awaitPromise:true})
   ok('已完成会话切回仍从权威消息恢复计划',await driver.evaluate('document.querySelectorAll("#taskPlan .plan-item").length===2 && document.getElementById("taskPlan").textContent.includes("受阻")'))
@@ -121,8 +129,7 @@ async function main(){
   ok('当前与排队授权超时不回传，下一条仍可真实拒绝',approval.nextVisible&&JSON.stringify(approval.calls)==='[["active",false],["gone-before-click",true],["unreachable",true]]')
   ok('迟到决定遇到真实 404 不弹红框、不保存会话放行；网络失败仍有提示',approval.staleClean&&approval.transportVisible)
   await driver.evaluate('setInputContent("@");document.getElementById("input").dispatchEvent(new InputEvent("input",{bubbles:true}));true')
-  await wait(()=>driver.evaluate('document.querySelectorAll(".reference-list button").length>0'),'file roots')
-  await driver.click('.reference-list button');await wait(()=>driver.evaluate('Array.from(document.querySelectorAll(".reference-list button")).some(x=>x.textContent.includes("example.txt"))'),'files')
+  await wait(()=>driver.evaluate('document.querySelector(".reference-list button")?.textContent.includes("example.txt")'),'file in the current chat folder')
   await driver.click('.reference-list button');ok('@文件选择插入实际项目路径',await driver.evaluate('document.getElementById("input").textContent.includes("example.txt") && document.querySelectorAll(".artifact-overlay").length===0'))
   /* 上下文用量估算随运行时监控插件提供，改由 telemetry 浏览器回归验证。 */
   const count=await driver.evaluate('currentSession().messages.length')

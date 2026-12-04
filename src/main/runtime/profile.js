@@ -12,6 +12,7 @@ function defaultProfile(options) {
     require('./plugins/telemetry'),
     require('./plugins/plans'),
     require('./plugins/generative-ui'),
+    require('./plugins/preview-share'),
     require('./plugins/mcp'),
     require('./plugins/extensions'),
     require('./plugins/knowledge'),
