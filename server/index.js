@@ -413,7 +413,7 @@ async function handleApi(request, response, url) {
   }
   /* 文件预览（右侧面板）：列树 / 元信息 / 原始字节。只读，且只认「关联的工作区目录」。
      放在 /api/fs/list 前面，但两者路径不冲突，顺序无所谓 —— 单独一个模块是为了别把这里撑爆。 */
-  if (await handleFileApi(url, request, response, { json, settingsStore })) return true
+  if (await handleFileApi(url, request, response, { json, settingsStore, workspaceLayouts: pluginHost.get('workspaceLayouts') })) return true
   /* 终端（三期）：spawn + 管道 + SSE，见 terminal-api.js。关面板不杀会话，历史保在这边。 */
   if (await handleTerminalApi({ url, request, response, json, readBody })) return true
   if (url.pathname === '/api/fs/list' && request.method === 'GET') {

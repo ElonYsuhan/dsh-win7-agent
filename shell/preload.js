@@ -204,6 +204,8 @@ contextBridge.exposeInMainWorld('shell', {
   pickFolder: () => ipcRenderer.invoke('shell:pick-folder'),
   openSettings: () => ipcRenderer.invoke('shell:open-settings'),
   openPath: (target) => ipcRenderer.invoke('shell:open-path', target),
+  fsCanOpenLocally: () => ipcRenderer.invoke('shell:fs-can-open-locally'),
+  fsWorkspaceAction: (action, target) => ipcRenderer.invoke('shell:fs-workspace-action', action, target),
   openExternal: (target) => ipcRenderer.invoke('shell:open-external', target),
   close: () => ipcRenderer.invoke('shell:close'),
   getUpdateInfo: () => ipcRenderer.invoke('shell:get-update-info'),

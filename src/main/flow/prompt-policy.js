@@ -22,6 +22,9 @@ function systemPrompt(settings, workspaceRoot) {
     'Workspace root: ' + workspace,
     'Paths passed to tools must be relative to the workspace root.'
   ]
+  if (workspaceRoot) {
+    lines.push('If publish_files is available in this turn, call it before your final reply to deliver the existing workspace files you produced for the user, including scripts and non-Office files. Pass workspace-relative paths only. Publish final deliverables, not temporary files, credentials, or files merely mentioned in the task. Report what was successfully published; do not invent file links or claim a failed publication succeeded.')
+  }
   if (disabledPlugins.length > 0) {
     lines.push('Disabled plugins: ' + disabledPlugins.join(', ') + '. Their tools are NOT available in this session. Never work around them with other tools (for example do not use shell commands to read files when file tools are disabled). If the task needs them, reply with ONE short sentence stating which capability is missing and that it can be re-enabled in Settings. Do NOT print tool-call syntax, scripts, or long explanations.')
   }

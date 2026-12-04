@@ -42,7 +42,14 @@ export interface AppDialogs {
 export interface FileEntry { readonly name: string; readonly path: string; readonly dir?: boolean }
 export interface FileRoot { readonly name?: string; readonly path: string }
 export interface FilePanel { openFile(path: string): void }
-export interface ShellBridge { pickFolder?(): Promise<string>; close?(): Promise<unknown>; openPath?(path: string): Promise<string>; openExternal?(url: string): Promise<unknown> }
+export interface ShellBridge {
+  pickFolder?(): Promise<string>
+  close?(): Promise<unknown>
+  openPath?(path: string): Promise<string>
+  openExternal?(url: string): Promise<unknown>
+  fsCanOpenLocally?(): Promise<boolean>
+  fsWorkspaceAction?(action: 'open' | 'folder', target: string): Promise<void>
+}
 export interface RendererEvent { readonly type?: string; readonly sessionId?: string; readonly [key: string]: unknown }
 export interface DshBridge {
   readonly isDesktop: boolean

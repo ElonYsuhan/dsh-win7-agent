@@ -1177,6 +1177,228 @@ const historyStarts = new Map()
 let historyToken = 0
 let historyJob = null
 
+const CHAT_DELIVERY_MAX_FILES = 12
+const CHAT_DELIVERY_MAX_LIVE_FILES = 36
+const CHAT_DELIVERY_MAX_LOOKUPS = 72
+const liveChatDeliveries = new Map()
+let liveChatDeliveryScope = null
+
+function chatDeliveryPath(value) {
+  if (typeof value !== 'string' || !value || value.length > 512 || /[\x00-\x1f\x7f:*?"<>|]/.test(value)) return null
+  const relative = value.replace(/\\/g, '/').replace(/^\.\//, '')
+  return relative.split('/').every(part => part && part !== '.' && part !== '..' && !/[. ]$/.test(part) &&
+    !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i.test(part)) ? relative : null
+}
+
+function officeDeliveryExtension(tool) {
+  if (tool === 'office_pptx_create') return 'pptx'
+  return /^mcp__documents__(docx|xlsx)_(?:create|edit)$/.exec(tool || '')?.[1] || ''
+}
+
+function isChatFileIdentity(value) {
+  return typeof value === 'string' && /^-?\d{1,24}:-?\d{1,24}:-?\d{1,24}$/.test(value)
+}
+
+function chatDeliveryPaths(tool, content) {
+  const ext = officeDeliveryExtension(tool)
+  if ((tool !== 'publish_files' && !ext) || typeof content !== 'string' || content.length > 8192) return []
+  let receipt
+  try { receipt = JSON.parse(content) } catch (error) { return [] }
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return []
+  const isFile = item => item && Number.isSafeInteger(item.bytes) && item.bytes >= 0
+  if (ext) {
+    const path = isFile(receipt) && chatDeliveryPath(receipt.path)
+    const hash = ext === 'pptx' ? receipt.sha256 : receipt.revision
+    return path && path.toLowerCase().endsWith('.' + ext) && typeof hash === 'string' && /^[\da-f]{64}$/i.test(hash) ? [{ path }] : []
+  }
+  if (receipt.type !== 'workspace-files' || receipt.version !== 1 || !isChatFileIdentity(receipt.rootIdentity) ||
+      !Array.isArray(receipt.files) || !receipt.files.length || receipt.files.length > CHAT_DELIVERY_MAX_FILES) return []
+  const files = receipt.files.map(item => {
+    const path = isFile(item) && chatDeliveryPath(item.path)
+    return path && isChatFileIdentity(item.fileIdentity) && { path, rootIdentity: receipt.rootIdentity, fileIdentity: item.fileIdentity }
+  })
+  return files.every(Boolean) ? files : []
+}
+
+// Only the current conversation's selected root counts, not any other root the file API serves.
+function chatDeliveryRoot(session) {
+  if (!session || session.knowledgeBaseId) return ''
+  if (session.scope === 'recent') return recentWorkspaceFor()
+  const project = (state.settings?.projects || []).find(item => item.id === session.projectId)
+  return project?.folders?.[0] || ''
+}
+
+function createChatDeliveryScope(session) {
+  const root = chatDeliveryRoot(session)
+  if (!root || typeof window.dsh?.fsFile !== 'function') return null
+  const sessionId = session.id
+  const token = historyToken
+  const windows = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(root)
+  const key = value => windows ? value.replace(/\\/g, '/').toLowerCase() : value
+  const prefix = key(root).replace(/\/+$/, '') + '/'
+  if (!windows && !prefix.startsWith('/')) return null
+  const current = () => token === historyToken && sessionId === state.currentSessionId &&
+    key(chatDeliveryRoot(currentSession())).replace(/\/+$/, '') + '/' === prefix
+  const checks = new Map()
+  let pending = Promise.resolve()
+  async function readMeta(absolute, relative) {
+    if (!current()) return null
+    await projectContextSwitch
+    if (!current()) return null
+    const meta = await window.dsh.fsFile(absolute)
+    if (!current() || typeof meta?.path !== 'string' || typeof meta.root !== 'string' || !meta.root ||
+        !Number.isSafeInteger(meta.size) || meta.size < 0 || !isChatFileIdentity(meta.rootIdentity) || !isChatFileIdentity(meta.fileIdentity)) return null
+    // The host reports canonical paths (e.g. a selected Windows junction can
+    // have a different canonical spelling). Match both the owning workspace's
+    // configured path and the exact relative suffix within its canonical root.
+    const owner = typeof meta.workspacePath === 'string' && meta.workspacePath ? meta.workspacePath : meta.root
+    if (key(owner).replace(/\/+$/, '') + '/' !== prefix) return null
+    const canonicalPrefix = key(meta.root).replace(/\/+$/, '') + '/'
+    const target = key(meta.path)
+    return target === canonicalPrefix + key(relative) ? meta : null
+  }
+  function verify(relative) {
+    const id = key(relative)
+    if (checks.has(id)) return checks.get(id)
+    if (checks.size >= CHAT_DELIVERY_MAX_LOOKUPS) return null
+    // Serialize the bounded metadata lookups. readMeta waits for the host's
+    // authorized roots to catch up after a session switch.
+    const absolute = (windows ? root.replace(/\\/g, '/') : root).replace(/\/+$/, '') + '/' + relative
+    const check = pending.then(() => readMeta(absolute, relative)).catch(() => null)
+    checks.set(id, check)
+    pending = check
+    return check
+  }
+  return { current, verify, key }
+}
+
+function chatDeliveryButton(scope, meta, label) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'chat-delivery-link'
+  button.textContent = label
+  button.setAttribute('aria-haspopup', 'menu')
+  button.addEventListener('click', () => {
+    if (scope.current()) window.filePanel?.openFileAction?.(meta.path, meta)
+  })
+  const showMenu = event => {
+    if (scope.current()) window.filePanel?.showFileMenu?.(event, meta.path, false, false, meta)
+  }
+  button.addEventListener('contextmenu', showMenu)
+  button.addEventListener('keydown', event => {
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) showMenu(event)
+  })
+  return button
+}
+
+function renderChatDeliveries(scope, files) {
+  if (!scope || !files?.length) return
+  const checks = files.map(file => ({ file, check: scope.verify(file.path) })).filter(item => item.check)
+  if (!checks.length) return
+  const group = document.createElement('div')
+  group.className = 'chat-deliverables'
+  group.hidden = true
+  renderHost().appendChild(group)
+  Promise.all(checks.map(item => item.check)).then(targets => {
+    if (scope.current()) targets.forEach((meta, index) => {
+      const { path, rootIdentity, fileIdentity } = checks[index].file
+      if (!meta || (fileIdentity && (fileIdentity !== meta.fileIdentity || rootIdentity !== meta.rootIdentity))) return
+      group.appendChild(chatDeliveryButton(scope, meta, path))
+    })
+    if (group.childNodes.length) group.hidden = false
+    else group.remove()
+  })
+}
+
+function linkInlineOfficeFiles(body, scope) {
+  if (!scope) return
+  let count = 0
+  for (const code of body.querySelectorAll('code')) {
+    if (code.closest('pre, a, button')) continue
+    const label = code.textContent
+    const path = chatDeliveryPath(label)
+    if (!path || !/\.(?:docx?|xlsx?|pptx?)$/i.test(path)) continue
+    if (count++ >= 6) break
+    scope.verify(path)?.then(meta => {
+      if (!meta || !scope.current() || !body.contains(code)) return
+      const button = chatDeliveryButton(scope, meta, '')
+      code.replaceWith(button)
+      // Preserve the original inline-code formatting and copy text.
+      button.appendChild(code)
+    })
+  }
+}
+
+function indexChatDeliveries(list, scope, start, end) {
+  const results = new Map()
+  const pending = new Map()
+  const turn = new Map()
+  if (!scope) return { results, seen: new Set() }
+  function flushTurn() {
+    for (const { index, file } of turn.values()) {
+      if (index < start || index >= end) continue
+      if (!results.has(index)) results.set(index, [])
+      results.get(index).push(file)
+    }
+  }
+  for (let index = 0; index < list.length; index += 1) {
+    const message = list[index]
+    if (message?.role === 'user') {
+      flushTurn()
+      turn.clear()
+    }
+    if (message?.role !== 'tool') {
+      pending.clear()
+      if (message?.role === 'assistant' && Array.isArray(message.tool_calls)) for (const call of message.tool_calls) {
+        if (call?.id && call.function?.name) pending.set(call.id, call.function.name)
+      }
+      continue
+    }
+    const tool = pending.get(message.tool_call_id)
+    if (!tool) continue
+    pending.delete(message.tool_call_id)
+    for (const file of chatDeliveryPaths(tool, message.content)) {
+      const id = scope.key(file.path)
+      // Prefer the publication's durable binding to legacy Office metadata.
+      if (!turn.has(id) || file.fileIdentity) turn.set(id, { index, file })
+    }
+  }
+  flushTurn()
+  return { results, seen: new Set(turn.keys()) }
+}
+
+function renderLiveChatDeliveries(session, seen = new Set()) {
+  liveChatDeliveryScope = { scope: createChatDeliveryScope(session), seen, sessionId: session?.id }
+  appendLiveChatDeliveries()
+}
+
+function appendLiveChatDeliveries() {
+  const { scope, sessionId, seen } = liveChatDeliveryScope
+  if (!scope) return
+  const fresh = Array.from(liveChatDeliveries.get(sessionId)?.values() || []).filter(file => {
+    const id = scope.key(file.path)
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+  renderChatDeliveries(scope, fresh)
+}
+
+function recordLiveChatDelivery(event) {
+  if (!event.sessionId || !event.id || event.outcome !== 'success') return
+  const sessionId = String(event.sessionId)
+  const files = chatDeliveryPaths(event.name, event.result)
+  if (!files.length || !findSessionById(sessionId)) return
+  const pending = liveChatDeliveries.get(sessionId) || new Map()
+  for (const file of files) {
+    if (pending.has(file.path) ? file.fileIdentity : pending.size < CHAT_DELIVERY_MAX_LIVE_FILES) pending.set(file.path, file)
+  }
+  liveChatDeliveries.set(sessionId, pending)
+  if (sessionId !== state.currentSessionId) return
+  if (liveChatDeliveryScope?.sessionId !== sessionId || !liveChatDeliveryScope.scope?.current()) renderLiveChatDeliveries(currentSession())
+  else appendLiveChatDeliveries()
+}
+
 /* 渲染上下文：把「画到第几条了」以及过程队列的状态收进一个对象，
    这样同一段逻辑既能同步画首屏，也能分片画历史（分片之间必须能续上状态）。 */
 /* afterMessage 是记录时的消息下界：运行中 messages 尚未收到 finished，
@@ -1232,15 +1454,21 @@ function createRenderContext(session, list, runningHere, staticProcessHtml, star
   const timeline = Boolean(session && Array.isArray(session.processTimeline))
   const toolNames = new Map()
   for (const message of list || []) for (const call of message.tool_calls || []) toolNames.set(call.id, call.function.name)
+  const first = start || 0
+  const last = typeof end === 'number' ? end : (list || []).length
+  const deliveryScope = createChatDeliveryScope(session)
+  const deliveries = indexChatDeliveries(list || [], deliveryScope, first, last)
   const ctx = {
     toolNames,
     publishedHtml: session && !session.knowledgeBaseId ? publishedHtmlByReply(list || []) : new Map(),
+    deliveryScope,
+    deliveries,
     session: session || null,
     list: list || [],
     runningHere: Boolean(runningHere),
     staticProcessHtml: staticProcessHtml || '',
-    start: start || 0,
-    end: typeof end === 'number' ? end : (list || []).length,
+    start: first,
+    end: last,
     timeline,
     remaining: timeline ? locateProcessTimeline(session.processTimeline, list || []) : null,
     processRendered: false,
@@ -1294,7 +1522,10 @@ function renderMessageContent(ctx, index) {
   const message = ctx.list[index]
   if (not(message)) return
   const toolName = message.name || ctx.toolNames.get(message.tool_call_id)
-  if (message.role === 'tool') renderToolCard(toolName, message.content)
+  if (message.role === 'tool') {
+    renderToolCard(toolName, message.content)
+    renderChatDeliveries(ctx.deliveryScope, ctx.deliveries.results.get(index))
+  }
   if (ctx.timeline) {
     while (ctx.remaining.length && ctx.remaining[0].beforeMessage === index) {
       const entry = ctx.remaining.shift()
@@ -1375,6 +1606,7 @@ function renderAssistantMessage(ctx, index, text) {
         label.textContent = '重新组织的回答（未执行工具）'
         body.parentNode.insertBefore(label, body)
       }
+      linkInlineOfficeFiles(body, ctx.deliveryScope)
       appendPublishedHtml(ctx, index, body)
     }
     return
@@ -1392,6 +1624,7 @@ function renderAssistantMessage(ctx, index, text) {
     element.className = 'gui-chat-text'
     setBubbleText(element, pendingText, true)
     body.appendChild(element)
+    linkInlineOfficeFiles(element, ctx.deliveryScope)
     pendingText = ''
   }
   for (let partIndex = 0; partIndex < message.content.length; partIndex += 1) {
@@ -1481,6 +1714,7 @@ function renderMessages(session) {
     renderTarget = null
   }
   messagesContent().appendChild(fragment)
+  renderLiveChatDeliveries(session, runningHere ? ctx.deliveries.seen : undefined)
   if (runningHere) {
     /* 之前的游离累积区已经同步进 processHtml，接着画就够，别再单独记一份 */
     dropProcessRecord(session.id)
@@ -3260,6 +3494,8 @@ function endAssistant(finalText) {
     ? (body.dataset.raw || '')
     : String(finalText)
   setBubbleText(body, value, true)
+  if (!liveChatDeliveryScope?.scope?.current()) renderLiveChatDeliveries(currentSession())
+  linkInlineOfficeFiles(body, liveChatDeliveryScope.scope)
   state.currentAssistant = null
 }
 
@@ -4049,6 +4285,7 @@ function settleRun(sessionId, event) {
   const targetId = sessionId || state.currentSessionId
   if (not(targetId)) return
   liveReplies.delete(targetId)
+  liveChatDeliveries.delete(targetId)
   /* finished 里带的是服务器手里的权威消息：断线期间丢掉的增量靠它一次补齐。
      注意别用空数组覆盖 —— 没有 messages 字段（比如 reset）就只摘运行标记。 */
   if (Array.isArray(event.messages)) updateSessionMessages(targetId, event.messages, event.memory,
@@ -4088,11 +4325,16 @@ async function handleEvent(event) {
   if (event.type.startsWith('tasks:')) { if (window.scheduledTasks) window.scheduledTasks.onEvent(event); return }
   if (event.type === 'plugin:client-event') { if (window.clientPlugins) window.clientPlugins.clientEvent(event.plugin, event.payload); return }
   if (event.type === 'connection') { if (window.agentUI) window.agentUI.connection(event.connected, event.message); if (event.connected && window.workflowChat) window.workflowChat.syncRuns().catch(error => setStatus(error.message)); return }
-  if (event.type === 'user') return
   const eventSessionId = event.sessionId ? String(event.sessionId) : ''
   const isCurrent = eventSessionId === '' || eventSessionId === state.currentSessionId
   const targetId = eventSessionId || state.currentSessionId
   if (event.type === 'approval') return handleChatApproval(targetId, event)
+  if (event.type === 'user') {
+    liveChatDeliveries.delete(targetId)
+    if (isCurrent) renderLiveChatDeliveries(currentSession())
+    return
+  }
+  if (event.type === 'tool:result') recordLiveChatDelivery(event)
   if (event.type === 'user:steer-deferred') {
     queueMessage(event.text, [], null, targetId)
     return

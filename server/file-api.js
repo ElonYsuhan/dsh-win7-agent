@@ -26,7 +26,6 @@ const { createHash } = require('crypto')
 const entryIdentity = entry => `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`
 const entryRevision = entry => `${entryIdentity(entry)}:${entry.size}:${entry.mtimeNs}:${entry.ctimeNs}`
 const { isInside, existingRealPath } = require('../src/main/agent/path-guard')
-
 const DOCUMENT_ORIGINAL_EXTS = new Set(['.docx', '.pptx', '.xlsx', '.pdf'])
 
 const not = (value) => value ? false : true
@@ -157,9 +156,10 @@ function workspaceRoots(settingsStore) {
   const seen = new Set()
   for (const folder of folders) {
     if (not(folder)) continue
-    let absolute = path.resolve(String(folder))
+    const workspacePath = path.resolve(String(folder))
+    let absolute
     try {
-      absolute = fs.realpathSync.native(absolute)
+      absolute = fs.realpathSync.native(workspacePath)
     } catch (error) {
       continue // 目录不存在 / 没权限，直接跳过，别把整个面板搞挂
     }
@@ -168,7 +168,7 @@ function workspaceRoots(settingsStore) {
     if (not(stat.isDirectory())) continue
     if (seen.has(absolute)) continue
     seen.add(absolute)
-    roots.push({ path: absolute, name: path.basename(absolute) || absolute })
+    roots.push({ path: absolute, name: path.basename(absolute) || absolute, workspacePath })
   }
   return roots
 }
@@ -353,10 +353,12 @@ async function describeFile(settingsStore, requested) {
   return {
     path: resolved.absolute,
     root: resolved.root.path,
+    workspacePath: resolved.root.workspacePath || resolved.root.path,
     name: path.basename(resolved.absolute),
     size,
     mtime: Number(stat.mtimeNs) / 1e6,
     rootIdentity: entryIdentity(rootStat),
+    fileIdentity: entryIdentity(stat),
     ...(DOCUMENT_ORIGINAL_EXTS.has(extensionOf(resolved.absolute)) ? { previewRevision: entryRevision(stat) } : {}),
     ext: extensionOf(resolved.absolute),
     kind: isText ? kind : (passthrough ? kind : 'binary'),
@@ -455,6 +457,31 @@ function readRawBody(request, limit) {
  * 处理 /api/fs/* —— 返回 true 表示已处理。
  * deps: { json, settingsStore }
  */
+function workspaceLayoutFile(settingsStore, target, extensions) {
+  checkAbsoluteFilePath(target)
+  const { absolute, root } = resolveInWorkspace(workspaceRoots(settingsStore), target)
+  if (!extensions.includes(extensionOf(absolute))) throw new Error('OFFICE_LAYOUT_FILE_TYPE')
+  return { path: absolute, root: root.path, relative: path.relative(root.path, absolute) }
+}
+
+async function workspaceLayout(settingsStore, layouts, target, pdf) {
+  if (!layouts) throw new Error('OFFICE_LAYOUT_UNAVAILABLE')
+  const source = workspaceLayoutFile(settingsStore, target, ['.docx', '.pptx'])
+  if (pdf === undefined) {
+    const value = await layouts.resolve(source)
+    if (value) {
+      const latest = workspaceLayoutFile(settingsStore, target, ['.docx', '.pptx'])
+      if (latest.path !== source.path || latest.root !== source.root) throw new Error('OFFICE_LAYOUT_WORKSPACE_CHANGED')
+    }
+    return value
+  }
+  if (typeof pdf !== 'string' || !pdf.trim() || pdf.length > 4096) throw new Error('OFFICE_LAYOUT_PDF_REQUIRED')
+  const pdfTarget = path.isAbsolute(pdf) ? pdf : path.resolve(path.dirname(source.path), pdf)
+  const companion = workspaceLayoutFile(settingsStore, pdfTarget, ['.pdf'])
+  if ((await fsp.stat(companion.path)).size > MAX_RAW_BYTES) throw new Error('OFFICE_LAYOUT_PDF_LIMIT')
+  return layouts.bind(source, companion)
+}
+
 async function handleFileApi(url, request, response, deps) {
   const json = deps.json
   const settingsStore = deps.settingsStore
@@ -503,7 +530,6 @@ async function handleFileApi(url, request, response, deps) {
     return true
   }
 
-  /* 原样吐字节：图片 <img>、PDF <iframe>、以及文本预览（走 Range 只取头部）都用它 */
   if (name === '/api/fs/document-preview' && request.method === 'GET') {
     const controller = new AbortController()
     const cancel = () => controller.abort()
@@ -521,13 +547,15 @@ async function handleFileApi(url, request, response, deps) {
     return true
   }
 
-  if (request.method === 'GET' && name === '/api/fs/office') {
+  if (request.method === 'GET' && (name === '/api/fs/office' || name === '/api/fs/native-target')) {
     const target = url.searchParams.get('path')
     try {
-      const result = await previewWorkspaceOffice(settingsStore, target, {
+      const result = name === '/api/fs/office'
+        ? await previewWorkspaceOffice(settingsStore, target, {
           slide: url.searchParams.has('slide') ? url.searchParams.get('slide') : undefined,
           revision: url.searchParams.has('revision') ? url.searchParams.get('revision') : undefined
         })
+        : await resolveWorkspaceAction(settingsStore, target, url.searchParams.get('action'))
       json(response, 200, result)
     } catch (error) {
       const message = String(error.message)
@@ -538,38 +566,70 @@ async function handleFileApi(url, request, response, deps) {
     return true
   }
 
+  if (name === '/api/fs/office-layout' && ['GET', 'POST'].includes(request.method)) {
+    try {
+      const body = request.method === 'POST' ? JSON.parse((await readRawBody(request, 32768)).toString('utf8')) : null
+      if (request.method === 'POST' && (typeof body?.pdf !== 'string' || body.confirmed !== true)) throw new Error('OFFICE_LAYOUT_CONFIRMATION_REQUIRED')
+      const value = await workspaceLayout(settingsStore, deps.workspaceLayouts,
+        body ? body.path : url.searchParams.get('path'), body ? body.pdf : undefined)
+      json(response, 200, value ? { name: path.basename(value.path), revision: value.revision } : null)
+    } catch (error) {
+      const code = String(error.message || '').split(':', 1)[0]
+      const known = /^(?:(?:OFFICE|WORKSPACE)_LAYOUT_[A-Z_]+|PATH_ESCAPE|BODY_TOO_LARGE)$/.test(code)
+      json(response, code === 'PATH_ESCAPE' ? 403 : ['BODY_TOO_LARGE', 'OFFICE_LAYOUT_PDF_LIMIT'].includes(code) ? 413 : 400,
+        { error: known ? code : 'OFFICE_LAYOUT_FAILED' })
+    }
+    return true
+  }
+
+  /* 原样吐字节：图片 <img>、PDF <iframe>、以及文本预览（走 Range 只取头部）都用它 */
   if (name === '/api/fs/raw' && (request.method === 'GET' || request.method === 'HEAD')) {
     const requested = url.searchParams.get('path')
     if (not(requested)) {
       json(response, 400, { error: 'PATH_REQUIRED' })
       return true
     }
-    let resolved = null
+    let resolved, layout, handle, stat
     try {
-      const roots = accessRoots(settingsStore)
-      resolved = resolveInWorkspace(roots, requested)
+      if (url.searchParams.has('layout')) {
+        layout = await workspaceLayout(settingsStore, deps.workspaceLayouts, requested)
+        if (!layout || layout.revision !== url.searchParams.get('layout')) throw new Error('OFFICE_LAYOUT_STALE')
+        resolved = { absolute: layout.path }
+      } else resolved = resolveInWorkspace(accessRoots(settingsStore), requested)
     } catch (error) {
-      json(response, 403, { error: String(error.message || 'PATH_ESCAPE') })
+      json(response, layout || url.searchParams.has('layout') ? 404 : 403,
+        { error: url.searchParams.has('layout') ? 'OFFICE_LAYOUT_STALE' : String(error.message || 'PATH_ESCAPE') })
       return true
     }
-    let stat = null
     try {
-      stat = await fsp.stat(resolved.absolute)
+      if (layout) {
+        handle = await fsp.open(resolved.absolute, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0))
+        const snapshot = await handle.stat({ bigint: true })
+        if (!snapshot.isFile() || layout.snapshot !== deps.workspaceLayouts.snapshot(snapshot)) throw new Error('OFFICE_LAYOUT_STALE')
+        stat = { size: Number(snapshot.size), isFile: () => true }
+      } else stat = await fsp.stat(resolved.absolute)
     } catch (error) {
-      json(response, 404, { error: 'FILE_NOT_FOUND' })
+      if (handle) await handle.close().catch(() => {})
+      json(response, 404, { error: layout ? 'OFFICE_LAYOUT_STALE' : 'FILE_NOT_FOUND' })
       return true
     }
-    if (stat.isDirectory()) {
-      json(response, 400, { error: 'IS_DIRECTORY' })
+    if (!stat.isFile()) {
+      json(response, 400, { error: 'NOT_A_REGULAR_FILE' })
       return true
     }
 
+    const download = url.searchParams.get('download') === '1'
     const headers = {
-      'content-type': mimeOf(resolved.absolute),
+      'content-type': download ? 'application/octet-stream' : mimeOf(resolved.absolute),
       'cache-control': 'no-store',
       'accept-ranges': 'bytes',
-      // inline：PDF 要让内置阅读器接管，不能触发下载
-      'content-disposition': 'inline; filename="' + encodeURIComponent(path.basename(resolved.absolute)) + '"'
+      'x-content-type-options': 'nosniff',
+      'content-disposition': (download ? 'attachment' : 'inline') + "; filename*=UTF-8''" +
+        encodeURIComponent(path.basename(resolved.absolute)).replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16))
+    }
+    if (layout && !download) {
+      headers['x-frame-options'] = 'SAMEORIGIN'
+      headers['content-security-policy'] = "frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
     }
     const range = parseRange(request.headers.range, stat.size)
     let start = 0
@@ -583,6 +643,7 @@ async function handleFileApi(url, request, response, deps) {
       headers['content-length'] = end - start + 1
     } else {
       if (stat.size > MAX_RAW_BYTES) {
+        if (handle) await handle.close().catch(() => {})
         json(response, 413, { error: 'FILE_TOO_LARGE_FOR_RAW: ' + stat.size })
         return true
       }
@@ -591,10 +652,12 @@ async function handleFileApi(url, request, response, deps) {
 
     response.writeHead(status, headers)
     if (request.method === 'HEAD') {
+      if (handle) await handle.close().catch(() => {})
       response.end()
       return true
     }
-    const stream = fs.createReadStream(resolved.absolute, { start, end })
+    const stream = handle ? handle.createReadStream({ start, end }) : fs.createReadStream(resolved.absolute, { start, end })
+    response.once('close', () => stream.destroy())
     stream.on('error', () => { try { response.destroy() } catch (error) {} })
     stream.pipe(response)
     return true
@@ -638,11 +701,32 @@ async function handleFileApi(url, request, response, deps) {
 }
 
 const MAX_OFFICE_BYTES = 8 * 1024 * 1024
+const NATIVE_OPEN_EXTS = new Set(['doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'odt', 'odp', 'ods', 'pdf',
+  'txt', 'md', 'markdown', 'csv', 'png', 'jpeg', 'jpg', 'gif', 'webp', 'mp3', 'wav', 'mp4', 'webm'])
 
 function checkAbsoluteFilePath(target) {
   if (typeof target !== 'string' || !path.isAbsolute(target) || target.length > 4096 || /[\u0000-\u001f]/.test(target)) {
     throw new Error('PATH_ESCAPE: 需要工作区内的绝对文件路径')
   }
+}
+
+async function resolveWorkspaceAction(settingsStore, requested, action) {
+  if (action !== 'open' && action !== 'folder') throw new Error('FS_ACTION_INVALID')
+  checkAbsoluteFilePath(requested)
+  const local = target => process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(target) && !target.slice(2).includes(':')
+  if (!local(requested)) throw new Error('PATH_ESCAPE: 原生操作仅支持本机路径')
+  const { absolute, root } = resolveInWorkspace(workspaceRoots(settingsStore), requested)
+  if (!local(absolute)) throw new Error('PATH_ESCAPE: 原生操作仅支持本机路径')
+  const info = await fsp.stat(absolute)
+  if (action === 'folder' && (info.isDirectory() || info.isFile())) {
+    const directory = existingRealPath(root.path, info.isDirectory() ? absolute : path.dirname(absolute))
+    if (!local(directory) || !(await fsp.stat(directory)).isDirectory()) throw new Error('FS_ACTION_INVALID')
+    return { path: directory }
+  }
+  if (action !== 'open' || !info.isFile() || !NATIVE_OPEN_EXTS.has(extensionOf(absolute).slice(1))) {
+    throw new Error('FS_NATIVE_OPEN_UNSUPPORTED: 此文件类型不允许用系统程序打开')
+  }
+  return { path: absolute }
 }
 
 function documentOriginalError(error) {
@@ -854,10 +938,12 @@ module.exports = {
   resolveInWorkspace,
   describeTree,
   describeFile,
+  workspaceLayout,
+  previewWorkspaceOffice,
   readDocumentOriginal,
   readPublishedHtml,
   documentOriginalError,
-  previewWorkspaceOffice,
+  resolveWorkspaceAction,
   readWorkspaceFile,
   writeWorkspaceFile,
   readTree,

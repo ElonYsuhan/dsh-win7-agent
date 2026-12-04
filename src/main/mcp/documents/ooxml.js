@@ -37,11 +37,13 @@ function createWord(args) {
   let cells=0
   for(const table of args.tables||[]) {
     if(!table.length) throw new Error('EMPTY_WORD_TABLE')
-    body+='<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
-    body+=table.map(row=>{if(!row.length)throw new Error('EMPTY_WORD_TABLE_ROW');cells+=row.length;if(cells>10000)throw new Error('WORD_TABLE_LIMIT');return '<w:tr>'+row.map(value=>'<w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">'+esc(value)+'</w:t></w:r></w:p></w:tc>').join('')+'</w:tr>'}).join('')+'</w:tbl>'
+    let columns=0
+    const rows=table.map(row=>{if(!row.length)throw new Error('EMPTY_WORD_TABLE_ROW');cells+=row.length;if(cells>10000)throw new Error('WORD_TABLE_LIMIT');columns=Math.max(columns,row.length);return '<w:tr>'+row.map(value=>'<w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">'+esc(value)+'</w:t></w:r></w:p></w:tc>').join('')+'</w:tr>'}).join('')
+    const width=Math.max(1,Math.floor(9026/columns))
+    body+='<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid>'+('<w:gridCol w:w="'+width+'"/>').repeat(columns)+'</w:tblGrid>'+rows+'</w:tbl>'
   }
   const files=parts('wordprocessingml.document','word/document.xml')
-  files.set('word/document.xml',xml('<w:document xmlns:w="'+W+'"><w:body>'+body+'<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'))
+  files.set('word/document.xml',xml('<w:document xmlns:w="'+W+'"><w:body>'+body+'<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>'))
   return files
 }
 function editWord(files,args) {

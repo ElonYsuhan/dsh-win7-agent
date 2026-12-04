@@ -28,6 +28,7 @@
   const EXPLORER_WIDTH_KEY = 'dsh-panel-explorer-width'
   const FILES_KEY = 'dsh-panel-session-files'
   const SESSION_KEY = 'dsh-current-session'
+  const ORIGINAL_DOCUMENT_LABELS = { '.docx': 'Word', '.pptx': 'PPT', '.xlsx': 'Excel', '.pdf': 'PDF' }
 
   /** 超过这个大小的文件不给编辑（下载式的大文件，编辑没有意义还得整块进内存） */
   const MAX_EDIT_BYTES = 5 * 1024 * 1024
@@ -913,8 +914,6 @@
 
   let projectPanelOpen = localStorage.getItem(OPEN_KEY) === '1'
 
-  const ORIGINAL_DOCUMENT_LABELS = { '.docx': 'Word', '.pptx': 'PPT', '.xlsx': 'Excel', '.pdf': 'PDF' }
-
   function setContext(value) {
     const context = value || {}
     const key = JSON.stringify([context.scope, context.projectId || '', context.projectName || '', context.scope === 'recent' ? context.sessionId || '' : '', context.folders || [], context.workspacePath || ''])
@@ -932,6 +931,9 @@
     }
     panel.contextKey = key
     panel.contextRevision += 1
+    closeFileMenu(false)
+    previewRequest += 1
+    filePick += 1
     closeOriginalPreview()
     panel.roots = []
     panel.children = {}
@@ -1086,6 +1088,10 @@
     row.setAttribute('data-dir', kind === 'dir' ? '1' : '0')
     row.style.paddingLeft = (6 + (extra && extra.depth ? extra.depth * 12 : 0)) + 'px'
     row.title = path
+    row.addEventListener('contextmenu', event => showFileMenu(event, path, kind === 'dir'))
+    row.addEventListener('keydown', event => {
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) showFileMenu(event, path, kind === 'dir')
+    })
 
     const caret = document.createElement('span')
     caret.className = 'tree-caret'
@@ -1489,6 +1495,7 @@
     return box
   }
 
+  let workspaceMenu = null
   let previewRequest = 0
   let originalPreview = null
   function closeOriginalPreview() {
@@ -1498,21 +1505,187 @@
   window.addEventListener('pagehide', closeOriginalPreview)
   let filePick = 0
 
-  function documentToolbar(meta) {
-    const bar = previewBar(meta, false)
-    const action = (label, icon) => {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.className = 'icon-button small-icon'
-      button.title = label
-      button.setAttribute('aria-label', label)
-      button.innerHTML = window.renderIcon(icon)
-      bar.append(button)
-      return button
+  function closeFileMenu(restoreFocus) {
+    if (!workspaceMenu) return
+    const { node, opener, cleanup } = workspaceMenu
+    workspaceMenu = null
+    cleanup()
+    node.remove()
+    if (opener?.getAttribute('aria-haspopup') === 'menu') opener.setAttribute('aria-expanded', 'false')
+    if (restoreFocus && opener?.isConnected) opener.focus()
+  }
+
+  function nativeAvailable() {
+    const api = dsh()
+    if (typeof api?.fsWorkspaceAction !== 'function') return Promise.resolve(false)
+    return Promise.resolve().then(() => typeof api.fsCanOpenLocally !== 'function' || api.fsCanOpenLocally()).catch(() => false)
+  }
+
+  function assertFileIdentity(meta, expected) {
+    if (expected && (meta.path !== expected.path || meta.rootIdentity !== expected.rootIdentity || meta.fileIdentity !== expected.fileIdentity)) {
+      throw Error('交付文件或工作区已更换，请从资源树选择当前文件。')
     }
-    const directoryToggle = action('预览目录', 'panel')
-    directoryToggle.hidden = true
-    action('刷新预览', 'refresh').addEventListener('click', renderPreview)
+  }
+
+  async function fileCommand(action, target, expected) {
+    const revision = panel.contextRevision
+    const current = () => revision === panel.contextRevision
+    try {
+      const api = dsh()
+      if ((action === 'open' || action === 'folder') && !(await nativeAvailable())) {
+        throw Error('当前连接不能打开本机文件或目录。')
+      }
+      if (!current()) return
+      if (expected) assertFileIdentity(await api.fsFile(target), expected)
+      if (!current()) return
+      if (action === 'open' || action === 'folder') {
+        const result = await api.fsWorkspaceAction(action, target)
+        if (typeof result === 'string' && result) throw Error(result)
+      } else if (action === 'copy') {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(target)
+        else {
+          const input = document.createElement('textarea')
+          input.value = target
+          input.className = 'file-copy-buffer'
+          document.body.append(input)
+          input.select()
+          try { if (!document.execCommand('copy')) throw Error('无法复制路径，请在地址栏中选中后复制。') }
+          finally { input.remove() }
+        }
+      } else if (action === 'download') {
+        const href = api.fsDownloadUrl(target)
+        const link = document.createElement('a')
+        link.href = href
+        link.download = baseOf(target)
+        document.body.append(link)
+        link.click()
+        link.remove()
+      }
+    } catch (error) {
+      window.appDialogs?.alert('文件操作失败：' + String(error.message || error))
+    }
+  }
+
+  function showFileMenu(event, target, isDirectory = false, fromButton = false, expected) {
+    if (!target) return
+    event.preventDefault()
+    event.stopPropagation()
+    closeFileMenu(false)
+    const opener = event.currentTarget
+    const anchor = opener?.getBoundingClientRect?.()
+    const keyboard = event.type === 'keydown' || (event.clientX === 0 && event.clientY === 0)
+    const menu = document.createElement('div')
+    menu.className = 'context-menu workspace-file-menu'
+    menu.setAttribute('role', 'menu')
+    menu.setAttribute('aria-label', isDirectory ? '目录操作' : '文件操作')
+    const add = (label, run, hidden = false) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.tabIndex = -1
+      btn.textContent = label
+      btn.setAttribute('role', 'menuitem')
+      btn.hidden = hidden
+      btn.addEventListener('click', () => { closeFileMenu(true); run() })
+      menu.append(btn)
+      return btn
+    }
+    if (isDirectory) add(panel.expanded[target] ? '折叠目录' : '展开目录', () => toggleDir(target))
+    else add('在右侧预览', () => openFileAction(target, expected))
+    const open = isDirectory ? null : add('用系统程序打开', () => fileCommand('open', target, expected), true)
+    const folder = add(isDirectory ? '打开本机目录' : '打开所在目录', () => fileCommand('folder', target, expected), true)
+    add('复制路径', () => fileCommand('copy', target, expected))
+    if (!isDirectory && typeof dsh()?.fsDownloadUrl === 'function') add('下载原文件', () => fileCommand('download', target, expected))
+    document.body.append(menu)
+    const position = () => {
+      const x = fromButton && anchor ? anchor.right - menu.offsetWidth : keyboard && anchor ? anchor.left : event.clientX
+      const y = (keyboard || fromButton) && anchor ? anchor.bottom + 3 : event.clientY
+      menu.style.left = Math.max(4, Math.min(x || 0, window.innerWidth - menu.offsetWidth - 4)) + 'px'
+      menu.style.top = Math.max(4, Math.min(y || 0, window.innerHeight - menu.offsetHeight - 4)) + 'px'
+    }
+    const outside = ev => { if (!menu.contains(ev.target)) closeFileMenu(false) }
+    const resized = () => closeFileMenu(false)
+    workspaceMenu = { node: menu, opener, cleanup: () => {
+      document.removeEventListener('pointerdown', outside)
+      window.removeEventListener('resize', resized)
+    } }
+    if (opener?.getAttribute('aria-haspopup') === 'menu') opener.setAttribute('aria-expanded', 'true')
+    document.addEventListener('pointerdown', outside)
+    window.addEventListener('resize', resized)
+    const visible = () => Array.from(menu.querySelectorAll('button:not([hidden])'))
+    menu.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' || ev.key === 'Tab') {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation() }
+        closeFileMenu(true)
+        return
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(ev.key)) return
+      ev.preventDefault()
+      const buttons = visible()
+      const at = buttons.indexOf(document.activeElement)
+      const next = ev.key === 'Home' ? 0 : ev.key === 'End' ? buttons.length - 1
+        : (at + (ev.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
+      buttons[next]?.focus()
+    })
+    position()
+    visible()[0]?.focus()
+    nativeAvailable().then(enabled => {
+      if (!enabled || workspaceMenu?.node !== menu) return
+      if (open) open.hidden = false
+      folder.hidden = false
+      position()
+    })
+  }
+
+  async function openFileAction(target, expected) {
+    const request = ++filePick
+    const revision = panel.contextRevision
+    const session = panel.sessionId
+    try {
+      const meta = await dsh().fsFile(target)
+      if (request !== filePick || revision !== panel.contextRevision || session !== panel.sessionId) return
+      assertFileIdentity(meta, expected)
+      setOpen(true)
+      await openFile(meta.path, { kind: meta.kind, expected })
+    } catch (error) {
+      if (request === filePick && revision === panel.contextRevision && session === panel.sessionId) {
+        window.appDialogs?.alert(expected ? '无法打开交付文件。文件或工作区可能已被更换。' : '无法打开文件。文件可能已删除，或不在当前工作区。')
+      }
+    }
+  }
+
+  function fileToolbar(meta, target, showDirectoryToggle) {
+    const bar = document.createElement('div')
+    bar.className = 'workspace-file-bar'
+    bar.setAttribute('role', 'toolbar')
+    bar.setAttribute('aria-label', '当前文件操作')
+    const directory = document.createElement('span')
+    directory.className = 'workspace-file-directory'
+    const full = meta.path || target
+    const parent = full.slice(0, Math.max(full.lastIndexOf('/'), full.lastIndexOf('\\')) + 1)
+    directory.textContent = parent || meta.root || full
+    directory.title = '所在目录：' + directory.textContent
+    directory.setAttribute('aria-label', directory.title)
+    bar.append(directory)
+    const action = (label, icon, run, hidden = false) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'workspace-file-action'
+      btn.innerHTML = window.renderIcon(icon)
+      btn.title = label
+      btn.setAttribute('aria-label', label)
+      btn.hidden = hidden
+      if (run) btn.addEventListener('click', run)
+      bar.append(btn)
+      return btn
+    }
+    const directoryToggle = showDirectoryToggle ? action('预览目录', 'panel', null, true) : null
+    action('刷新预览', 'refresh', () => renderPreview())
+    const open = action('用系统程序打开', 'external', () => fileCommand('open', target), true)
+    const folder = action('打开所在目录', 'folder-open', () => fileCommand('folder', target), true)
+    const more = action('更多文件操作', 'more', ev => showFileMenu(ev, target, false, true))
+    more.setAttribute('aria-haspopup', 'menu')
+    more.setAttribute('aria-expanded', 'false')
+    nativeAvailable().then(enabled => { open.hidden = folder.hidden = !enabled })
     return { bar, directoryToggle }
   }
 
@@ -1548,7 +1721,7 @@
         const reason = /FILE_CHANGED|WORKSPACE_NOT_SET|PATH_ESCAPE/.test(message) ? '文件或工作区已变更，请刷新。'
           : /FILE_TOO_LARGE|OFFICE_PREVIEW_LIMIT/.test(message) ? '文件超出原件预览上限。'
             : '文件损坏、格式不受支持，或预览器未能完成渲染。'
-        host.appendChild(card(`未能渲染 ${label} 原件`, 'warning', [reason]))
+        host.appendChild(card(`未能渲染 ${label} 原件`, 'warning', [reason, '可用上方菜单下载原件，或使用本机程序打开。']))
       },
       onUnavailable() { if (current() && panel.open) renderPreview() },
     })
@@ -1605,6 +1778,11 @@
       return
     }
 
+    try { assertFileIdentity(meta, tab?.expected) }
+    catch (_) {
+      host.appendChild(card('交付文件已变更', 'warning', ['文件或工作区与交付时不一致。请从文件树重新打开当前版本。']))
+      return
+    }
     const kind = String(meta.kind || 'text')
     const ext = String(meta.ext || extOf(name))
     kindCache[target] = kind
@@ -1612,16 +1790,16 @@
     const documentExt = ext.toLowerCase()
     const format = documentExt.slice(1)
     const labelForOriginal = Object.hasOwn(ORIGINAL_DOCUMENT_LABELS, documentExt) ? ORIGINAL_DOCUMENT_LABELS[documentExt] : ''
+    const { bar, directoryToggle } = fileToolbar(meta, target, Boolean(labelForOriginal))
+    if (labelForOriginal) host.classList.add('is-document')
+    host.appendChild(bar)
 
     const officeFallback = kind === 'office' && (format === 'docx' || format === 'pptx')
     if (labelForOriginal) {
-      const { bar, directoryToggle } = documentToolbar(meta)
-      host.classList.add('is-document')
-      host.appendChild(bar)
       if (renderDocumentOriginal(host, target, meta, format, labelForOriginal, current, directoryToggle)) return
       if (officeFallback) host.append(placeholder(`${labelForOriginal} 原件预览未启用，以下是图文预览。`))
       else if (format === 'pdf') host.append(placeholder('PDF 原件预览插件未启用，以下使用浏览器预览。'))
-      else host.append(placeholder('Excel 原件预览未启用。'))
+      else host.append(placeholder('Excel 原件预览未启用，可下载或用本机程序打开。'))
     }
     if (officeFallback && typeof dsh().fsOfficePreview === 'function') {
       const loading = placeholder('正在读取 Office 文件…')
@@ -1650,7 +1828,7 @@
           else if (/\b(?:ENOENT|PATH_ESCAPE|WORKSPACE_NOT_SET)\b/.test(message)) reason = '文件已移动，或不在当前工作区。'
           else if (/\b(?:EBUSY|EPERM|EACCES)\b/.test(message)) reason = '暂时无法读取文件，请检查它是否被占用或当前服务是否有读取权限。'
           else if (/OFFICE_PREVIEW_(?:INVALID|UNSUPPORTED)/.test(message)) reason = '未能解析 Office 文件结构。文件可能损坏、已加密，或使用了不支持的格式。'
-          host.appendChild(card('无法内嵌预览', 'warning', [reason]))
+          host.appendChild(card('无法内嵌预览', 'warning', [reason, '可用上方菜单下载原件，或在本机用 Office 打开。']))
         }
       }
       return
@@ -1905,19 +2083,7 @@
       const tabNode = target.closest('.panel-tab')
       if (tabNode && tabNode.closest('#panelTabs')) {
         const path = tabNode.getAttribute('data-path')
-        if (path && path !== panel.active) {
-          const previous = panel.active
-          panel.active = path
-          /* 目标是别的文件时先把上一个的改动写掉（写的时候 panel.active 已经变了，
-             保存逻辑只认 panel.editor.path，不受影响） */
-          releaseEditorIfLeaving(previous).then(() => {
-            if (panel.active !== path) return
-            renderTabs()
-            renderTree()
-            renderPreview()
-          })
-          renderTabs()
-        }
+        if (path && path !== panel.active) openFile(path, { selectExisting: true })
         return
       }
       const row = target.closest('.tree-row')
@@ -2926,6 +3092,8 @@
     close: () => setOpen(false),
     isOpen: () => panel.open,
     openFile: openFile,
+    openFileAction,
+    showFileMenu,
     refresh: () => loadRoots(),
     /* 纯函数，方便冒烟直接单测 */
     decodeBytes: decodeBytes,

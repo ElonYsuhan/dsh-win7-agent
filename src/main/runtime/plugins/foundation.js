@@ -30,6 +30,7 @@ function foundation(options) {
         })
       }
     },
+    require('./workspace-delivery'),
     { name: 'core/context', apply(ctx) { ctx.provide('context', require('../../agent/context-compressor')) } },
     {
       name: 'core/skills',

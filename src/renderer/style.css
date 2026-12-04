@@ -4532,6 +4532,72 @@ body.resizing iframe {
   scrollbar-width: thin;
 }
 
+.workspace-file-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 3px 8px 3px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.workspace-file-directory {
+  flex: 1;
+  min-width: 0;
+  margin-right: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+}
+
+.workspace-file-action {
+  display: grid;
+  place-items: center;
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text);
+  background: transparent;
+  cursor: pointer;
+}
+
+.workspace-file-action svg { width: 15px; height: 15px; }
+.workspace-file-action:hover,
+.workspace-file-menu button:focus-visible { background: var(--hover-soft); }
+.workspace-file-action[aria-pressed="true"] { background: var(--hover-bg); box-shadow: inset 0 0 0 1px var(--hover-border); }
+.workspace-file-action:focus-visible,
+.chat-delivery-link:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.workspace-file-menu { max-width: calc(100vw - 8px); }
+.workspace-file-action[hidden],
+.workspace-file-menu button[hidden] { display: none; }
+.file-copy-buffer { position: fixed; left: -9999px; }
+.chat-deliverables { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 6px; }
+.chat-delivery-link {
+  max-width: 100%;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--hover-soft);
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.chat-delivery-link:hover { background: var(--panel-2); }
+
 /* ---- 编辑器（四期：编辑 + 实时保存）----
    预览区顶上一小条工具条 + 撑满的 textarea。
    注意 .panel-preview 平时是 overflow:auto 的普通块（预览内容自己滚），
@@ -4960,8 +5026,20 @@ body.resizing-term .terminal-resize {
 .panel-preview.is-fit {
   overflow: hidden;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
+}
+
+.panel-preview.is-fit > .preview-pdf {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.panel-preview.is-fit > .document-preview-frame {
+  display: block;
+  width: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  border: 0;
 }
 
 .panel-preview.is-document.is-fit {

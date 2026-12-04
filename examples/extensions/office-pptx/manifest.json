@@ -1,0 +1,12 @@
+{
+  "formatVersion": 1,
+  "publisher": "agent",
+  "name": "office-pptx",
+  "displayName": "本地 PowerPoint 生成",
+  "description": "使用固定版式在工作区另存可编辑的 PowerPoint 演示文稿，无需 Office 或网络。",
+  "version": "1.0.0",
+  "type": "plugin",
+  "engines": { "extensionApi": 1, "node": "16", "electron": "22", "chromium": "108" },
+  "targets": ["any"],
+  "entry": "index.cjs"
+}

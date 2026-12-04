@@ -10,4 +10,6 @@ export interface ShellBridge {
   openPath(path: string): Promise<string>
   openExternal(url: string): Promise<unknown>
   close(): Promise<unknown>
+  fsCanOpenLocally(): Promise<boolean>
+  fsWorkspaceAction(action: 'open' | 'folder', target: string): Promise<void>
 }

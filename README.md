@@ -190,11 +190,15 @@ Windows 手工安装在点击“安装”后、卸载或覆盖旧版前，按目
 
 Skill 是操作指引，MCP 是工具协议，插件提供运行时能力，三者职责不同。离线扩展统一采用 formatVersion 1 清单：`.skill.pgk`、`.mcp.pgk`、`.plugin.pgk`，兼容旧 `.agentpkg`；安装与启用分离。
 
-Word `.docx`、PowerPoint `.pptx` 和 Excel `.xlsx` 的原件预览由独立的 Office 原件预览插件提供，不预装。用 `node scripts/pack-office-preview.js <ooxml-0.91.0.tgz> <office-preview.plugin.pgk>` 校验固定版本的离线浏览器资源并生成插件包，在能力中心安装并启用后，可从文件树打开。目录可跳到页面、幻灯片或工作表，并可调整宽度。PPT 缩略图居中并随目录栏宽等比缩放。Word、PPT、Excel 和 PDF 原件预览统一用刷新旁的目录图标展开或收起，展开时图标高亮。禁用插件后，Word 和 PowerPoint 仍可用图文预览。原件读取上限为 8 MiB；不会联网转码或启动 Office。插件不包含独立 PDF 查看器。信任边界及验收状态见[扩展包规范](docs/EXTENSION-PACKAGES.md)。
+本地 PPTX 试点不是预装功能。开发者可运行 `node scripts/pack-office-pptx.js office-pptx.plugin.pgk`，在能力中心安装并启用，再让 Agent 从文字或大纲生成 1–8 页固定版式的可编辑 PPTX。插件在宿主进程中以可信代码运行，并非权限沙箱；只安装信任来源的包。生成不需要 Office 或联网，不支持既有演示编辑、自定义模板或批量出件。Word 继续使用内置文档 MCP。闭环回归：`npm run check:node16 -- office-pilot-smoke`。
+
+Agent 登记完成的工作区文件后，聊天会显示可点击的交付入口。点击在右侧预览；预览顶部显示文件目录，聊天入口和资源树均提供右键菜单。本地桌面可用系统程序打开支持的文件类型或所在目录；浏览器和远程连接不会打开访问者的本机目录。
+
+Word `.docx`、PowerPoint `.pptx` 和 Excel `.xlsx` 的原件预览由独立的 Office 原件预览插件提供，不预装。用 `node scripts/pack-office-preview.js <ooxml-0.91.0.tgz> <office-preview.plugin.pgk>` 校验固定版本的离线浏览器资源并生成插件包，在能力中心安装并启用后，可从文件树或交付链接打开。目录可跳到页面、幻灯片或工作表，并可调整宽度。PPT 缩略图居中并随目录栏宽等比缩放。Word、PPT、Excel 和 PDF 原件预览统一用刷新旁的目录图标展开或收起，展开时图标高亮。禁用插件后，Word 和 PowerPoint 仍可用图文预览。原件读取上限为 8 MiB；不会联网转码或启动 Office。插件不包含独立 PDF 查看器。信任边界及验收状态见[扩展包规范](docs/EXTENSION-PACKAGES.md)。
 
 独立的 `agent.pdf-preview` 插件在同一右栏连续滚动显示 PDF 原件。有书签时显示目标页缩略图和书签名称，无书签时用页面缩略图按页定位。缩略图随栏宽等比缩放，目录独立滚动并随应用切换深浅主题；可拖动或用键盘调宽。用 `node scripts/pack-pdf-preview.js <pdfjs-dist-6.5.438.tgz> <pdf-preview.plugin.pgk>` 从固定离线归档构建，在能力中心安装并启用；不会替换 Office 插件。上限为 8 MiB、3,000 页，异常页面尺寸还受总滚动高度限制；不提供密码输入、交互表单或文档脚本。停用插件后自动回退到浏览器的 PDF 阅读器，不提供手动切换按钮。
 
-未启用原件插件时，`.docx` 和 `.pptx` 会自动回退到图文预览，不还原原版布局。预览栏不提供手动切换图文或关联版式的入口。PDF 的浏览器预览依赖应用或浏览器的 PDF 阅读能力。旧 `.doc` / `.ppt`、损坏或超限文件，暂不支持原件预览。专项回归：`npm run check:node16 -- office-preview-smoke`。
+未启用原件插件时，`.docx` 和 `.pptx` 会自动回退到图文预览，不还原原版布局。预览栏不提供手动切换图文或关联版式的入口。PDF 的浏览器预览依赖应用或浏览器的 PDF 阅读能力。旧 `.doc` / `.ppt`、损坏或超限文件，可改用系统打开或下载（取决于连接）。专项回归：`npm run check:node16 -- office-preview-smoke workspace-file-actions-smoke`。
 
 ## 文档与协作
 

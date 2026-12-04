@@ -31,6 +31,12 @@ Macro-enabled files (`.docm` `.dotm` `.xlsm` `.xltm` `.pptm` `.ppsm` `.potm`) ca
 
 When the user asks to **generate / create / produce** a new document, spreadsheet, or presentation, produce a local Office/WPS-type file and route by file type.
 
+### Offline creation from text or an outline
+
+For a new basic `.docx` with headings, paragraphs and tables, prefer `mcp__documents__docx_create` when it is available in the current session. For a new `.pptx` of 1–8 slides with editable text and a fixed cover/content layout, prefer `office_pptx_create` when the local PPTX extension is enabled and the tool is available in the current session. These routes take structured content, not attachment paths; they take precedence over the routes below for these requests.
+
+If the requested format or layout cannot be produced by the available tools, say what is missing. Do not treat Skill instructions as proof of an installed runtime, run an unverified `slidep` or shell workflow, or send local material to a cloud service without permission. Report a created file only after the tool confirms its output path.
+
 ### Format classification (prerequisite step)
 
 When the output the user requests is essentially structured textual content — such as speech scripts, talking points, copywriting, summaries, reports, or meeting minutes — always classify it as a doc first, then apply the local DOCX creation path.

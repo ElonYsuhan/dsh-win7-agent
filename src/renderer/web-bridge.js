@@ -178,6 +178,7 @@
       (target ? '&path=' + encodeURIComponent(target) : '')),
     fsFile: (target) => request('GET', '/api/fs/file?path=' + encodeURIComponent(target)),
     fsRawUrl: (target) => '/api/fs/raw?path=' + encodeURIComponent(target),
+    fsDownloadUrl: (target) => '/api/fs/raw?download=1&path=' + encodeURIComponent(target),
     fsPreviewUrl: (target) => Promise.resolve('/api/fs/raw?path=' + encodeURIComponent(target)),
     fsOfficePreview: (target, options) => {
       const query = new URLSearchParams({ path: target })
@@ -209,6 +210,17 @@
       } finally { documentPreviewReads.delete(token) }
     },
     cancelPublishedHtml: token => documentPreviewReads.get(token)?.abort(),
+    fsOfficeLayout: target => request('GET', '/api/fs/office-layout?' + new URLSearchParams({ path: target })),
+    fsLinkOfficeLayout: (target, pdf) => request('POST', '/api/fs/office-layout', { path: target, pdf, confirmed: true }),
+    fsOfficeLayoutUrl: (target, revision, download = false) => '/api/fs/raw?' + new URLSearchParams({ path: target, layout: revision, ...(download ? { download: '1' } : {}) }),
+    fsCanOpenLocally: async () => {
+      if (!nativeShell || typeof nativeShell.fsCanOpenLocally !== 'function' || typeof nativeShell.fsWorkspaceAction !== 'function') return false
+      try { return (await nativeShell.fsCanOpenLocally()) === true } catch (_) { return false }
+    },
+    fsWorkspaceAction: async (action, target) => {
+      if (!nativeShell || typeof nativeShell.fsWorkspaceAction !== 'function') throw new Error('NO_NATIVE_OPENER')
+      return nativeShell.fsWorkspaceAction(action, target)
+    },
     /* 编辑保存：data 是 base64（字节由渲染层的 encodeText 按原编码产出），
        expectedMtime 不匹配 → 409 MTIME_CONFLICT。与 preload.js 签名一致。 */
     fsWrite: (target, data, expectedMtime) => request('POST', '/api/fs/write', { path: target, data, expectedMtime }),

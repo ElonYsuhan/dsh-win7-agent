@@ -564,6 +564,37 @@ licensedHandle('fs:cancel-word-original', (_event, token) => {
   documentPreviewReads.get(token)?.abort()
 })
 
+licensedHandle('fs:office-layout', async (_event, target) => {
+  const layout = await fileApi().workspaceLayout(settings, pluginHost.get('workspaceLayouts'), target)
+  return layout ? { name: path.basename(layout.path), revision: layout.revision } : null
+})
+
+licensedHandle('fs:link-office-layout', async (_event, target, pdf) => {
+  if (typeof pdf !== 'string') throw new Error('OFFICE_LAYOUT_PDF_REQUIRED')
+  await fileApi().workspaceLayout(settings, pluginHost.get('workspaceLayouts'), target, pdf)
+})
+
+licensedHandle('fs:open-office-layout', async (event, target, revision) => {
+  const layouts = pluginHost.get('workspaceLayouts')
+  const layout = await fileApi().workspaceLayout(settings, layouts, target)
+  assertSender(event, [mainWindow], ipcFiles)
+  if (!layout || revision !== layout.revision || fs.realpathSync.native(layout.path) !== layout.path ||
+      layouts.snapshot(fs.statSync(layout.path, { bigint: true })) !== layout.snapshot) throw new Error('OFFICE_LAYOUT_STALE')
+  const error = await shell.openPath(layout.path)
+  if (error) throw new Error(error)
+})
+
+licensedHandle('fs:workspace-action', async (event, action, target) => {
+  const { path: resolved } = await fileApi().resolveWorkspaceAction(settings, target, action)
+  assertSender(event, [mainWindow], ipcFiles)
+  const stat = fs.lstatSync(resolved)
+  if (action === 'open' ? !stat.isFile() : !stat.isDirectory()) throw new Error('FS_NATIVE_TARGET_CHANGED')
+  const canonical = fs.realpathSync.native(resolved)
+  if (canonical !== resolved) throw new Error('FS_NATIVE_TARGET_CHANGED')
+  const error = await shell.openPath(canonical)
+  if (error) throw new Error(error)
+})
+
 /* IPC 这条没有 <img src> 能直接用的地址，所以把字节包成 data URL 交回去 */
 const FS_PREVIEW_MAX_BYTES = 32 * 1024 * 1024
 

@@ -2,6 +2,7 @@
 
 const path = require('path')
 const fs = require('fs')
+const http = require('http')
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, systemPreferences, nativeTheme, Tray, nativeImage } = require('electron')
 const { assertSender, trustedSender, attachWebSecurity } = require('./ipc-security')
 const integrity = fs.existsSync(path.join(__dirname, 'source-loader.js')) ? require('./source-loader') : null
@@ -862,6 +863,77 @@ secureHandle('shell:open-settings', () => {
   createSettingsWindow()
   return { ok: true }
 })
+// 工作区原生操作只认已经就绪的本地服务，不沿用通用 open-path 的 IPC 来源范围。
+function localWorkspaceService(event) {
+  if (config.mode !== 'local' || startupState.phase !== 'ready' || shuttingDown || quittingRequested) return null
+  const expected = 'http://127.0.0.1:' + startupState.port + '/'
+  if (resolvedServiceUrl !== expected || !trustedSender(event, [mainWindow], [], expected)) return null
+  return new URL(expected)
+}
+
+const NATIVE_TARGET_TIMEOUT_MS = 3000
+const NATIVE_TARGET_MAX_BYTES = 32 * 1024
+
+function isLocalWorkspacePath(value) {
+  if (typeof value !== 'string' || value.length > 4096 || /[\u0000-\u001f]/.test(value) || !path.isAbsolute(value)) return false
+  return process.platform !== 'win32' || (/^[a-z]:[\\/]/i.test(value) && !value.slice(2).includes(':'))
+}
+
+function requestWorkspaceTarget(serviceUrl, action, target) {
+  const endpoint = new URL('/api/fs/native-target', serviceUrl)
+  endpoint.searchParams.set('action', action)
+  endpoint.searchParams.set('path', target)
+  return new Promise((resolve, reject) => {
+    let timer
+    function fail(error) {
+      clearTimeout(timer)
+      reject(error)
+      request.destroy()
+    }
+    // Node 的 HTTP 客户端不跟随重定向；服务地址由主进程决定。
+    const request = http.get(endpoint, { agent: false, headers: { accept: 'application/json' } }, response => {
+      if (response.statusCode !== 200 || !/^application\/json(?:\s*;|$)/i.test(response.headers['content-type'] || '')) {
+        return fail(new Error('FS_NATIVE_TARGET_HTTP_' + response.statusCode))
+      }
+      const chunks = []
+      let size = 0
+      response.on('error', fail)
+      response.on('data', chunk => {
+        size += chunk.length
+        if (size > NATIVE_TARGET_MAX_BYTES) return fail(new Error('FS_NATIVE_TARGET_TOO_LARGE'))
+        chunks.push(chunk)
+      })
+      response.on('end', () => {
+        clearTimeout(timer)
+        try { resolve(JSON.parse(Buffer.concat(chunks, size).toString('utf8'))) }
+        catch (_) { reject(new Error('FS_NATIVE_TARGET_INVALID')) }
+      })
+    })
+    timer = setTimeout(() => fail(new Error('FS_NATIVE_TARGET_TIMEOUT')), NATIVE_TARGET_TIMEOUT_MS)
+    request.on('error', fail)
+  })
+}
+
+secureHandle('shell:fs-can-open-locally', event => localWorkspaceService(event) !== null)
+secureHandle('shell:fs-workspace-action', async (event, action, target) => {
+  const serviceUrl = localWorkspaceService(event)
+  if (!serviceUrl) throw new Error('NO_NATIVE_OPENER')
+  if (action !== 'open' && action !== 'folder') throw new Error('FS_ACTION_INVALID')
+  if (!isLocalWorkspacePath(target)) throw new Error('FS_NATIVE_TARGET_INVALID')
+  const readyState = startupState
+  const result = await requestWorkspaceTarget(serviceUrl, action, target)
+  if (startupState !== readyState || localWorkspaceService(event)?.href !== serviceUrl.href) throw new Error('NO_NATIVE_OPENER')
+  const resolved = result && result.path
+  if (!isLocalWorkspacePath(resolved)) throw new Error('FS_NATIVE_TARGET_INVALID')
+  const stat = fs.lstatSync(resolved)
+  if (action === 'open' ? !stat.isFile() : !stat.isDirectory()) throw new Error('FS_NATIVE_TARGET_CHANGED')
+  // 不打开服务解析之后被改成软链、联接点或其他文件类型的路径。
+  const canonical = fs.realpathSync.native(resolved)
+  if (canonical !== resolved) throw new Error('FS_NATIVE_TARGET_CHANGED')
+  const error = await shell.openPath(canonical)
+  if (error) throw new Error(error)
+})
+
 secureHandle('shell:open-path', (_event, target) => {
   if (typeof target !== 'string' || !target.trim()) return 'A local path is required'
   return shell.openPath(path.resolve(target))
