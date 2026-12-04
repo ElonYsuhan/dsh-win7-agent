@@ -63,7 +63,8 @@ try {
     assert(store.data.recentWorkspacePath === recent, Store.name + ': project child cannot become an implicit recent workspace')
     assert(new Store(home).data.recentWorkspacePath === recent, Store.name + ': repair survives restart')
     const alias = path.join(home, 'project-alias')
-    fs.symlinkSync(project, alias, 'junction')
+    // Junction targets must use the physical path even when the runner redirects TEMP.
+    fs.symlinkSync(fs.realpathSync.native(project), alias, 'junction')
     store.update({ recentWorkspacePath: path.join(alias, 'nested') })
     assert(store.data.recentWorkspacePath === recent, Store.name + ': canonicalize missing child under a project alias')
     store.update({ projects: [{ id: 'default-project', folders: [recent] }] })
@@ -73,6 +74,29 @@ try {
     assert(new Store(home).data.recentWorkspacePath === personal, Store.name + ': preserve an explicit non-project workspace')
     store.update({ recentWorkspacePath: '' })
     assert(new Store(home).data.recentWorkspacePath === path.join(home, 'chat-workspace'), Store.name + ': empty value resets to the default candidate')
+    assert(fs.statSync(path.join(home, 'chat-workspace')).isDirectory(), Store.name + ': initialize the built-in fallback')
+
+    const missingProject = path.join(home, 'custom-project', 'missing')
+    const missingRecent = path.join(home, 'custom-recent', 'missing')
+    const customProjects = [{ id: 'missing-project', folders: [missingProject] }, { id: 'existing-project', folders: [project] }]
+    fs.writeFileSync(file, JSON.stringify({
+      workspacePath: missingProject, recentWorkspacePath: missingRecent, projects: customProjects, currentProjectId: 'missing-project'
+    }))
+    const assertMissingRoots = (settings, stage) => {
+      assert(settings.data.workspacePath === missingProject, Store.name + ': retain project path ' + stage)
+      assert(settings.data.recentWorkspacePath === missingRecent, Store.name + ': retain recent path ' + stage)
+      for (const directory of [missingProject, missingRecent]) {
+        assert(!fs.existsSync(path.dirname(directory)), Store.name + ': do not create missing custom root ' + stage)
+      }
+    }
+    const custom = new Store(home)
+    assertMissingRoots(custom, 'on load')
+    custom.update({ theme: 'light' })
+    assertMissingRoots(custom, 'on unrelated save')
+    custom.update({ currentProjectId: 'existing-project', workspacePath: project })
+    custom.update({ currentProjectId: 'missing-project', workspacePath: missingProject })
+    assertMissingRoots(custom, 'on project switch')
+    assertMissingRoots(new Store(home), 'after restart')
   }
   console.log('settings migration smoke passed, node ' + process.version)
 } finally {

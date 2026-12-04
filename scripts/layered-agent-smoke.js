@@ -97,17 +97,57 @@ async function main() {
     assert(outputs.some((e) => e.type === 'error' && e.message.includes('CONTRACT_INVALID')))
     assert.strictEqual(host.get('sessions').load(agent).execution.status, 'failed')
 
+    const sessions = host.get('sessions')
+    const failed = sessions.load(agent)
+    const retry = { turnId: failed.execution.id, requestId: 'fixture-retry' }
+    assert.deepStrictEqual(failed.execution.retry, { workspace: fs.realpathSync.native(root), messageCount: failed.messages.length })
+    assert.throws(() => state.restore({ ...failed, execution: { ...failed.execution, retry: { workspace: root, messageCount: 0 } } }), /STATE_TURN_RETRY_INVALID/)
+    assert(!state.reduce(failed, event(EVENTS.HISTORY, failed.sequence + 1, { messages: [] })).execution.retry)
+    const legacyFailure = state.restore({ ...failed, execution: { ...failed.execution, retry: undefined } })
+    assert.strictEqual(legacyFailure.execution.status, 'failed')
+    assert(!legacyFailure.execution.retry)
+    let retried = 0
+    model = async ({ messages }) => {
+      retried += 1
+      assert.deepStrictEqual(messages.filter(item => item.role === 'user'), [{ role: 'user', content: 'invalid model result' }])
+      return { content: 'retried result', toolCalls: [] }
+    }
+    const retryTurn = (receipt = retry) => agent.run(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, receipt)
+    await assert.rejects(retryTurn({ ...retry, turnId: 'stale' }), /TURN_RETRY_UNAVAILABLE/)
+    agent.workspaceRoot = path.dirname(root)
+    await assert.rejects(retryTurn(), /TURN_RETRY_WORKSPACE_CHANGED/)
+    assert.strictEqual(retried, 0)
+    assert.strictEqual(sessions.load(agent).sequence, failed.sequence)
+    agent.workspaceRoot = root
+    await retryTurn()
+    assert.strictEqual(retried, 1)
+    const retriedState = sessions.load(agent)
+    assert.strictEqual(retriedState.execution.status, 'completed')
+    assert.notStrictEqual(retriedState.execution.id, failed.execution.id)
+    assert.deepStrictEqual(retriedState.messages.filter(item => item.role === 'user'), failed.messages.filter(item => item.role === 'user'))
+    assert.strictEqual(outputs.at(-1).retryRequestId, retry.requestId)
+    await assert.rejects(retryTurn(), /TURN_RETRY_UNAVAILABLE/)
+    assert.strictEqual(retried, 1)
+
+    model = async () => { throw Error('initial failure before cancelling retry') }
+    await agent.run('cancel me', [])
+    const stoppedRetry = { ...retry, turnId: sessions.load(agent).execution.id }
     let entered
     model = (request) => new Promise((resolve, reject) => {
       entered()
       request.signal.addEventListener('abort', () => reject(new Error('ABORTED')), { once: true })
     })
     const running = new Promise((resolve) => { entered = resolve })
-    const turn = agent.run('cancel me', [])
+    const turn = retryTurn(stoppedRetry)
     await running
     agent.abort()
     await turn
-    assert.strictEqual(host.get('sessions').load(agent).execution.status, 'cancelled')
+    const cancelled = sessions.load(agent)
+    assert.strictEqual(cancelled.execution.status, 'cancelled')
+    assert(!cancelled.execution.retry)
+    assert.deepStrictEqual(cancelled.messages.filter(item => item.role === 'user'), [{ role: 'user', content: 'cancel me' }])
+    assert.strictEqual(outputs.at(-1).retryRequestId, stoppedRetry.requestId)
+    await assert.rejects(retryTurn({ ...retry, turnId: cancelled.execution.id }), /TURN_RETRY_UNAVAILABLE/)
     settings.data.turnTimeoutMs = 10
     await agent.run('time out', [])
     assert.strictEqual(host.get('sessions').load(agent).execution.status, 'timed_out')
@@ -136,6 +176,23 @@ async function main() {
     }
     await host.replace('core/flow', { name: 'core/flow', apply(ctx) { ctx.provide('flow', flow) } })
 
+    let afterToolRequests = 0
+    model = async () => {
+      afterToolRequests += 1
+      if (afterToolRequests > 1) throw Error('fixture model fails after tool')
+      return { content: null, toolCalls: [{ id: 'counter-2', function: { name: 'counter', arguments: '{"value":2}' } }] }
+    }
+    await agent.run('fail after counter', [])
+    const afterTool = sessions.load(agent)
+    assert.strictEqual(afterTool.execution.status, 'failed')
+    assert.strictEqual(afterTool.execution.step, 2)
+    assert.strictEqual(toolRuns, 2)
+    assert(!afterTool.execution.retry)
+    await assert.rejects(retryTurn({ ...retry, turnId: afterTool.execution.id }), /TURN_RETRY_UNAVAILABLE/)
+    assert.strictEqual(afterToolRequests, 2)
+    assert.strictEqual(toolRuns, 2)
+    console.log('Original turn retry: persisted proof, stale and changed workspace rejected, legacy snapshot readable, no duplicated user or tool call')
+
     // Replay committed facts after a simulated process loss, without retrying tools.
     const crash = { sessionDir: path.join(root, 'crash'), state: state.initial() }
     const journal = host.get('sessions')
@@ -159,7 +216,7 @@ async function main() {
     const resumed = new Agent(settings, () => {}, async () => true, crash.sessionDir, host)
     await resumed.run('continue')
     assert.strictEqual(resumed.state.execution.status, 'completed')
-    assert.strictEqual(toolRuns, 1, 'uncertain side effects must not automatically replay')
+    assert.strictEqual(toolRuns, 2, 'uncertain side effects must not automatically replay')
     assert(sawInterrupt, 'recovery must record INTERRUPT so the uncertain previous turn is not silently trusted')
     const resumedSnapshot = JSON.parse(fs.readFileSync(path.join(crash.sessionDir, 'last-session.json'), 'utf8'))
     assert(resumedSnapshot.execution.status === 'completed')

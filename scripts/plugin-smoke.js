@@ -54,6 +54,15 @@ async function main() {
   const loaded = await host.executeTool('load_skill', { name: 'library' }, { workspaceRoot: root, settings, approve: async () => true })
   if (String(loaded).indexOf('skill=01-app-builtin/library') !== 0) throw new Error('load_skill body head wrong: ' + String(loaded).slice(0, 80))
   if (String(loaded).length < 500) throw new Error('load_skill body too short')
+  const pptxId = '02-builtin-plugins/tencent-pptx/tencent-pptx'
+  const skillContext = { workspaceRoot: root, settings, approve: async () => true }
+  const pptxSkill = await host.executeTool('load_skill', { name: pptxId }, skillContext)
+  const pptxGuide = await host.executeTool('load_skill', { name: pptxId, file: 'references/create-from-scratch.md' }, skillContext)
+  if (!pptxSkill.startsWith('skill=' + pptxId) || !pptxSkill.includes('references/create-from-scratch.md') || !pptxSkill.includes('mcp__documents__pptx_create') ||
+      !pptxGuide.startsWith('skill=' + pptxId) || !pptxGuide.includes('file=references/create-from-scratch.md') || !pptxGuide.includes('mcp__documents__pptx_create')) {
+    throw new Error('PPTX offline skill or reference is not loadable')
+  }
+  console.log('PPTX skill and relative creation guide resolve to the offline MCP tool')
   const missing = await host.executeTool('load_skill', { name: 'no-such-skill-xyz' }, { workspaceRoot: root, settings, approve: async () => true })
   if (String(missing).indexOf('SKILL_NOT_FOUND') === -1) throw new Error('unknown skill should report SKILL_NOT_FOUND')
   const escaped = await host.executeTool('load_skill', { name: 'library', file: '../../../../etc/passwd' }, { workspaceRoot: root, settings, approve: async () => true })

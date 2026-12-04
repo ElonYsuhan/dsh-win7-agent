@@ -67,7 +67,8 @@ function matchesCompoundSelector(el, parts) {
       if (own.indexOf(part.value) === -1) return false
       continue
     }
-    const value = el.getAttribute ? el.getAttribute(part.value) : null
+    const key = part.value.startsWith('data-') ? part.value.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()) : ''
+    const value = el.getAttribute?.(part.value) ?? (key ? el.dataset?.[key] : undefined)
     if (part.eq === null || part.eq === undefined) {
       if (value === null || value === undefined) return false
       continue
@@ -167,6 +168,8 @@ function makeEl(tag) {
         else this.remove(name)
       }
     },
+    append(...children) { for (const child of children) this.appendChild(child) },
+    contains(node) { return node === this || this.children.some(child => child.contains?.(node)) },
     appendChild(child) {
       /* DocumentFragment 在这里是带 _fragment 标记的容器：append 时把它的孩子搬过来。
          侧边栏列表改成 fragment 批量插入后，不补这条会报「节点数翻倍」的假红。 */
@@ -634,7 +637,7 @@ const tabCloseBlock = blockOf(cssSrc, '\n.panel-tab-close {') || ''
 /* 2026-09-19 用户要的顶栏页面操作（刷新整页 / 转发链接）+ 「上一个会话仍在执行」提示条 */
 const pageActionsBlock = blockOf(cssSrc, '\n.titlebar-drag .page-actions {\n  display:') || ''
 const restoreChatBlock = blockOf(cssSrc, 'html.chat-hidden .titlebar-restore {') || ''
-const runHintBlock = blockOf(cssSrc, '\n.composer-run-hint {') || ''
+const queueStatusBlock = blockOf(cssSrc, '\n.composer-queue-status {') || ''
 
 /* 所有 #app.panel-open（含 .sidebar-collapsed 变体）的三列规则都必须用 --panel-width
    写第三列。响应式覆盖里再用 px/vw 写死一层的话，CSS 会把 panel.js 算好的宽度
@@ -830,11 +833,10 @@ const sendStatic = {
     && appSrc.indexOf('setInterval(() => { syncRunningState() }') === -1,
   runPollFlushesQueue: /setInterval\(async \(\) => \{[\s\S]{0,120}?await syncRunningState\(\)[\s\S]{0,60}?flushPendingMessage\(\)/.test(appSrc),
   runPollUnref: appSrc.indexOf('state.runPoll.unref') !== -1,
-  syncReturnsLive: /const next = await window\.dsh\.getState\(\)[\s\S]{0,1200}?applyRuns\(next\.runningSessions, next\.running\)[\s\S]{0,240}?return currentRunning\(\)/.test(appSrc),
+  syncReturnsLive: /const next = await window\.dsh\.getState\(\)[\s\S]{0,1700}?applyRuns\(next\.runningSessions, next\.running\)[\s\S]{0,520}?return currentRunning\(\)/.test(appSrc),
   switchResyncsRun: appSrc.indexOf('syncRunningState().then(() => flushPendingMessage())') !== -1,
   switchDropsStaleThinking: appSrc.indexOf('state.currentThinkingDetails = null') !== -1,
-  sendResyncsBeforeQueue: appSrc.indexOf('if (currentRunning())') !== -1
-    && appSrc.indexOf('await syncRunningState()') !== -1,
+  sendResyncsBeforeQueue: /if \(!queued && isSessionRunning\(targetId\)\) \{\s*await syncRunningState\(\)/.test(appSrc),
   queueReArms: appSrc.indexOf('if (state.pendingMessages.length) scheduleQueueFlush()') !== -1,
   /* ② 只发图片不许塞空的 text 段 */
   rendererNoEmptyTextPart: appSrc.indexOf("String(text || '') === '' ? [] : [{ type: 'text', text: text }]") !== -1,
@@ -917,9 +919,8 @@ const concurrencyStatic = {
     && appSrc.indexOf('state.approvalCurrentId') !== -1
     && appSrc.indexOf('expireApproval(event.id)') !== -1
     && appSrc.indexOf('state.approvalBusy = false') !== -1,
-  rendererSendCarriesSessionId: appSrc.indexOf('window.dsh.send(workflowText, history, images, memory, sessionId, uiCapabilities, sessionWorkspacePath(session))') !== -1 && appSrc.indexOf('workflowChat.textFor(session,text)') !== -1,
-  rendererStopIsPerSession: appSrc.indexOf('window.dsh.stop(sessionId)') !== -1
-    && appSrc.indexOf('resetChat(sessionId)') !== -1,
+  rendererSendCarriesSessionId: appSrc.indexOf('window.dsh.send(workflowText, history, images, memory, sessionId, uiCapabilities, workspace)') !== -1 && appSrc.indexOf('workflowChat.textFor(session,text)') !== -1,
+  rendererStopIsPerSession: appSrc.indexOf('window.dsh.stop(sessionId)') !== -1,
   rendererQueueIsPerSession: appSrc.indexOf('const targetId = queued?.sessionId || state.currentSessionId') !== -1
     && appSrc.indexOf('sendMessage({ queued: next })') !== -1,
   /* 别的会话在跑不再藏发送按钮（多实例下本会话照发） */
@@ -961,7 +962,8 @@ const pageStatic = {
      「别的会话在跑」不再提示 —— 那是正常并发（多实例池），用户 2026-09-19
      问「已经支持并发了，这个是不是就多余了」。留着这条守卫防回归。 */
   hintHtml: htmlSrc.indexOf('id="composerRunHint"') !== -1,
-  hintCss: runHintBlock.indexOf('display: flex') >= 0 && cssSrc.indexOf('.composer-run-hint.hidden') !== -1,
+  hintCss: /white-space:\s*nowrap/.test(queueStatusBlock)
+    && /display:\s*none/.test(blockOf(cssSrc, '\n.composer-run-hint.hidden {') || ''),
   hintLogic: appSrc.indexOf('function updateComposerRunHint') !== -1
     && appSrc.indexOf('function runningTotal') !== -1
     /* 触发条件是「池满」，不是「有别的会话在跑」 */
@@ -1598,8 +1600,8 @@ const checks = `
     fp.defaultWidth(1000) === 460 && fp.defaultWidth(1440) === 547 && fp.defaultWidth(2400) === 720,
     [fp.defaultWidth(1000), fp.defaultWidth(1440), fp.defaultWidth(2400)].join(','))
 
-  ok('clampWidth 的上限只由边界决定（视口 − 会话区左沿 − 320），不再写死 760',
-    fp.clampWidth(9999, 1440, 260) === 860 && fp.clampWidth(9999, 1440, 0) === 1120,
+  ok('clampWidth 保留 520px 会话区，面板上限随视口和侧边栏宽度变化',
+    fp.clampWidth(9999, 1440, 260) === 660 && fp.clampWidth(9999, 1440, 0) === 920,
     fp.clampWidth(9999, 1440, 260) + '/' + fp.clampWidth(9999, 1440, 0))
   ok('clampWidth 下限 240，会话区再窄也不被挤没',
     fp.clampWidth(10, 1440, 260) === 240 && fp.clampWidth(9999, 1440, 1200) === 240,
@@ -2404,8 +2406,7 @@ const checks = `
     request: { kind: 'command', program: 'npm', title: 'Run npm' }
   })
   const expiredDecision = await expiring
-  ok('服务端说超时：弹窗被收掉、按拒绝处理（不用再干等）',
-    expiredDecision.approved === false, JSON.stringify(expiredDecision))
+  ok('服务端超时后收卡，不生成用户审批决定', expiredDecision === null, JSON.stringify(expiredDecision))
   await new Promise((resolve) => setTimeout(resolve, 0))
   await new Promise((resolve) => setTimeout(resolve, 0))
   ok('超时那单收掉后，排队的一单能接上（队列没被堵死）',
@@ -2737,6 +2738,7 @@ const checks = `
 
   state.currentSessionId = 's1'
   state.runs = { s1: true, s2: true }
+  window.__dshRunningSessions = ['s2']
   composerInputEl.innerText = ''
   clearComposerAttachments()
   applyRunState()
@@ -2745,8 +2747,12 @@ const checks = `
   updateThinking('取消前的思考记录')
   scheduleWaitingHint()
   const stoppedThinking = state.currentThinkingDetails
+  const stoppedStep = activeTimelineStep(state.currentThinking)
+  const getStateBeforeStop = window.dsh.getState
+  window.dsh.getState = async () => ({ ...(await getStateBeforeStop()), executions: { s1: { id: 'stop-test', status: 'cancelled' } } })
   sendEl.click()
   await new Promise((resolve) => setTimeout(resolve, 0))
+  window.dsh.getState = getStateBeforeStop
   ok('点停止把「当前会话」的 id 发下去（真实回调，不是源码断言）',
     window.__stopCalls.length === 1 && window.__stopCalls[0] === 's1',
     JSON.stringify(window.__stopCalls))
@@ -2756,9 +2762,10 @@ const checks = `
     sendEl.className.indexOf('hidden') === -1 && !sendEl.classList.contains('stop') && sendEl.disabled,
     'send=[' + sendEl.className + ']')
 
-  ok('点停止立即清理思考动画和等待定时器，保留过程内容',
+  ok('宿主已取消但 finished 尚未到达时，停止保留过程并标记取消',
     !stoppedThinking.classList.contains('thinking-active') && state.waitingTimer === null
-      && state.currentThinking === null && domText(stoppedThinking).indexOf('取消前的思考记录') !== -1)
+      && state.currentThinking === null && domText(stoppedThinking).indexOf('取消前的思考记录') !== -1
+      && stoppedStep.classList.contains('tl-cancelled'))
   await handleEvent({ type: 'assistant:thinking', sessionId: 's1', text: '停止后延迟送达的记录' })
   scheduleWaitingHint()
   ok('停止后迟到的过程增量保留为静态记录，不会重新转圈或启动等待提示',
@@ -2772,7 +2779,51 @@ const checks = `
     !currentRunning() && state.runs.s2 === true && state.currentThinking === null
       && document.getElementById('messagesInner').querySelectorAll('.thinking-active').length === 0)
 
-  /* ---- 首次启动：没有项目、没有新建会话，直接点发送 ---- */
+  const sendBeforeStopResend = window.dsh.send
+  let finishResend
+  const resentMessages = []
+  window.dsh.send = (text, _history, _images, _memory, sessionId) => {
+    resentMessages.push({ text, sessionId })
+    window.__dshRunningSessions = ['s1', 's2']
+    return new Promise(resolve => { finishResend = resolve })
+  }
+  window.__dshRunningSessions = ['s1', 's2']
+  applyRuns(window.__dshRunningSessions)
+  applyRunState()
+  window.__resetCalls = []
+  byId('followUpStrategy').value = 'queue'
+  sendEl.click()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  ok('宿主还没结算旧请求时停止回执不清除运行态', currentRunning())
+  restoreComposer({ text: '停止后立即发送', images: [] })
+  sendEl.click()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  ok('停止期间的新消息先排队，不抢占旧请求', resentMessages.length === 0 && pendingCountForCurrent() === 1)
+  const startingSession = findSessionById('s1')
+  const priorMessages = JSON.stringify(startingSession.messages)
+  const priorMessageCount = startingSession.messages.length
+  const priorExecution = startingSession.lastExecution
+  updateThinking('等待会话初始化')
+  const startingStep = activeTimelineStep(state.currentThinking)
+  window.__dshRunningSessions = ['s2']
+  await handleEvent({ type: 'finished', sessionId: 's1', cancelled: true })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  ok('启动期取消标记过程为已停止且不覆盖已有历史和执行记录', startingStep.classList.contains('tl-cancelled')
+    && startingSession.lastExecution === priorExecution
+    && JSON.stringify(startingSession.messages.slice(0, priorMessageCount)) === priorMessages)
+  ok('旧请求结算后同会话新消息只发送一次', pendingCountForCurrent() === 0
+    && resentMessages.length === 1 && resentMessages[0].sessionId === 's1' && resentMessages[0].text === '停止后立即发送')
+  await new Promise(resolve => setTimeout(resolve, 1650))
+  ok('旧停止不会在延迟窗口内重置重新发送的消息或并行会话', window.__resetCalls.length === 0
+    && currentRunning() && state.runs.s2 === true, JSON.stringify(window.__resetCalls))
+  window.__dshRunningSessions = []
+  if (finishResend) finishResend(true)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  window.dsh.send = sendBeforeStopResend
+  applyRuns([])
+  applyRunState()
+
+  /* ---- 首次启动：没有项目、没有新建会话、直接点发送 ---- */
   settingsState.projects = []
   settingsState.currentProjectId = ''
   state.settings = settingsState
@@ -2929,6 +2980,197 @@ const checks = `
   await addProjectFolder()
   ok('用户取消原生选目录时不再弹出回退目录浏览器',
     byId('dirBrowserModal').classList.contains('hidden') && state.projectFolders.length === 0)
+
+  const recoveryStore = sessionStore
+  const recoveryOwner = state.currentSessionId
+  const recoverySend = window.dsh.send
+  const recoveryList = window.dsh.listServerDir
+  sessionStore = { __recent__: [] }
+  const recoveryA = createSession('', undefined, 'recent')
+  const recoveryB = createSession('', undefined, 'recent')
+  const recoveryTitle = recoveryA.title
+  const recoveryPath = recentWorkspaceFor()
+  const refused = Object.assign(Error('WORKSPACE_INVALID'), { status: 400 })
+  const recoveryDraft = {
+    text: '拒收的附件草稿' + CHAT_ATTACHMENT_MARKER + JSON.stringify([{ id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', name: '原文件.txt' }]),
+    images: ['data:image/png;base64,dGVzdA==']
+  }
+  state.runs = {}
+  state.liveRun = false
+  window.__dshRunningSessions = []
+  await selectSession(recoveryA.id)
+  await projectContextSwitch
+  messagesContent().textContent = ''
+  window.dsh.send = async () => { throw refused }
+  restoreComposer(recoveryDraft)
+  await sendMessage()
+  const rejectionBubble = messagesContent().querySelector('.bubble[data-workspace-rejection]')
+  const recoveredState = {
+    restored: JSON.stringify(composerMessage()) === JSON.stringify(recoveryDraft),
+    messages: recoveryA.messages.length,
+    bubbles: messagesContent().querySelectorAll('.bubble.user').length,
+    running: currentRunning()
+  }
+  ok('明确拒收时恢复原文字、文件及图片，去掉乐观气泡',
+    recoveredState.restored && !recoveredState.messages && !recoveredState.bubbles && !recoveredState.running,
+    JSON.stringify(recoveredState))
+  ok('目录提示呈现失败路径与重选，而拒收内容不改标题或发送历史',
+    rejectionBubble?.querySelector('.bubble-body').textContent.includes(recoveryPath)
+      && rejectionBubble.querySelector('button')?.textContent === '重选目录'
+      && recoveryA.title === recoveryTitle && !sentHistory.includes('拒收的附件草稿'))
+
+  let rejectDelayedWorkspace
+  let recoveryAttempts = 0
+  window.dsh.send = () => {
+    recoveryAttempts += 1
+    return new Promise((resolve, reject) => { rejectDelayedWorkspace = reject })
+  }
+  const delayedRecovery = sendMessage()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  restoreComposer({ text: '甲后来写入的草稿', images: [] })
+  await selectSession(recoveryB.id)
+  restoreComposer({ text: '乙自己的草稿', images: [] })
+  const authority = [{ role: 'assistant', content: '拒收期间宿主更新的历史' }]
+  updateSessionMessages(recoveryA.id, authority, null)
+  rejectDelayedWorkspace(refused)
+  await delayedRecovery
+  ok('后台拒收保留宿主更新的历史且不修改另一个会话的草稿',
+    recoveryA.messages === authority && composerMessage().text === '乙自己的草稿')
+  queueMessage('甲后续排队的消息', [], null, recoveryA.id)
+  flushPendingMessage()
+  ok('拒收草稿和同会话后续队列都不会重试或空转', recoveryAttempts === 1 && !state.queueTimer
+    && state.pendingMessages.filter(item => item.sessionId === recoveryA.id).length === 2)
+  await selectSession(recoveryA.id)
+  const takeDraft = byId('composerRunHint').querySelectorAll('button').find(button => button.textContent === '取回草稿')
+  takeDraft?.click()
+  ok('取回拒收内容不会覆盖后来写入的草稿', composerMessage().text === '甲后来写入的草稿')
+  restoreComposer(null)
+  takeDraft?.click()
+  ok('清空输入后可手动取回原附件草稿而不发送',
+    JSON.stringify(composerMessage()) === JSON.stringify(recoveryDraft) && recoveryAttempts === 1)
+  await selectSession(recoveryB.id)
+  const workspaceSendDesktop = window.dsh.isDesktop
+  window.dsh.isDesktop = false
+  window.dsh.send = async () => { throw Object.assign(Error('WORKSPACE_INVALID'), { status: 500 }) }
+  restoreComposer({ text: '状态不确定的消息', images: [] })
+  await sendMessage()
+  const uncertain = recoveryB.messages[0]
+  ok('不确定发送结果不按明确拒收处理', uncertain?.content === '状态不确定的消息'
+    && composerMessage().text === '' && !workspaceRejections.has(recoveryB.id))
+  window.dsh.isDesktop = true
+  window.dsh.send = async () => { throw Error("Error invoking remote method 'chat:send': Error: WORKSPACE_INVALID") }
+  restoreComposer({ text: '原生目录拒收的草稿', images: [] })
+  await sendMessage()
+  ok('原生 IPC 明确拒收恢复输入而保留此前历史', composerMessage().text === '原生目录拒收的草稿'
+    && recoveryB.messages.length === 1 && recoveryB.messages[0] === uncertain)
+  const attachmentA = createSession('', undefined, 'recent')
+  const attachmentB = createSession('', undefined, 'recent')
+  const attachmentRejected = Object.assign(Error('ATTACHMENT_NOT_FOUND'), { status: 404 })
+  const attachmentNotice = '.bubble[data-attachment-rejection]'
+  await selectSession(attachmentA.id)
+  messagesContent().textContent = ''
+  window.dsh.isDesktop = false
+  window.dsh.send = async () => { throw Object.assign(Error('ATTACHMENT_READ_FAILED'), { status: 500 }) }
+  restoreComposer(recoveryDraft)
+  await sendMessage()
+  ok('明确的附件读取拒收恢复文字、附件和图片，不暂停工作区队列',
+    JSON.stringify(composerMessage()) === JSON.stringify(recoveryDraft) && attachmentA.messages.length === 0 &&
+      Boolean(messagesContent().querySelector(attachmentNotice)) && !workspaceRejections.has(attachmentA.id))
+
+  let rejectDelayedAttachment
+  window.dsh.send = () => new Promise((resolve, reject) => { rejectDelayedAttachment = reject })
+  const delayedAttachment = sendMessage()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  restoreComposer({ text: '甲附件等待期间的新草稿', images: [] })
+  await selectSession(attachmentB.id)
+  restoreComposer({ text: '乙不受附件拒收影响', images: [] })
+  const attachmentAuthority = [{ role: 'assistant', content: '附件等待期间的权威历史' }]
+  updateSessionMessages(attachmentA.id, attachmentAuthority, null)
+  rejectDelayedAttachment(attachmentRejected)
+  await delayedAttachment
+  const heldAttachment = state.pendingMessages.find(item => item.sessionId === attachmentA.id)
+  ok('后台附件拒收不覆盖新草稿或宿主历史，原内容只保留为手动取回项',
+    attachmentA.messages === attachmentAuthority && composerMessage().text === '乙不受附件拒收影响' &&
+      !messagesContent().querySelector(attachmentNotice) && heldAttachment?.held &&
+      heldAttachment.text === recoveryDraft.text && !queueCanResume(heldAttachment))
+
+  await selectSession(attachmentA.id)
+  messagesContent().textContent = ''
+  renderMessages(attachmentA)
+  const queuedSibling = { sessionId: attachmentA.id, text: '不含失效附件的队列项', images: [] }
+  window.dsh.send = async () => true
+  await sendMessage({ queued: queuedSibling })
+  ok('切回原会话显示附件提示，其他同会话队列项仍可发送且不清除提示',
+    queueCanResume(queuedSibling) && attachmentA.messages.at(-1)?.content === queuedSibling.text &&
+      composerMessage().text === '甲附件等待期间的新草稿' && Boolean(messagesContent().querySelector(attachmentNotice)))
+  const takeAttachment = byId('composerRunHint').querySelectorAll('button').find(button => button.textContent === '取回草稿')
+  restoreComposer(null)
+  takeAttachment?.click()
+  ok('取回附件草稿不会触发发送', JSON.stringify(composerMessage()) === JSON.stringify(recoveryDraft) &&
+    !state.pendingMessages.includes(heldAttachment) && attachmentA.messages.length === 2)
+  window.dsh.send = async () => { throw attachmentRejected }
+  await sendMessage({ queued: { ...recoveryDraft, sessionId: attachmentA.id } })
+  ok('出队附件拒收不清空输入，失败项仍只能手动取回',
+    JSON.stringify(composerMessage()) === JSON.stringify(recoveryDraft) && attachmentA.messages.length === 2 &&
+      state.pendingMessages.some(item => item.sessionId === attachmentA.id && item.held && !queueCanResume(item)))
+
+  await selectSession(attachmentB.id)
+  for (const error of [Object.assign(Error('ATTACHMENT_NOT_FOUND'), { status: 500 }), new Error('Failed to fetch'),
+    Error("Error invoking remote method 'chat:attachment-open': Error: ATTACHMENT_NOT_FOUND")]) {
+    window.dsh.isDesktop = error.message.startsWith('Error invoking')
+    window.dsh.send = async () => { throw error }
+    restoreComposer(recoveryDraft)
+    const count = attachmentB.messages.length
+    await sendMessage()
+    ok('状态或来源不匹配的发送错误不当成明确附件拒收', attachmentB.messages.length === count + 1 &&
+      !composerMessage().text && !attachmentRejections.has(attachmentB), error.message)
+  }
+  window.dsh.isDesktop = true
+  window.dsh.send = async () => { throw Error("Error invoking remote method 'chat:send': Error: ATTACHMENT_NOT_FOUND") }
+  restoreComposer(recoveryDraft)
+  await sendMessage()
+  ok('原生 chat:send 的精确缺件包装恢复草稿而不改历史',
+    JSON.stringify(composerMessage()) === JSON.stringify(recoveryDraft) && attachmentB.messages.length === 3 &&
+      Boolean(messagesContent().querySelector(attachmentNotice)))
+  window.dsh.isDesktop = workspaceSendDesktop
+  state.pendingMessages = state.pendingMessages.filter(item => item.sessionId !== recoveryA.id && item.sessionId !== attachmentA.id)
+  composerDrafts.delete(attachmentA.id)
+  composerDrafts.delete(attachmentB.id)
+  workspaceRejections.delete(recoveryA.id)
+  workspaceRejections.delete(recoveryB.id)
+  composerDrafts.delete(recoveryA.id)
+  composerDrafts.delete(recoveryB.id)
+  await projectContextSwitch
+  sessionStore = recoveryStore
+  state.currentSessionId = recoveryOwner
+  saveCurrentSessionId(recoveryOwner)
+  restoreComposer(null)
+  window.dsh.send = recoverySend
+
+  const pickerSelections = []
+  const pickerListCalls = []
+  let resolveOldListing
+  window.dsh.listServerDir = (target, allowParent) => {
+    pickerListCalls.push({ target, allowParent })
+    if (target === '/old/missing') return new Promise(resolve => { resolveOldListing = resolve })
+    return Promise.resolve({ path: target, parent: '/', dirs: [] })
+  }
+  await openDirBrowser('/first', target => pickerSelections.push(target))
+  const oldListing = openDirBrowser('/old/missing', target => pickerSelections.push(target))
+  byId('dirBrowserSelect').click()
+  ok('打开失效目录时禁选，不提交上一次浏览结果', byId('dirBrowserSelect').disabled && pickerSelections.length === 0)
+  byId('dirBrowserCancel').click()
+  await openDirBrowser('/current', target => pickerSelections.push(target))
+  resolveOldListing({ path: '/old', parent: '/', dirs: [], unavailablePath: '/old/missing' })
+  await oldListing
+  ok('取消后旧的祖先回退响应不会替换新打开的目录',
+    byId('dirBrowserPath').textContent === '/current' && byId('dirBrowserNotice').hidden)
+  byId('dirBrowserUp').click()
+  await Promise.resolve()
+  byId('dirBrowserSelect').click()
+  ok('只在打开时请求祖先回退，导航后须明确选择才提交', pickerListCalls.slice(0, 3).every(call => call.allowParent)
+    && pickerListCalls[3]?.allowParent === false && pickerSelections.join(',') === '/')
+  window.dsh.listServerDir = recoveryList
 
   /* ---- P0 步骤时间线：一轮里思考与工具各成一步，带标题、状态、耗时，折叠成一条摘要 ----
      改之前这里全是「一排同名的思考过程折叠条」，看不出每步在做什么、也没法判断卡没卡住。 */
@@ -3115,8 +3357,8 @@ const checks = `
   ok('执行中的折叠条写「正在处理」，耗时一直在（运行中实时累加）',
     appSrc.indexOf("'正在处理 · ' + count + ' 步'") !== -1
       && appSrc.indexOf('function timelineLiveMs(') !== -1
-      && appSrc.indexOf('const timeText = ms >= 1000 ? formatDuration(ms)') !== -1
-      && appSrc.indexOf("time.textContent = running ? ''") === -1
+      && appSrc.includes("const timeText = ms >= 1000 ? '步骤累计 ' + formatDuration(ms)")
+      && appSrc.includes("time.textContent = start ? '总等待 ' + formatDuration(")
       && appSrc.indexOf('title.textContent = 已执行 ') === -1)
   /* 用户 2026-11-03：「这个圈应该在后面，前面依然是折叠图标，运行的时候后面的时间没了」。
      同时修掉转圈卡成斜线的真因：摘要每 500ms 重建 → 动画反复归零。 */

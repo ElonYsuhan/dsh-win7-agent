@@ -430,7 +430,7 @@
       </div>
     </div>
   </div>
-  <div id="projectModal" class="modal hidden">
+  <div id="projectModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
     <div class="modal-card project-card">
       <h2 id="projectModalTitle">新建工作区</h2>
       <label>工作区名称
@@ -445,17 +445,18 @@
       </div>
     </div>
   </div>
-  <div id="dirBrowserModal" class="modal hidden">
+  <div id="dirBrowserModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dirBrowserTitle">
     <div class="modal-card dir-card">
-      <h2>选择本地目录</h2>
+      <h2 id="dirBrowserTitle">选择本地目录</h2>
+      <div id="dirBrowserNotice" class="path" role="status" hidden></div>
       <div id="dirBrowserPath" class="path"></div>
       <div id="dirBrowserList" class="dir-list"></div>
       <div class="modal-actions">
-        <button id="dirBrowserUp">上级</button>
-        <button id="dirBrowserNew">新建文件夹</button>
+        <button id="dirBrowserUp" disabled>上级</button>
+        <button id="dirBrowserNew" disabled>新建文件夹</button>
         <div class="spacer"></div>
-        <button id="dirBrowserSelect" class="primary">选择当前目录</button>
         <button id="dirBrowserCancel">取消</button>
+        <button id="dirBrowserSelect" class="primary" disabled>选择当前目录</button>
       </div>
     </div>
   </div>
@@ -531,11 +532,14 @@
               <div class="settings-row-desc">在项目外发起的聊天，其默认工作目录。</div>
             </div>
             <div class="settings-inline-value">
-              <span id="defaultWorkspacePath" class="settings-inline-path"></span>
+              <span id="defaultWorkspacePath" class="settings-inline-path workspace-path-full"></span>
+              <button id="copyDefaultWorkspace" class="settings-link-button" type="button">复制</button>
               <button id="chooseDefaultWorkspace" class="settings-text-button" type="button">更改</button>
               <button id="resetDefaultWorkspace" class="settings-link-button" type="button">重置</button>
             </div>
           </div>
+          <details class="settings-block">
+          <summary>高级运行设置</summary>
           <div class="settings-row">
             <div class="settings-row-label"><div class="settings-row-title">&#26368;&#22823;&#36718;&#27425;</div><div class="settings-row-desc">&#21333;&#27425;&#20219;&#21153;&#26368;&#22810;&#24037;&#20855;&#36718;&#27425;</div></div>
             <input id="maxIterations" type="number" min="1" max="500">
@@ -564,6 +568,7 @@
             <div class="settings-row-label"><div class="settings-row-title">&#33258;&#21160;&#21387;&#32553;&#19978;&#19979;&#25991;</div></div>
             <input id="contextAutoCompress" type="checkbox">
           </div>
+          </details>
           <div class="settings-row">
             <div class="settings-row-label">
               <div class="settings-row-title">已放行的操作</div>
@@ -579,9 +584,10 @@
           </div>
         </div>
         <div class="settings-panel hidden" data-settings-panel="model">
-          <div class="model-hint">&#22635;&#20837;&#21508;&#25552;&#20379;&#26041;&#30340; API &#23494;&#38053;&#21363;&#21487;&#20351;&#29992;&#20854;&#27169;&#22411;&#12290;</div>
+          <div class="model-hint">本机 Ollama 示例：<code>http://127.0.0.1:11434/v1</code>，选择 Chat Completions。云服务请按提供方文档填写地址、密钥和协议。拉取模型列表仅验证目录接口；并不表示每个模型都支持聊天。</div>
           <div id="providerList" class="provider-list"></div>
           <div class="provider-footer">
+            <button id="addOllamaModel" class="provider-add" type="button">添加本地 Ollama</button>
             <button id="addModel" class="provider-add"><span class="icon" data-icon="plus" aria-hidden="true"></span><span>&#28155;&#21152;&#27169;&#22411;</span></button>
           </div>
         </div>

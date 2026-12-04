@@ -6,9 +6,9 @@ const url = require('url')
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, systemPreferences, nativeTheme, clipboard } = require('electron')
 const { hideApplicationMenu, configureWindowMenu } = require('../../shell/menu')
 const { windowChromeOptions, controlsSide, windowState, applyWindowAction, attachWindowChrome, normalizeTheme, windowBackground, applyWindowTheme } = require('../../shell/window-chrome')
-const { Settings } = require('./agent/settings')
+const { Settings, isWorkspaceDirectory } = require('./agent/settings')
 const { AgentPool } = require('./agent/agent-pool')
-const { fetchModelList } = require('./agent/model-list')
+const { fetchModelList, probeOllamaChatSupport } = require('./agent/model-list')
 const { AssetStore } = require('./agent/asset-store')
 const { PluginHost } = require('./plugins/plugin-host')
 const { UiStore } = require('../../server/ui-store')
@@ -435,12 +435,16 @@ licensedHandle('chat:send', async (_event, payload) => {
     if (workspacePath) {
       const resolved = path.resolve(workspacePath), data = settings.all()
       const allowed = [data.workspacePath, data.recentWorkspacePath, ...(data.projects || []).flatMap(project => project.folders || [])].filter(Boolean).map(item => path.resolve(item))
-      if (!allowed.includes(resolved) || !fs.existsSync(resolved)) throw new Error('WORKSPACE_INVALID')
+      if (!allowed.includes(resolved) || !isWorkspaceDirectory(resolved)) throw new Error('WORKSPACE_INVALID')
       workspacePath = resolved
     }
   }
-  const userText = await chatAttachments.modelText(chatAttachmentRoot(), 'desktop', text)
-  await pool.run(sessionId, userText, history, images, memory, undefined, undefined, undefined, payload && payload.uiCapabilities, workspacePath)
+  const retryId = payload && typeof payload === 'object' ? payload.rewriteTurnId : undefined
+  if (retryId !== undefined && (!sessionId || typeof retryId !== 'string' || !retryId || retryId.length > 128 ||
+    ['text', 'history', 'images', 'memory'].some(key => payload[key] !== undefined))) throw new Error('TURN_REWRITE_INVALID')
+  const action = retryId === undefined ? undefined : { kind: 'rewrite', turnId: retryId, requestId: require('crypto').randomUUID() }
+  const userText = action ? undefined : await chatAttachments.modelText(chatAttachmentRoot(), 'desktop', text)
+  await pool.run(sessionId, userText, history, images, memory, undefined, undefined, undefined, payload && payload.uiCapabilities, workspacePath, action)
   return true
 })
 
@@ -452,6 +456,7 @@ licensedHandle('chat:attachment-upload', (_event, name, bytes) =>
   chatAttachments.upload(chatAttachmentRoot(), 'desktop', name, bytes instanceof ArrayBuffer && bytes.byteLength <= chatAttachments.LIMIT ? Buffer.from(bytes) : null))
 licensedHandle('chat:attachment-open', async (_event, id) =>
   shell.openPath((await chatAttachments.file(chatAttachmentRoot(), 'desktop', id)).path))
+licensedHandle('chat:attachment-preview', (_event, id) => chatAttachments.readText(chatAttachmentRoot(), 'desktop', id))
 licensedHandle('chat:steer', (_event, payload) => pool.steer(payload?.sessionId, payload?.text))
 
 licensedHandle('chat:stop', (_event, sessionId) => {
@@ -494,6 +499,7 @@ licensedHandle('asset:read', (_event, id) => {
 })
 
 licensedHandle('models:list', async (_event, payload) => {
+  if (typeof payload?.model === 'string') return { chatSupported: await probeOllamaChatSupport(payload.baseURL, payload.apiKey, payload.model) }
   const models = await fetchModelList(payload && payload.baseURL, payload && payload.apiKey)
   return { models }
 })

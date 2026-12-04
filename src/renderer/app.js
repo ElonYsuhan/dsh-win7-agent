@@ -49,7 +49,7 @@ const state = {
   /* 运行状态行（消息区底部「正在 读取 xxx…（12s）」）的刷新定时器与起始时刻。
      用户评审里最重的一条：消息发出去之后以前只有一条折叠条，看不出是在跑还是卡住了。 */
   runStatusTimer: null,
-  runStartedAt: 0,
+  runStartedAt: new Map(),
   /* 宿主报的并发上限（提示文案里用），0 = 没拿到 */
   runLimit: 0,
   expandedProviderId: '',
@@ -153,11 +153,13 @@ function addRun(sessionId) {
   if (renderedConversation && renderedConversation.id === sessionId) renderedConversation = null
   if (not(sessionId)) return
   state.runs[sessionId] = true
+  if (!state.runStartedAt.has(sessionId)) state.runStartedAt.set(sessionId, Date.now())
 }
 
 function removeRun(sessionId) {
   if (not(sessionId)) return
   delete state.runs[sessionId]
+  state.runStartedAt.delete(sessionId)
 }
 
 /* 用宿主回报的 runningSessions 整份替换本地账本。
@@ -173,6 +175,9 @@ function applyRuns(sessions, anyRunning) {
     next[state.currentSessionId] = true
   }
   state.runs = next
+  for (const id of state.runStartedAt.keys()) {
+    if (next[id] !== true && !pendingDispatches.has(id)) state.runStartedAt.delete(id)
+  }
 }
 
 function applyTheme(theme) {
@@ -299,6 +304,9 @@ let uiPrefsFromServer = null /* 服务端 prefs（sectionCollapsed/sidebarCollap
 const uiStorePush = { inFlight: false, dirty: false, full: false, retryTimer: null, retryDelay: 1000 }
 let composerObserver = null
 const composerDrafts = new Map()
+const workspaceRejections = new Map()
+const attachmentRejections = new WeakSet()
+const clearedSendDrafts = new Set()
 const liveReplies = new Map()
 const pendingDispatches = new Set()
 let conversationSelection = 0
@@ -353,6 +361,7 @@ async function restoreConversation(session) {
     if (!snapshot || token !== conversationSelection || state.currentSessionId !== session.id ||
       session.messages !== messages || (pendingDispatches.has(session.id) && !snapshot.running) ||
       !Array.isArray(snapshot.messages) || !snapshot.messages.length) return
+    if (snapshot.execution) session.lastExecution = snapshot.execution
     if (snapshot.running) addRun(session.id)
     else removeRun(session.id)
     if (snapshot.running) {
@@ -708,6 +717,7 @@ function insertPlainLineBreak() {
 function setInputContent(text) {
   const input = byId('input')
   if (not(input)) return
+  clearedSendDrafts.delete(state.currentSessionId)
   input.innerHTML = ''
   while (input.childNodes && input.childNodes.length) input.removeChild(input.childNodes[0])
   if (text !== '') input.appendChild(document.createTextNode(text))
@@ -977,13 +987,21 @@ function renderHost() {
   return renderTarget || messagesContent()
 }
 
-function updateSessionMessages(sessionId, messages, memory) {
+function updateSessionMessages(sessionId, messages, memory, stoppedTurnId) {
   if (renderedConversation && renderedConversation.id === sessionId) renderedConversation = null
   const session = findSessionById(sessionId)
   if (not(session) || not(Array.isArray(messages))) return
-  // The authoritative snapshot supersedes the live tool-result projection.
-  // Drop positional plan facts before history compaction can make their anchors stale.
-  for (const entry of session.processTimeline || []) delete entry.planResult
+  for (const entry of session.processTimeline || []) {
+    delete entry.planResult
+    if (entry.status !== 'cancelled' || !(entry.userIndex >= 0) || (stoppedTurnId && stoppedTurnId === entry.turnId)) continue
+    const prior = session.messages?.[entry.userIndex]
+    const next = messages[entry.userIndex]
+    if (prior?.role !== 'user' || next?.role !== 'user' ||
+      (prior.content !== next.content && JSON.stringify(prior.content) !== JSON.stringify(next.content))) {
+      entry.userIndex = -1
+      entry.endMessage = messages.length
+    }
+  }
   session.messages = messages
   if (memory === null) delete session.memory
   else if (memory && typeof memory === 'object' && memory.text) session.memory = memory
@@ -991,10 +1009,11 @@ function updateSessionMessages(sessionId, messages, memory) {
   saveSessionStore()
 }
 
-function addThinkingBlock(html) {
+function addThinkingBlock(html, entry, session) {
+  const stopped = entry?.status === 'cancelled'
   const container = renderHost()
   const previous = container.children[container.children.length - 1]
-  if (previous && previous.classList && previous.classList.contains('process-timeline')) {
+  if (!stopped && previous && previous.classList && previous.classList.contains('process-timeline') && !previous.hasAttribute('data-stopped-turn')) {
     const prior = previous.querySelector('.thinking-content')
     if (prior) {
       prior.innerHTML += THINKING_TURN_SEP + (html || '')
@@ -1018,6 +1037,42 @@ function addThinkingBlock(html) {
   /* 老会话存的是纯文本 / .thinking-tool，没有 .tl-step：这时 summary 保持「思考过程」，
      有步骤的新记录才升级成「已执行 N 步」。 */
   refreshTimelineSummary(details, content, false)
+  if (stopped) {
+    details.open = false
+    details.setAttribute('data-stopped-turn', entry.turnId || '')
+    const parts = ensureTimelineSummary(summary)
+    const count = timelineStepCount(content)
+    parts.title.textContent = count ? '已停止 · ' + count + ' 步' : '已停止'
+    if (entry.elapsedMs >= 0) parts.time.textContent = '总等待 ' + formatDuration(entry.elapsedMs)
+    const user = session?.messages?.[entry.userIndex]
+    if (user?.role === 'user') {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'turn-retry'
+      button.textContent = '取回原输入'
+      button.title = '复制到输入框，不会自动发送或重复执行工具'
+      button.addEventListener('click', async () => {
+        const available = () => {
+          const draft = composerMessage()
+          return currentSession() === session && !draft.text && !draft.images.length && !chatUploads
+        }
+        if (!available()) { await alertDialog('请先保留或清空当前草稿，再取回原输入。'); return }
+        const parts = extractUserContent(user.content)
+        try {
+          parts.images = await Promise.all(parts.images.map(async (image) => {
+            if (typeof image === 'string') return image
+            const value = await window.dsh.readAsset(image.assetId)
+            if (!value?.dataUrl) throw new Error('ATTACHMENT_NOT_FOUND')
+            return value.dataUrl
+          }))
+        } catch (_) { if (currentSession() === session) await alertDialog('原输入的图片不可用，请重新添加后发送。'); return }
+        if (!available()) return
+        restoreComposer(parts)
+        byId('input').focus()
+      })
+      details.appendChild(button)
+    }
+  }
 }
 
 /* UI 过程按模型回复定位；不进入发给模型的 messages，也不参与执行状态迁移。 */
@@ -1028,8 +1083,9 @@ function recordProcessTimeline(sessionId, event) {
   const processTypes = ['assistant:thinking', 'assistant:retry', 'tool:start', 'tool:result', 'notice', 'capability:missing']
   const isProcess = processTypes.indexOf(event.type) !== -1
   if (not(isProcess) && event.type !== 'assistant:message' && event.type !== 'finished') return
+  const stopped = event.type === 'finished' && (event.cancelled || event.execution?.status === 'cancelled')
   if (not(Array.isArray(session.processTimeline))) {
-    if (not(isProcess)) return
+    if (!isProcess && !stopped) return
     const resumed = sessionId === state.currentSessionId && state.currentThinking && state.thinkingBase === ''
       && state.currentThinking.innerHTML === session.processHtml
     session.legacyProcessHtml = resumed ? '' : (session.processHtml || '')
@@ -1043,7 +1099,7 @@ function recordProcessTimeline(sessionId, event) {
     if (traceContent) {
       const step = activeTimelineStep(traceContent)
       if (step) {
-        const status = event.execution && event.execution.status
+        const status = event.cancelled ? 'cancelled' : event.execution?.status
         closeTimelineStep(step, status === 'cancelled' ? 'cancelled' : status === 'failed' || status === 'timed_out' ? false : true)
         if (sessionId === state.currentSessionId) saveThinkingProcess(traceContent)
       }
@@ -1054,9 +1110,27 @@ function recordProcessTimeline(sessionId, event) {
       entry = entries[entries.length - 1]
     }
     const messages = Array.isArray(event.messages) ? event.messages : []
+    if (stopped) {
+      const execution = event.execution
+      if (execution?.id && entries.some(item => item.turnId === execution.id)) return
+      if (!entry || entry.beforeText || entry.status) {
+        entry = { html: '', beforeText: '', afterMessage: messages.length }
+        entries.push(entry)
+      }
+      const userIndex = event.stoppedUserIndex
+      const elapsed = Date.parse(execution?.endedAt) - Date.parse(execution?.startedAt)
+      Object.assign(entry, {
+        status: 'cancelled', turnId: execution?.id || '',
+        endMessage: Array.isArray(event.messages) ? messages.length : (session.messages || []).length,
+        userIndex: execution?.id && Number.isInteger(userIndex) && messages[userIndex]?.role === 'user' ? userIndex : -1,
+        elapsedMs: Number.isFinite(elapsed) ? Math.max(0, elapsed) : -1
+      })
+      saveSessionStore()
+      return
+    }
     const lastAssistant = messages.slice().reverse().find((item) => item.role === 'assistant' && typeof item.content === 'string' && item.content)
     const text = event.text || (lastAssistant && lastAssistant.content)
-    if (entry && not(entry.beforeText) && text) {
+    if (entry && !entry.status && not(entry.beforeText) && text) {
       entry.beforeText = String(text)
       saveSessionStore()
     }
@@ -1066,7 +1140,7 @@ function recordProcessTimeline(sessionId, event) {
   // Live messages are not reconciled until finished; do not mutate Agent history
   // or introduce a separate progress store just to restore the plan card.
   if (event.type === 'tool:result' && typeof event.result === 'string' && event.result.startsWith('[agent-plan:v1]')) {
-    if (not(entry) || entry.beforeText) {
+    if (not(entry) || entry.beforeText || entry.status) {
       entry = { html: '', beforeText: '', afterMessage: Array.isArray(session.messages) ? session.messages.length : 0 }
       entries.push(entry)
     }
@@ -1079,7 +1153,7 @@ function recordProcessTimeline(sessionId, event) {
 function saveProcessTimelineContent(session, html) {
   const entries = session.processTimeline
   let entry = entries[entries.length - 1]
-  if (not(entry) || entry.beforeText) {
+  if (not(entry) || entry.beforeText || entry.status) {
     entry = { html: '', beforeText: '', afterMessage: Array.isArray(session.messages) ? session.messages.length : 0 }
     entries.push(entry)
   }
@@ -1109,7 +1183,10 @@ let historyJob = null
    同一轮多段过程会共用这个值。先按回复顺序定位，再按页面范围取用，
    不把这个下界当成分页位置，也不把后续页的过程在回填时提前 flush。 */
 function locateProcessTimeline(entries, list) {
-  const pending = entries.slice(), located = []
+  const pending = entries.filter(entry => entry.status !== 'cancelled'), located = []
+  for (const entry of entries) if (entry.status === 'cancelled') {
+    located.push({ ...entry, beforeMessage: Math.min(entry.endMessage, list.length) })
+  }
   for (let index = 0; index < list.length; index += 1) {
     const message = list[index]
     if (message.role !== 'assistant' || not(message.content)) continue
@@ -1121,7 +1198,7 @@ function locateProcessTimeline(entries, list) {
   }
   // Unfinished/orphaned records belong only to the end of the conversation.
   for (const entry of pending) located.push(Object.assign({}, entry, { beforeMessage: list.length }))
-  return located
+  return located.sort((a, b) => a.beforeMessage - b.beforeMessage)
 }
 function publishedHtmlByReply(list) {
   const replies = new Map(), pending = new Set(), files = new Map()
@@ -1219,6 +1296,10 @@ function renderMessageContent(ctx, index) {
   const toolName = message.name || ctx.toolNames.get(message.tool_call_id)
   if (message.role === 'tool') renderToolCard(toolName, message.content)
   if (ctx.timeline) {
+    while (ctx.remaining.length && ctx.remaining[0].beforeMessage === index) {
+      const entry = ctx.remaining.shift()
+      if (entry.html || entry.status) addThinkingBlock(entry.html, entry, ctx.session)
+    }
     if (message.role === 'user') addUserBubble(message.content)
     if (message.role === 'tool' && message.content && index < ctx.legacyCount) {
       const content = document.createElement('div')
@@ -1227,10 +1308,6 @@ function renderMessageContent(ctx, index) {
     }
     if (message.role !== 'assistant' || not(message.content)) return
     const text = Array.isArray(message.content) ? extractUserContent(message.content).text : message.content
-    while (ctx.remaining.length && ctx.remaining[0].beforeMessage === index) {
-      const entry = ctx.remaining.shift()
-      if (entry.html) addThinkingBlock(entry.html)
-    }
     if (text || hasUiBlocks(message)) renderAssistantMessage(ctx, index, text)
     return
   }
@@ -1290,7 +1367,16 @@ function appendPublishedHtml(ctx, index, body) {
 function renderAssistantMessage(ctx, index, text) {
   const message = ctx.list[index]
   if (!hasUiBlocks(message)) {
-    if (text) appendPublishedHtml(ctx, index, addBubble('assistant', text, { markdown: true }))
+    if (text) {
+      const body = addBubble('assistant', text, { markdown: true })
+      if (message.rewritten === true) {
+        const label = document.createElement('span')
+        label.className = 'muted'
+        label.textContent = '重新组织的回答（未执行工具）'
+        body.parentNode.insertBefore(label, body)
+      }
+      appendPublishedHtml(ctx, index, body)
+    }
     return
   }
   const body = addBubble('assistant', '', { markdown: true, noActions: true })
@@ -1329,8 +1415,8 @@ function flushRenderContext(ctx) {
     const remaining = ctx.remaining
     ctx.remaining = []
     for (const entry of remaining) {
-      if (ctx.runningHere && not(entry.beforeText)) ctx.activeHtml += entry.html || ''
-      else if (entry.html) addThinkingBlock(entry.html)
+      if (ctx.runningHere && !entry.beforeText && !entry.status) ctx.activeHtml += entry.html || ''
+      else if (entry.html || entry.status) addThinkingBlock(entry.html, entry, ctx.session)
     }
     return
   }
@@ -1352,7 +1438,9 @@ function renderMessages(session) {
   const list = session && Array.isArray(session.messages) ? session.messages : []
   const processHtml = session && session.processHtml ? session.processHtml : ''
   if (window.agentUI) window.agentUI.planFromMessages(list, session && session.processTimeline)
-  if (list.length === 0 && !(window.workflowChat && window.workflowChat.hasRuns(session)) && not(currentRunning()) && window.agentUI) window.agentUI.empty(messagesContent())
+  if (list.length === 0 && !(window.workflowChat && window.workflowChat.hasRuns(session)) && not(currentRunning()) && window.agentUI) {
+    window.agentUI.empty(messagesContent(), getProjectName(session ? (session.scope === 'project' ? session.projectId : '') : state.activeProjectId))
+  }
   if (session && session.memory && session.memory.text) {
     const memoryDetails = document.createElement('details')
     memoryDetails.className = 'thinking-block memory-block'
@@ -1383,6 +1471,12 @@ function renderMessages(session) {
     if (start === 0 && session && session.legacyProcessHtml) addThinkingBlock(session.legacyProcessHtml)
     renderRange(ctx, start, total)
     flushRenderContext(ctx)
+    if (!runningHere && list.length && session?.lastExecution?.status === 'failed') renderFailedTurn(session)
+    if (!runningHere && session && workspaceRejections.has(session.id)) renderWorkspaceRejection(session)
+    if (session && attachmentRejections.has(session)) {
+      const body = addBubble('error', '有一条消息因附件不可用而未发送。请移除失效附件，或重新添加后再发送。', { noActions: true })
+      body.parentNode.dataset.attachmentRejection = ''
+    }
   } finally {
     renderTarget = null
   }
@@ -1770,7 +1864,7 @@ function resolveApproval(approved, scope) {
   byId('approvalModal').classList.add('hidden')
   if (state.approvalFocus && typeof state.approvalFocus.focus === 'function') state.approvalFocus.focus()
   state.approvalFocus = null
-  resolver(approved === undefined ? null : { approved, scope })
+  resolver(approved == null ? null : { approved: approved === true, scope: scope || 'once' })
 }
 
 /* 授权请求的统一入口：排队拿弹窗。
@@ -1805,11 +1899,10 @@ async function pumpApprovalQueue() {
   pumpApprovalQueue()
 }
 
-/* 服务端已结算的请求仅关闭卡片，不能当成用户点了拒绝。 */
 function expireApproval(approvalId) {
   const id = String(approvalId || '')
   if (id === '') return
-  if (state.approvalCurrentId === id) resolveApproval()
+  if (state.approvalCurrentId === id) resolveApproval(null)
   const rest = []
   for (const item of state.approvalQueue) {
     if (item.requestId === id) item.resolve(null)
@@ -2283,7 +2376,9 @@ function syncFilePanelContext() {
     projectId: project ? project.id : '',
     projectName: project ? getProjectName(project.id) : '',
     folders: project ? project.folders || [] : [],
-    workspacePath: state.workspacePath || ''
+    workspacePath: sessionWorkspacePath(session),
+    openWorkspace: () => openFolderAction(sessionWorkspacePath(currentSession()), '目录路径已复制').catch(error => setStatus(formatError(error.message))),
+    chooseWorkspace: () => chooseDefaultWorkspace()
   })
 }
 
@@ -2306,6 +2401,7 @@ async function refreshState() {
   const next = await window.dsh.getState()
   state.settings = next.settings
   state.workspacePath = next.workspacePath
+  hideStaleWorkspaceNotice()
   renderSkills(next.skills)
   renderPlugins(next.plugins, next.tools)
   renderModelSelect()
@@ -2332,13 +2428,14 @@ async function setWorkspacePath(target) {
   setStatus('workspace changed')
 }
 
-async function addModel() {
-  const current = activeModel() || {}
+async function addModel(template) {
+  const local = template === 'ollama'
+  const current = local ? {} : activeModel() || {}
   const models = (state.settings && Array.isArray(state.settings.models)) ? state.settings.models : []
   const id = 'model_' + Date.now().toString(36)
   const model = {
     id,
-    name: '\u65b0\u6a21\u578b ' + (models.length + 1),
+    name: local ? '\u672c\u5730 Ollama' : '\u65b0\u6a21\u578b ' + (models.length + 1),
     baseURL: current.baseURL || 'http://127.0.0.1:11434/v1',
     apiKey: current.apiKey || 'ollama',
     model: '',
@@ -2574,9 +2671,24 @@ async function removeProvider(id) {
   setStatus('model changed')
 }
 
+function embeddingProbe(provider, name) {
+  if (!/11434|ollama/i.test(provider.baseURL || '') || typeof window.dsh.listModels !== 'function') return null
+  return Promise.resolve().then(() => window.dsh.listModels({ baseURL: provider.baseURL, apiKey: provider.apiKey, model: name }))
+    .then(details => details?.chatSupported === false, () => false)
+}
+
+let modelSelectionAttempt = 0
 async function selectProviderModel(providerId, name) {
   const model = providerById(providerId)
   if (not(model)) return
+  const attempt = ++modelSelectionAttempt
+  const probe = embeddingProbe(model, name)
+  const embedding = probe && await probe
+  if (attempt !== modelSelectionAttempt || model !== providerById(providerId)) return
+  if (embedding) {
+    await alertDialog('「' + name + '」是向量模型，不能用于聊天。请选择支持对话的模型。')
+    return
+  }
   /* 点的是这家自己那个 model 名（只有单模型的供应商几乎必然命中）→ 不用改 provider 的 model 字段，
      但**显示必须照样刷新**：早返回分支以前只调了 renderProviderList，输入框上的标签原地不动，
      看起来就是「切了没生效」。 */
@@ -2967,11 +3079,14 @@ function attachBubbleActions(wrapper, role, body) {
       setStatus('\u5df2\u586b\u5165\u8f93\u5165\u6846\uff0c\u53ef\u7f16\u8f91\u540e\u91cd\u65b0\u53d1\u9001')
     })
   } else {
-    make('refresh', '重新生成回答', () => {
-      if (currentRunning()) { setStatus('请先停止当前任务'); return }
-      const latest = (currentSession() && currentSession().messages || []).slice().reverse().find((item) => item.role === 'assistant' && item.content)
-      if (latest && latest.content !== bubblePlainText(wrapper, role, body)) { setStatus('请对最新一条回答执行重新生成'); return }
-      setInputContent('请基于已有上下文与工具结果重新组织上一条回答，不执行新的工具操作。'); sendMessage()
+    if (typeof window.dsh.rewriteChat === 'function') make('refresh', '重新组织最新回答（不执行工具）', button => {
+      const session = currentSession()
+      if (!session || wrapper !== Array.from(messagesContent().querySelectorAll('.bubble.assistant')).filter(item => item.querySelector('.bubble-actions')).at(-1) ||
+          session.messages?.at(-1)?.content !== bubblePlainText(wrapper, role, body)) {
+        setStatus('请对最新一条纯文字回答执行重新组织')
+        return
+      }
+      rewriteAnswer(session, button)
     })
     make('check', '有帮助（仅保存在本地）', () => {
       const session = currentSession(); if (!session) return
@@ -3007,6 +3122,7 @@ function attachBubbleActions(wrapper, role, body) {
       } else {
         wrapper.remove()
       }
+      messagesContent().querySelector('.bubble[data-failed-turn] .turn-retry')?.remove()
       setStatus('\u6d88\u606f\u5df2\u5220\u9664')
     })
   }
@@ -3072,18 +3188,45 @@ function addUserBubble(content) {
     body.appendChild(textBox)
   }
   for (const file of files) {
+    const card = document.createElement('details')
+    card.className = 'sent-attachment'
+    const summary = document.createElement('summary')
+    summary.textContent = '输入附件 · ' + file.name
+    const preview = document.createElement('div')
+    preview.className = 'sent-attachment-preview'
+    preview.setAttribute('aria-live', 'polite')
+    card.addEventListener('toggle', async () => {
+      if (!card.open) return
+      if (typeof window.dsh.previewChatAttachment !== 'function') {
+        preview.textContent = '当前宿主不提供附件预览，请打开原件。'
+        return
+      }
+      preview.textContent = '正在读取附件…'
+      try {
+        const result = await window.dsh.previewChatAttachment(file.id)
+        if (!card.open || !card.isConnected) return
+        preview.textContent = result.text || '当前格式没有可预览的文本，请打开或下载原件。'
+        if (result.nextOffset !== null && result.nextOffset !== undefined || result.truncated) preview.textContent += '\n\n（仅显示开头内容，完整内容请查看原件。）'
+      } catch (error) {
+        if (!card.isConnected) return
+        preview.textContent = String(error.message).includes('ATTACHMENT_NOT_FOUND')
+          ? '原件已不可用，请重新添加文件。' : '暂时无法读取此附件，可尝试打开或下载原件。'
+      }
+    })
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'pill-button'
-    button.textContent = file.name
-    button.title = '打开原件'
+    button.textContent = window.dsh.isDesktop ? '打开原件' : '下载原件'
     button.addEventListener('click', async () => {
       try {
         const error = await window.dsh.openChatAttachment(file.id)
-        if (error) addBubble('error', error)
-      } catch (error) { addBubble('error', error.message) }
+        if (error) preview.textContent = '无法打开原件：' + error
+      } catch (_) { preview.textContent = '无法打开原件，请确认文件仍可用。' }
     })
-    body.appendChild(button)
+    card.appendChild(summary)
+    card.appendChild(preview)
+    card.appendChild(button)
+    body.appendChild(card)
   }
   return body.parentElement || body
 }
@@ -3129,9 +3272,126 @@ function addToolResult(name, result) {
   addBubble('tool-result', name + '\n' + result)
 }
 
+function canRetryFailedTurn(session, execution) {
+  return execution?.status === 'failed' && execution.id && execution.retry?.messageCount === session.messages.length &&
+    session.messages.at(-1)?.role === 'user' && typeof window.dsh.retryChat === 'function' &&
+    (sessionWorkspacePath(session) || session.knowledgeBaseId)
+}
+
+function hideStaleWorkspaceNotice() {
+  if (!workspaceRejections.has(state.currentSessionId)) return
+  const session = currentSession()
+  if (session && workspaceRejections.get(session.id) !== sessionWorkspacePath(session)) {
+    const notice = messagesContent().querySelector('.bubble[data-workspace-rejection]')
+    if (!notice) return
+    const focused = notice.contains(document.activeElement)
+    notice.remove()
+    if (focused) byId('input').focus()
+  }
+}
+
+function renderWorkspaceRejection(session) {
+  const workspace = workspaceRejections.get(session.id)
+  if (!workspace || workspace !== sessionWorkspacePath(session)) return
+  const body = addBubble('error', '工作区目录不可用，本条消息未发送：' + workspace, { noActions: true })
+  body.parentNode.dataset.workspaceRejection = ''
+  const reselect = document.createElement('button')
+  reselect.type = 'button'
+  reselect.className = 'turn-retry'
+  reselect.textContent = '重选目录'
+  reselect.addEventListener('click', () => reselectChatWorkspace(session, workspace))
+  body.appendChild(reselect)
+}
+
+function renderFailedTurn(session) {
+  const execution = session.lastExecution
+  const body = addBubble('error', formatError(execution.reason || '执行失败'), { noActions: true })
+  body.parentNode.dataset.failedTurn = execution.id || ''
+  if (!canRetryFailedTurn(session, execution)) return
+  const retry = document.createElement('button')
+  retry.type = 'button'
+  retry.className = 'turn-retry'
+  retry.textContent = '重试此条'
+  retry.addEventListener('click', () => retryFailedTurn(session, execution.id, retry))
+  body.appendChild(retry)
+}
+
+async function rewriteAnswer(session, button) {
+  const { id, status } = session.lastExecution || {}
+  const sessionId = session.id
+  const available = () => currentSession() === session && !isSessionRunning(sessionId) && session.lastExecution?.id === id
+  if (!id || status !== 'completed' || !available() || pendingDispatches.has(sessionId) || state.pendingMessages.some(item => item.sessionId === sessionId)) {
+    setStatus('请等当前任务和队列结束后，再重新组织最新回答。')
+    return
+  }
+  pendingDispatches.add(sessionId)
+  button.disabled = true
+  try {
+    const active = activeModel()
+    if (!active?.model || !active.baseURL) { setStatus('请先配置聊天模型'); return }
+    const probe = embeddingProbe(active, active.model)
+    if (probe && await probe) { setStatus('当前是向量模型，无法重新组织回答'); return }
+    if (!available() || active !== activeModel()) return
+    addRun(sessionId)
+    state.liveRun = true
+    applyRunState()
+    beginThinking('正在重新组织回答，不会执行工具。')
+    await window.dsh.rewriteChat(sessionId, id, sessionWorkspacePath(session))
+  } catch (error) {
+    removeRun(sessionId)
+    if (currentSession() === session) {
+      state.liveRun = false
+      renderMessages(session)
+      setStatus(formatError(error.message))
+    }
+  } finally {
+    pendingDispatches.delete(sessionId)
+    button.disabled = false
+    applyRunState()
+    if (state.pendingMessages.length) scheduleQueueFlush()
+  }
+}
+
+async function retryFailedTurn(session, turnId, button) {
+  const sessionId = session.id
+  const here = () => state.currentSessionId === sessionId
+  if (!here() || isSessionRunning(sessionId) || pendingDispatches.has(sessionId) ||
+    session.lastExecution?.id !== turnId || !canRetryFailedTurn(session, session.lastExecution)) return
+  pendingDispatches.add(sessionId)
+  button.disabled = true
+  try {
+    const uiCapabilities = generativeUiChat ? await generativeUiChat.capabilities() : null
+    if (!here() || isSessionRunning(sessionId) || session.lastExecution?.id !== turnId || !canRetryFailedTurn(session, session.lastExecution)) return
+    button.closest('.bubble.error').remove()
+    addRun(sessionId)
+    state.liveRun = true
+    if (window.agentUI) window.agentUI.clearPlan()
+    applyRunState()
+    beginThinking('正在重试…')
+    scheduleWaitingHint()
+    await window.dsh.retryChat(sessionId, turnId, uiCapabilities, sessionWorkspacePath(session))
+  } catch (error) {
+    removeRun(sessionId)
+    if (here()) {
+      state.liveRun = false
+      renderMessages(session)
+      setStatus(formatError(error.message))
+    }
+  } finally {
+    pendingDispatches.delete(sessionId)
+    button.disabled = false
+    applyRunState()
+    if (state.pendingMessages.length) scheduleQueueFlush()
+  }
+}
+
 function formatError(message) {
   const value = String(message || '\u672a\u77e5\u9519\u8bef')
   if (value === 'BUSY' || value.includes('BUSY')) return 'Agent \u6b63\u5728\u5904\u7406\u4e0a\u4e00\u6761\u4efb\u52a1\uff0c\u8bf7\u70b9\u51fb\u505c\u6b62\u6216\u7a0d\u540e\u91cd\u8bd5'
+  if (value.includes('TURN_REWRITE_UNAVAILABLE')) return '此操作只适用于最新一条已完成的纯文字回答。'
+  if (value === 'TURN_REWRITE_TEXT_REQUIRED') return '模型没有返回可用文字，未执行任何工具，原回答已保留。'
+  if (value === 'TURN_RETRY_UNAVAILABLE') return '这条失败的请求已不是可重试的最新消息。'
+  if (value === 'TURN_RETRY_WORKSPACE_CHANGED') return '工作区已变化，请切回原工作区后再重试。'
   if (value.startsWith('MODEL_OUTPUT_LOOP:')) return '模型陷入重复叙述、未产生有效进展，已停止。可调整任务或更换模型后重试；请以工具结果确认已完成的操作。'
   if (value.startsWith('MODEL_RECONNECT_EXHAUSTED:')) return '模型连接多次中断，自动重连已停止。已完成的工具结果已保留，请检查网络后在当前会话继续。'
   if (value.startsWith('LLM_TOOL_CALL_INCOMPLETE:')) return '模型输出达到长度限制，工具调用未完成，因此没有执行。请调整模型输出上限后在当前会话继续。'
@@ -3463,7 +3723,7 @@ function refreshTimelineSummary(details, content, running) {
   if (parts.spinner) parts.spinner.classList.toggle('is-on', Boolean(running))
   const ms = running ? timelineLiveMs(content) : timelineTotalMs(content)
   /* 不足 1 秒不写：0.5s 刷新一次，冒出「0ms / 500ms」比空着更像坏掉了。 */
-  const timeText = ms >= 1000 ? formatDuration(ms) : ''
+  const timeText = ms >= 1000 ? '步骤累计 ' + formatDuration(ms) : ''
   if (parts.time && parts.time.textContent !== timeText) parts.time.textContent = timeText
   if (window.agentUI && window.agentUI.positionPlan) window.agentUI.positionPlan()
 }
@@ -3740,17 +4000,17 @@ function updateRunStatus() {
   if (label && label.textContent !== nextLabel) label.textContent = nextLabel
   const active = state.currentThinking && activeTimelineStep(state.currentThinking)
   if (active) { const dur = active.querySelector('.tl-dur'); const start = Number(active._startAt || active.getAttribute('data-started-at')); if (dur && start) dur.textContent = formatDuration(Date.now() - start) }
-  box.classList.toggle('timeline-status-covered', Boolean(state.currentThinking && timelineStepCount(state.currentThinking)))
   if (state.currentThinking) refreshTimeline(state.currentThinking)
   const time = byId('runStatusTime')
   const execution = currentSession() && currentSession().lastExecution
   const savedStart = execution && execution.status === 'running' && Date.parse(execution.startedAt)
-  if (time) time.textContent = formatDuration(savedStart ? Date.now() - savedStart : state.runStartedAt ? Date.now() - state.runStartedAt : 0)
+  const start = savedStart || state.runStartedAt.get(state.currentSessionId)
+  if (time) time.textContent = start ? '总等待 ' + formatDuration(Math.max(0, Date.now() - start)) : ''
 }
 
 function startRunStatus() {
   if (not(currentRunning())) return
-  if (not(state.runStartedAt)) state.runStartedAt = Date.now()
+  if (!state.runStartedAt.has(state.currentSessionId)) state.runStartedAt.set(state.currentSessionId, Date.now())
   updateRunStatus()
   if (state.runStatusTimer) return
   state.runStatusTimer = setInterval(updateRunStatus, RUN_STATUS_TICK)
@@ -3761,7 +4021,6 @@ function stopRunStatus() {
     clearInterval(state.runStatusTimer)
     state.runStatusTimer = null
   }
-  state.runStartedAt = 0
   const box = byId('runStatus')
   if (box) box.classList.add('hidden')
 }
@@ -3792,7 +4051,8 @@ function settleRun(sessionId, event) {
   liveReplies.delete(targetId)
   /* finished 里带的是服务器手里的权威消息：断线期间丢掉的增量靠它一次补齐。
      注意别用空数组覆盖 —— 没有 messages 字段（比如 reset）就只摘运行标记。 */
-  if (Array.isArray(event.messages)) updateSessionMessages(targetId, event.messages, event.memory)
+  if (Array.isArray(event.messages)) updateSessionMessages(targetId, event.messages, event.memory,
+    event.execution?.status === 'cancelled' ? event.execution.id : undefined)
   const completedSession = findSessionById(targetId)
   if (completedSession && event.execution) { completedSession.lastExecution = event.execution; saveSessionStore() }
   removeRun(targetId)
@@ -3803,14 +4063,15 @@ function settleRun(sessionId, event) {
   if (isCurrent) {
     const status = byId('statusLine')
     if (status && /^(模型连接中断，|正在重新连接模型服务|模型已响应，继续执行)/.test(String(status.textContent || ''))) setStatus('ready')
-    endThinking(event.execution && event.execution.status === 'cancelled' ? '已停止' : event.execution && event.execution.status === 'failed' ? '执行失败' : '')
+    const outcome = event.cancelled ? 'cancelled' : event.execution?.status
+    endThinking(outcome === 'cancelled' ? '已停止' : outcome === 'failed' ? '执行失败' : '')
     clearWaitingTimer()
     // UI notifications are provisional; the finished snapshot is authoritative.
     // Rebuild only conversations that contain UI, preserving the old fast path.
     const messages = event.messages
     const needsUiReconcile = generativeUiChat && (generativeUiChat.hasLive() || (Array.isArray(messages) &&
       (messages.some(hasUiBlocks) || publishedHtmlByReply(messages).has(messages.length - 1))))
-    if (state.liveRun !== true || needsUiReconcile) renderMessages(completedSession)
+    if (state.liveRun !== true || needsUiReconcile || outcome === 'failed' || outcome === 'cancelled' || event.retryRequestId) renderMessages(completedSession)
     state.liveRun = false
     if (generativeUiChat && event.ui) generativeUiChat.interaction(event.ui)
   }
@@ -3821,7 +4082,7 @@ function settleRun(sessionId, event) {
 }
 
 async function handleEvent(event) {
-  if (not(event) || not(event.type)) return
+  if (not(event) || not(event.type) || event.rejectedRetry) return
   if (event.type.startsWith('workflows:')) {if(window.workflowUI)window.workflowUI.refresh();return}
   if (event.type.startsWith('knowledge:')) { if (window.knowledgeUI) window.knowledgeUI.refresh(true); return }
   if (event.type.startsWith('tasks:')) { if (window.scheduledTasks) window.scheduledTasks.onEvent(event); return }
@@ -4063,21 +4324,27 @@ async function restartWithGuidance(item, queued, clearDraft = () => {}) {
   }
 }
 
+function queueCanResume(item) {
+  return !item.held && !workspaceRejections.has(item.sessionId) && findSessionById(item.sessionId)
+}
+
 function scheduleQueueFlush() {
   if (state.queueTimer) clearTimeout(state.queueTimer)
+  state.queueTimer = null
+  if (!state.pendingMessages.some(queueCanResume)) return
   state.queueTimer = setTimeout(async () => {
     state.queueTimer = null
-    if (state.pendingMessages.length === 0) return
+    if (!state.pendingMessages.some(queueCanResume)) return
     await syncRunningState()
     flushPendingMessage()
-    if (state.pendingMessages.length) scheduleQueueFlush()
+    scheduleQueueFlush()
   }, 2000)
 }
 
 function flushPendingMessage() {
   if (state.runLimit > 0 && runningTotal() >= state.runLimit) return
   const index = state.pendingMessages.findIndex(item =>
-    findSessionById(item.sessionId) && !steeringRestarts.has(item.sessionId) && !isSessionRunning(item.sessionId) && !pendingDispatches.has(item.sessionId))
+    queueCanResume(item) && !steeringRestarts.has(item.sessionId) && !isSessionRunning(item.sessionId) && !pendingDispatches.has(item.sessionId))
   if (index < 0) return
   const next = state.pendingMessages.splice(index, 1)[0]
   if (next.bubble && typeof next.bubble.remove === 'function') next.bubble.remove()
@@ -4093,15 +4360,21 @@ async function syncRunningState() {
     if (window.agentUI) window.agentUI.connection(true)
     state.settings = next.settings || state.settings
     state.workspacePath = next.workspacePath || state.workspacePath
+    hideStaleWorkspaceNotice()
     state.runLimit = Number(next.maxConcurrentRuns) > 0 ? Number(next.maxConcurrentRuns) : state.runLimit
+    let redrawFailure = false
     if (next.executions) {
       let changed = false
       for (const id of Object.keys(next.executions)) {
         const session = findSessionById(id)
         if (!session) continue
         const receipt = executionReceipt(session)
+        const failed = session.lastExecution?.status === 'failed'
         session.lastExecution = next.executions[id]
-        if (executionReceipt(session) !== receipt) changed = true
+        if (executionReceipt(session) !== receipt) {
+          changed = true
+          if (id === state.currentSessionId && (failed || session.lastExecution?.status === 'failed')) redrawFailure = true
+        }
       }
       if (changed) saveSessionStore()
     }
@@ -4110,7 +4383,9 @@ async function syncRunningState() {
     const previousRuns = JSON.stringify(state.runs)
     applyRuns(next.runningSessions, next.running)
     if (JSON.stringify(state.runs) !== previousRuns) syncSessionBadges()
-    applyRunState()
+    if (redrawFailure && !currentRunning() && !pendingDispatches.has(state.currentSessionId)) renderMessages(currentSession())
+    const cancelled = next.executions?.[state.currentSessionId]?.status === 'cancelled'
+    applyRunState(cancelled ? '已停止' : '')
     return currentRunning()
   } catch (error) {
     if (window.agentUI) window.agentUI.connection(false, error.message)
@@ -4161,15 +4436,38 @@ function updateComposerRunHint() {
   const full = state.runLimit > 0 && total >= state.runLimit && not(currentRunning())
   hint.classList.toggle('hidden', !full && !queued)
   if (queued) {
-    hint.textContent = queued + ' 条后续消息排队中，将按顺序发送'
-    for (const item of state.pendingMessages.filter(item => item.sessionId === state.currentSessionId)) {
+    const queuedItems = state.pendingMessages.filter(item => item.sessionId === state.currentSessionId)
+    const workspaceBlocked = workspaceRejections.has(state.currentSessionId)
+    const header = document.createElement('span')
+    header.className = 'composer-queue-status'
+    header.textContent = workspaceBlocked ? '待发送消息已暂停，请确认目录后手动发送'
+      : queuedItems.some(item => item.held) ? '有未发送消息可取回' : queued + ' 条后续消息排队中，将按顺序发送'
+    header.title = header.textContent
+    hint.textContent = ''
+    hint.appendChild(header)
+    for (const item of queuedItems) {
+      const held = item.held || workspaceBlocked
       const row = document.createElement('div')
       row.className = 'composer-queued-message'
       const preview = document.createElement('span')
-      preview.textContent = [item.text, item.images.length && item.images.length + ' 张图片'].filter(Boolean).join(' · ')
+      const draft = splitChatAttachments(item.text)
+      preview.textContent = [draft.text, draft.files.length && draft.files.length + ' 个附件', item.images.length && item.images.length + ' 张图片'].filter(Boolean).join(' · ')
       preview.title = preview.textContent
       row.appendChild(preview)
-      for (const [label, action] of [['立即引导', () => restartWithGuidance(item, true)], ['删除', () => removeQueuedMessage(item)]]) {
+      const take = () => {
+        const current = composerMessage()
+        if (current.text || current.images.length || chatUploads) {
+          setStatus('请先处理输入框中已有的草稿，再取回这条消息')
+          return
+        }
+        if (state.currentSessionId !== item.sessionId || !state.pendingMessages.includes(item)) return
+        clearedSendDrafts.delete(item.sessionId)
+        restoreComposer(item)
+        removeQueuedMessage(item)
+        byId('input').focus()
+      }
+      const primary = held ? ['取回草稿', take] : ['立即引导', () => restartWithGuidance(item, true)]
+      for (const [label, action] of [primary, ['删除', () => removeQueuedMessage(item)]]) {
         const button = document.createElement('button')
         button.type = 'button'
         button.textContent = label
@@ -4186,10 +4484,10 @@ function updateComposerRunHint() {
 }
 
 /* 发送按钮支持后续消息，停止只作用于当前会话。 */
-function applyRunState() {
+function applyRunState(endLabel) {
   const running = currentRunning()
   if (window.agentUI) { window.agentUI.runState(running) }
-  if (not(running)) endThinking()
+  if (not(running)) endThinking(endLabel)
   updateComposerAction()
   const input = byId('input')
   if (input) {
@@ -4591,8 +4889,10 @@ function renderDefaultWorkspace() {
   const element = byId('defaultWorkspacePath')
   if (not(element)) return
   const actual = (state.settings && state.settings.recentWorkspacePath) || ''
-  element.textContent = shortenPath(actual)
+  element.textContent = actual || '未设置'
   element.title = actual
+  const copy = byId('copyDefaultWorkspace')
+  if (copy) copy.disabled = !actual
 }
 
 async function saveDefaultWorkspace(chosen) {
@@ -4601,6 +4901,7 @@ async function saveDefaultWorkspace(chosen) {
   button.disabled = true
   try {
     state.settings = await window.dsh.saveSettings({ recentWorkspacePath: chosen })
+    hideStaleWorkspaceNotice()
     renderDefaultWorkspace()
     const normalize = (value) => {
       const text = String(value).replace(/\\/g, '/').replace(/\/+$/, '')
@@ -4629,24 +4930,26 @@ async function resetDefaultWorkspace() {
   }
 }
 
-async function chooseDefaultWorkspace() {
+async function pickChatFolder(startPath, onSelect) {
+  if (window.dsh.isDesktop) {
+    const path = await window.dsh.pickFolder()
+    if (path) await onSelect(path)
+    return
+  }
+  if (typeof window.dsh.pickNativeFolder === 'function') {
+    let result
+    try { result = await window.dsh.pickNativeFolder() } catch (error) { /* 使用服务端目录浏览器回退。 */ }
+    if (result?.canceled) return
+    if (result?.path) { await onSelect(result.path); return }
+  }
+  await openDirBrowser(startPath, onSelect)
+}
+
+async function chooseDefaultWorkspace(onSelect = saveDefaultWorkspace) {
   const button = byId('chooseDefaultWorkspace')
   button.disabled = true
   try {
-    if (window.dsh.isDesktop) {
-      await saveDefaultWorkspace(await window.dsh.pickFolder())
-      return
-    }
-    if (typeof window.dsh.pickNativeFolder === 'function') {
-      let result
-      try { result = await window.dsh.pickNativeFolder() } catch (error) { /* 使用服务端目录浏览器回退。 */ }
-      if (result && result.canceled) return
-      if (result && result.path) {
-        await saveDefaultWorkspace(result.path)
-        return
-      }
-    }
-    await openDirBrowser((state.settings && state.settings.recentWorkspacePath) || '', saveDefaultWorkspace)
+    await pickChatFolder(recentWorkspaceFor(), onSelect)
   } catch (error) {
     await alertDialog(formatError(error && error.message ? error.message : String(error)))
   } finally {
@@ -4763,6 +5066,7 @@ function addComposerFile(file) {
 async function addComposerFiles(files) {
   if (chatUploads || !files.length) return
   const owner = state.currentSessionId
+  clearedSendDrafts.delete(owner)
   chatUploads += 1
   const pending = document.createElement('span')
   pending.setAttribute('role', 'status')
@@ -4842,13 +5146,14 @@ async function sendMessage(options = {}) {
   if (chatUploads && !queued) return
   const targetId = queued?.sessionId || state.currentSessionId
   const { text, images } = queued || composerMessage()
-  const visible = () => state.currentSessionId === targetId
-  const clearSentDraft = () => {
-    if (queued) return
-    const draft = visible() ? composerMessage() : composerDrafts.get(targetId)
-    if (draft?.text !== text || JSON.stringify(draft.images) !== JSON.stringify(images)) return
-    if (visible()) restoreComposer(null)
-    else composerDrafts.delete(targetId)
+  const clearSentDraft = (owner = targetId) => {
+    if (queued) return false
+    const here = state.currentSessionId === owner
+    const draft = here ? composerMessage() : composerDrafts.get(owner)
+    if (draft?.text !== text || JSON.stringify(draft.images) !== JSON.stringify(images)) return false
+    if (here) restoreComposer(null)
+    else composerDrafts.delete(owner)
+    return true
   }
   if (text === '' && images.length === 0) return
   /* 本地账本只是记忆，可能是遗留的假状态（事件流断线 / 错过 finished）。
@@ -4872,8 +5177,14 @@ async function sendMessage(options = {}) {
   }
   let session = targetId ? findSessionById(targetId) : currentSession()
   if (targetId && !session) return
-  if (not(sessionWorkspacePath(session)) && !session?.knowledgeBaseId) {
-    addBubble('error', '\u8bf7\u5148\u9009\u62e9\u6216\u65b0\u5efa\u672c\u5730\u5de5\u4f5c\u533a\u76ee\u5f55')
+  const workspace = sessionWorkspacePath(session)
+  if (!workspace && !session?.knowledgeBaseId) {
+    if (queued) {
+      workspaceRejections.set(targetId, '')
+      state.pendingMessages.unshift({ ...queued, held: true, bubble: null })
+      updateComposerRunHint()
+    }
+    if (state.currentSessionId === targetId) addBubble('error', '\u8bf7\u5148\u9009\u62e9\u6216\u65b0\u5efa\u672c\u5730\u5de5\u4f5c\u533a\u76ee\u5f55')
     return
   }
   const active = activeModel() || {}
@@ -4894,10 +5205,25 @@ async function sendMessage(options = {}) {
     state.activeProjectId = scope === 'project' ? session.projectId : ''
     if (scope === 'project') state.expandedProjects[session.projectId] = true
     saveCurrentSessionId(session.id)
+    renderWorkspaceList()
   }
   const sessionId = session ? session.id : ''
   pendingDispatches.add(sessionId)
   try {
+  const probe = embeddingProbe(active, active.model)
+  const embedding = probe && await probe
+  const selected = activeModel()
+  const modelChanged = selected?.id !== active.id || selected?.model !== active.model || selected?.baseURL !== active.baseURL || selected?.apiKey !== active.apiKey
+  if (embedding || modelChanged) {
+    if (queued) {
+      state.pendingMessages.unshift({ ...queued, held: true, bubble: null })
+      updateComposerRunHint()
+    }
+    if (state.currentSessionId === sessionId) addBubble('error', modelChanged
+      ? '聊天模型已更改，本条消息未发送，请确认模型后重新发送。'
+      : '当前是向量模型，不能用于聊天。本条消息未发送，请选择支持对话的模型。')
+    return
+  }
   const history = session && Array.isArray(session.messages) ? session.messages.slice() : []
   const memory = session && session.memory ? session.memory : undefined
   let workflowText=text
@@ -4909,13 +5235,11 @@ async function sendMessage(options = {}) {
     addBubble('error', '本次消息与附件过大，请减少附件或新建会话；草稿已保留。'); return
   }
   const userContent = buildUserContent(text, images)
-  if (session) {
-    /* 新一轮开始：把上一轮的思考块**收尾**（去掉「进行中」样式、标题改回「思考过程」），
-       但过程本身必须留着 —— 它已经累积在 session.processHtml 里。
-       这里以前写的是 session.processHtml = ''，等于每发一条消息就把整条会话的思考过程
-       全清掉，用户 2026-09-23 报的「思考过程还是会丢失」主因就是它（攒了多少轮都白攒）。 */
-    if (state.currentSessionId === sessionId) endThinking()
-    session.messages = session.messages.concat([{ role: 'user', content: userContent }])
+  const optimisticUser = { role: 'user', content: userContent }
+  if (state.currentSessionId === sessionId) endThinking()
+  session.messages = session.messages.concat([optimisticUser])
+  const recordSentMessage = () => {
+    if (session !== findSessionById(sessionId)) return
     maybeAutoTitle(session, splitChatAttachments(text).text || (images.length > 0 ? '\u56fe\u7247' : ''))
     rememberSentMessage(splitChatAttachments(text).text)
     session.updatedAt = new Date().toISOString()
@@ -4923,9 +5247,16 @@ async function sendMessage(options = {}) {
     renderWorkspaceList()
   }
   const here = () => state.currentSessionId === sessionId
+  if (!queued || options.restart) {
+    attachmentRejections.delete(session)
+    if (here()) messagesContent().querySelector('.bubble[data-attachment-rejection]')?.remove()
+  }
+  if (here()) {
+    messagesContent().querySelector('.bubble[data-failed-turn]')?.remove()
+    messagesContent().querySelector('.bubble[data-workspace-rejection]')?.remove()
+  }
   const userBubble = here() ? addUserBubble(userContent) : null
-  if (!targetId && here()) restoreComposer(null)
-  else clearSentDraft()
+  if (clearSentDraft(sessionId)) clearedSendDrafts.add(sessionId)
   if (here() && window.agentUI) window.agentUI.clearPlan()
   addRun(sessionId)
   if (here()) state.liveRun = true
@@ -4938,15 +5269,43 @@ async function sendMessage(options = {}) {
      POOL_BUSY：整个池满了（设置里的并发上限）→ 不排队，排队也等不到，
      直接告诉用户把上限调大或稍后再发。 */
   let isBusy = false
+  let rejectedBeforeRun = false
   try {
     const uiCapabilities = generativeUiChat ? await generativeUiChat.capabilities() : null
-    await window.dsh.send(workflowText, history, images, memory, sessionId, uiCapabilities, sessionWorkspacePath(session))
+    await window.dsh.send(workflowText, history, images, memory, sessionId, uiCapabilities, workspace)
+    workspaceRejections.delete(sessionId)
+    recordSentMessage()
   } catch (error) {
     if (state.currentSessionId === sessionId) state.liveRun = false
     const message = error && error.message ? String(error.message) : String(error)
+    const ipcError = window.dsh.isDesktop && error?.status === undefined ? message : ''
+    const rejectedWorkspace = (error?.status === 400 && message === 'WORKSPACE_INVALID') ||
+      ipcError === "Error invoking remote method 'chat:send': Error: WORKSPACE_INVALID"
+    const rejectedAttachment = (error?.status === 404 && message === 'ATTACHMENT_NOT_FOUND') ||
+      (error?.status === 500 && message === 'ATTACHMENT_READ_FAILED') ||
+      ipcError === "Error invoking remote method 'chat:send': Error: ATTACHMENT_NOT_FOUND"
+    rejectedBeforeRun = rejectedWorkspace || rejectedAttachment
+    if (here()) endThinking()
+    if (rejectedBeforeRun) {
+      if (session !== findSessionById(sessionId)) return
+      if (session.messages.includes(optimisticUser)) {
+        session.messages = session.messages.filter(message => message !== optimisticUser)
+        saveSessionStore()
+      }
+      if (rejectedWorkspace) workspaceRejections.set(sessionId, workspace)
+      else attachmentRejections.add(session)
+      const current = here() ? composerMessage() : composerDrafts.get(sessionId)
+      const draft = { text, images }
+      if (!queued && clearedSendDrafts.has(sessionId) && !current?.text && !current?.images.length) {
+        if (here()) restoreComposer(draft)
+        else composerDrafts.set(sessionId, draft)
+      } else if (queued || current?.text !== text || JSON.stringify(current?.images) !== JSON.stringify(images)) {
+        state.pendingMessages.unshift({ ...draft, sessionId, held: true, bubble: null })
+      }
+      return
+    }
     const isPoolBusy = message.indexOf('POOL_BUSY') !== -1
     isBusy = not(isPoolBusy) && message.indexOf('BUSY') !== -1
-    if (here()) endThinking()
     if (isBusy || isPoolBusy) {
       /* 这条没跑起来：把乐观写进去的用户消息回滚，避免历史里留下重复的一条 */
       if (session) {
@@ -4964,16 +5323,19 @@ async function sendMessage(options = {}) {
       addBubble('error', '\u5e76\u53d1\u4f1a\u8bdd\u5df2\u8fbe\u4e0a\u9650\uff08' +
         (state.runLimit > 0 ? state.runLimit : '设置里配置的') +
         ' \u6761\uff09\uff0c\u8bf7\u7b49\u4e00\u6761\u8dd1\u5b8c\uff0c\u6216\u5230\u8bbe\u7f6e\u91cc\u8c03\u5927\u4e0a\u9650')
-    } else if (here()) {
-      addBubble('error', formatError(message))
+    } else {
+      recordSentMessage()
+      if (here()) addBubble('error', formatError(message))
     }
   } finally {
     /* 还排着队（SESSION_BUSY）就保持「在跑」的显示；否则摘掉本会话的运行标记 */
     if (not(isBusy)) removeRun(sessionId)
     else addRun(sessionId)
+    if (rejectedBeforeRun && here() && session === findSessionById(sessionId)) renderMessages(session)
     applyRunState()
   }
   } finally {
+    clearedSendDrafts.delete(sessionId)
     pendingDispatches.delete(sessionId)
     if (state.pendingMessages.length) scheduleQueueFlush()
   }
@@ -5096,17 +5458,26 @@ function renderProjectFolders() {
     open.setAttribute('aria-label', '\u6253\u5f00\u76ee\u5f55\uff1a' + folder)
     open.addEventListener('click', () => openProjectFolder(folder))
     row.appendChild(open)
-    const remove = document.createElement('button')
-    remove.className = 'folder-remove'
-    remove.textContent = 'x'
-    remove.addEventListener('click', () => removeProjectFolder(index))
-    row.appendChild(remove)
+    if (!replaceProjectRoot) {
+      const remove = document.createElement('button')
+      remove.className = 'folder-remove'
+      remove.textContent = 'x'
+      remove.addEventListener('click', () => removeProjectFolder(index))
+      row.appendChild(remove)
+    }
     list.appendChild(row)
   })
 }
 
-function openProjectModal(project) {
+let projectPriorFocus = null
+let replaceProjectRoot = false
+
+function openProjectModal(project, replaceRoot = false) {
   const editing = project && project.id ? project : null
+  projectPriorFocus = document.activeElement
+  replaceProjectRoot = replaceRoot
+  byId('projectAddFolder').textContent = replaceRoot ? '重选主目录' : '+ 添加工作目录'
+  byId('projectCreate').disabled = replaceRoot
   state.editingProjectId = editing ? editing.id : ''
   state.projectFolders = editing ? (editing.folders || []).slice() : []
   byId('projectModalTitle').textContent = editing ? '\u7f16\u8f91\u5de5\u4f5c\u533a' : '\u65b0\u5efa\u5de5\u4f5c\u533a'
@@ -5119,30 +5490,46 @@ function openProjectModal(project) {
 function closeProjectModal() {
   state.editingProjectId = ''
   state.projectFolders = []
+  replaceProjectRoot = false
   byId('projectModal').classList.add('hidden')
+  projectPriorFocus?.focus()
+  projectPriorFocus = null
 }
 
 async function addProjectFolder() {
-  if (window.dsh.isDesktop) {
-    const chosen = await window.dsh.pickFolder()
-    if (chosen) {
-      state.projectFolders.push(chosen)
+  const folders = state.projectFolders
+  try {
+    await pickChatFolder((replaceProjectRoot && folders[0]) || state.workspacePath || '', path => {
+      if (!modalVisible('projectModal') || state.projectFolders !== folders) return
+      if (replaceProjectRoot) {
+        folders[0] = path
+        byId('projectCreate').disabled = false
+      } else folders.push(path)
       renderProjectFolders()
-    }
+    })
+  } catch (error) {
+    await alertDialog(formatError(error.message))
+  }
+}
+
+async function reselectChatWorkspace(session, workspace) {
+  if (session.id !== state.currentSessionId || workspace !== sessionWorkspacePath(session)) return
+  if (session.scope === 'recent') {
+    await chooseDefaultWorkspace(async path => {
+      if (workspace !== recentWorkspaceFor()) return
+      await saveDefaultWorkspace(path)
+      const chosen = recentWorkspaceFor()
+      if (chosen && chosen !== workspace) await switchProjectContext({ id: '', folders: [chosen] }, session.id)
+    })
     return
   }
-  if (typeof window.dsh.pickNativeFolder === 'function') {
-    try {
-      const result = await window.dsh.pickNativeFolder()
-      if (result && result.canceled) return
-      if (result && result.path) {
-        state.projectFolders.push(result.path)
-        renderProjectFolders()
-        return
-      }
-    } catch (error) {}
+  const project = state.settings?.projects?.find(item => item.id === session.projectId)
+  if (project?.folders?.[0] !== workspace) {
+    setStatus('未找到该会话的项目主目录，请在工作区列表中检查项目设置')
+    return
   }
-  await openDirBrowser(state.workspacePath || '')
+  openProjectModal(project, true)
+  await addProjectFolder()
 }
 
 function removeProjectFolder(index) {
@@ -5191,30 +5578,57 @@ async function saveProjectFromModal() {
   setStatus('\u5de5\u4f5c\u533a\u5df2\u521b\u5efa')
 }
 
+let dirBrowserLoad = 0
+let dirPriorFocus = null
+
 async function openDirBrowser(startPath, onSelect) {
-  state.dirSelectCallback = onSelect || ((path) => {
-    state.projectFolders.push(path)
-    renderProjectFolders()
-  })
+  if (!modalVisible('dirBrowserModal')) dirPriorFocus = document.activeElement
+  state.dirSelectCallback = onSelect
+  const notice = byId('dirBrowserNotice')
+  notice.hidden = true
+  notice.textContent = ''
   byId('dirBrowserModal').classList.remove('hidden')
-  await loadDirBrowser(startPath)
+  await loadDirBrowser(startPath, true)
 }
 
-async function loadDirBrowser(target) {
+function closeDirBrowser() {
+  dirBrowserLoad += 1
+  state.dirSelectCallback = null
+  state.currentDirData = null
+  byId('dirBrowserModal').classList.add('hidden')
+  dirPriorFocus?.focus()
+  dirPriorFocus = null
+}
+
+async function loadDirBrowser(target, allowParent = false) {
+  const load = ++dirBrowserLoad
+  state.currentDirData = null
+  renderDirBrowser(null)
+  byId('dirBrowserCancel').focus()
   try {
-    const data = await window.dsh.listServerDir(target)
+    const data = await window.dsh.listServerDir(target, allowParent)
+    if (load !== dirBrowserLoad || !modalVisible('dirBrowserModal')) return
     state.currentDirData = data
+    if (data.unavailablePath) {
+      const notice = byId('dirBrowserNotice')
+      notice.textContent = '原目录不可用：' + data.unavailablePath + '。已打开可用的上级目录。'
+      notice.hidden = false
+    }
     renderDirBrowser(data)
   } catch (error) {
+    if (load !== dirBrowserLoad || !modalVisible('dirBrowserModal')) return
     await alertDialog(formatError(error && error.message ? error.message : String(error)))
   }
 }
 
 function renderDirBrowser(data) {
-  byId('dirBrowserPath').textContent = data.path || ''
+  byId('dirBrowserPath').textContent = data?.path || ''
+  byId('dirBrowserUp').disabled = !data?.parent
+  byId('dirBrowserNew').disabled = !data?.path
+  byId('dirBrowserSelect').disabled = !data?.path
   const list = byId('dirBrowserList')
   list.textContent = ''
-  const dirs = Array.isArray(data.dirs) ? data.dirs : []
+  const dirs = Array.isArray(data?.dirs) ? data.dirs : []
   for (const dir of dirs) {
     const button = document.createElement('button')
     button.className = 'dir-item'
@@ -5264,6 +5678,16 @@ function handleGlobalKeydown(event) {
   if (event.isComposing || event.keyCode === 229) return
   const active = document.activeElement
   const activeTag = active ? active.tagName : ''
+  const folderModal = modalVisible('dirBrowserModal') ? byId('dirBrowserModal') : modalVisible('projectModal') ? byId('projectModal') : null
+  if (event.key === 'Tab' && folderModal && !['approvalModal', 'confirmModal', 'textPromptModal'].some(modalVisible)) {
+    const controls = Array.from(folderModal.querySelectorAll('button, input')).filter(el => !el.disabled && el.tabIndex >= 0 && el.offsetParent !== null)
+    const index = controls.indexOf(active)
+    if (controls.length && (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1))) {
+      event.preventDefault()
+      controls[event.shiftKey ? controls.length - 1 : 0].focus()
+    }
+    return
+  }
   if (event.key === 'Escape') {
     if (modalVisible('approvalModal')) {
       event.preventDefault()
@@ -5280,14 +5704,14 @@ function handleGlobalKeydown(event) {
       byId('textPromptCancel').click()
       return
     }
+    if (modalVisible('dirBrowserModal')) {
+      event.preventDefault()
+      closeDirBrowser()
+      return
+    }
     if (modalVisible('projectModal')) {
       event.preventDefault()
       closeProjectModal()
-      return
-    }
-    if (modalVisible('dirBrowserModal')) {
-      event.preventDefault()
-      byId('dirBrowserModal').classList.add('hidden')
       return
     }
     if (modalVisible('settingsModal')) {
@@ -5322,14 +5746,13 @@ function handleGlobalKeydown(event) {
     byId('textPromptOk').click()
     return
   }
-  if (modalVisible('projectModal')) {
+  if (folderModal === byId('dirBrowserModal')) {
     event.preventDefault()
-    saveProjectFromModal()
     return
   }
-  if (modalVisible('dirBrowserModal')) {
+  if (modalVisible('projectModal')) {
     event.preventDefault()
-    byId('dirBrowserSelect').click()
+    if (!byId('projectCreate').disabled) saveProjectFromModal()
     return
   }
   if (modalVisible('settingsModal')) {
@@ -5495,7 +5918,10 @@ function applyPlatformBadge() {
 function setupComposer() {
   const input = byId('input')
   if (not(input)) return
-  input.addEventListener('input', autoResizeComposer)
+  input.addEventListener('input', () => {
+    clearedSendDrafts.delete(state.currentSessionId)
+    autoResizeComposer()
+  })
   const fileDrag = event => Array.from(event.dataTransfer?.types || []).includes('Files')
   const composer = input.closest('.composer-card')
   const highlightDrop = active => composer?.classList.toggle('is-file-dragover', active)
@@ -5534,6 +5960,7 @@ function setupComposer() {
         event.preventDefault()
         const file = item.getAsFile()
         if (not(file)) continue
+        clearedSendDrafts.delete(state.currentSessionId)
         const reader = new FileReader()
         reader.onload = () => addComposerAttachment(reader.result)
         reader.readAsDataURL(file)
@@ -5554,6 +5981,10 @@ async function init() {
   setupComposer()
   if (window.agentUI) window.agentUI.init({
     status: setStatus, setInput: setInputContent, input: () => byId('input').textContent || '',
+    referencePath: () => {
+      const session = currentSession()
+      return (session ? session.scope === 'project' : state.activeProjectId) ? null : sessionWorkspacePath(session)
+    },
     attachFiles: addComposerFiles, association: openSessionAssociation, workspace: () => byId('createWorkspace').click(), retry: reloadPage,
     closeComposerDropdowns: () => { closeComposerModelMenu(); closePermissionMenus() },
     logs: async () => { try { const info = await window.dsh.getState(); addBubble('notice', JSON.stringify({ runtime: info.runtime, executions: info.executions }, null, 2)) } catch (error) { addBubble('error', error.message) } }
@@ -5625,6 +6056,7 @@ async function init() {
   if (window.workflowChat) window.workflowChat.syncRuns().catch(error => setStatus('流程会话同步失败：' + error.message))
   const readVisibleSession = () => markSessionRead(state.currentSessionId)
   window.addEventListener('focus', readVisibleSession)
+  window.addEventListener('conversation:visible', readVisibleSession)
   document.addEventListener('visibilitychange', readVisibleSession)
   readVisibleSession()
   /* 关窗前把还没推上服务端的会话/偏好补一刀（fire-and-forget：桌面壳走 IPC 一般来得及；
@@ -5654,21 +6086,24 @@ async function init() {
   byId('dirBrowserNew').addEventListener('click', async () => {
     const data = state.currentDirData
     if (not(data)) return
+    const load = dirBrowserLoad
     const name = await promptText('\u65b0\u5efa\u6587\u4ef6\u5939\u540d\u79f0', '')
-    if (not(name)) return
+    if (not(name) || load !== dirBrowserLoad) return
     try {
       await window.dsh.mkdirServerDir(data.path, name)
-      await loadDirBrowser(data.path)
+      if (load === dirBrowserLoad) await loadDirBrowser(data.path)
     } catch (error) {
-      await alertDialog(formatError(error && error.message ? error.message : String(error)))
+      if (load === dirBrowserLoad) await alertDialog(formatError(error && error.message ? error.message : String(error)))
     }
   })
-  byId('dirBrowserSelect').addEventListener('click', () => {
+  byId('dirBrowserSelect').addEventListener('click', async () => {
     const data = state.currentDirData
-    if (data && state.dirSelectCallback) state.dirSelectCallback(data.path)
-    byId('dirBrowserModal').classList.add('hidden')
+    const select = state.dirSelectCallback
+    if (!data?.path || !select || !modalVisible('dirBrowserModal')) return
+    closeDirBrowser()
+    try { await select(data.path) } catch (error) { await alertDialog(formatError(error.message)) }
   })
-  byId('dirBrowserCancel').addEventListener('click', () => byId('dirBrowserModal').classList.add('hidden'))
+  byId('dirBrowserCancel').addEventListener('click', closeDirBrowser)
   byId('sessionMenuRename').addEventListener('click', () => {
     const session = state.menuSession
     closeSessionMenu()
@@ -5763,7 +6198,8 @@ async function init() {
   if (!window.agentUI) byId('composerMore').addEventListener('click', openSettings)
   setupPermissionDropdowns()
   setupReplyLanguageDropdown()
-  byId('addModel').addEventListener('click', addModel)
+  byId('addModel').addEventListener('click', () => addModel())
+  byId('addOllamaModel')?.addEventListener('click', () => addModel('ollama'))
   byId('themeToggle').addEventListener('click', async () => {
     const nextTheme = state.settings.theme === 'light' ? 'dark' : 'light'
     state.settings = await window.dsh.saveSettings({ theme: nextTheme })
@@ -5794,23 +6230,9 @@ async function init() {
       addBubble('error', error && error.message ? error.message : String(error))
       return
     }
-    if (state.currentSessionId === sessionId) endThinking('已停止')
-    removeRun(sessionId)
-    applyRunState()
-    setStatus('stopped by user')
-    setTimeout(async () => {
-      try {
-        const next = await window.dsh.getState()
-        const stillRunning = Array.isArray(next && next.runningSessions)
-          ? next.runningSessions.indexOf(sessionId) !== -1
-          : next && next.running === true
-        if (stillRunning && typeof window.dsh.resetChat === 'function') {
-          await window.dsh.resetChat(sessionId)
-        }
-      } catch (error) {}
-      await syncRunningState()
-      flushPendingMessage()
-    }, 1500)
+    await syncRunningState()
+    if (state.currentSessionId === sessionId && !currentRunning()) setStatus('stopped by user')
+    flushPendingMessage()
   })
   const approvalCard = byId('approvalModal')
   const composer = document.querySelector('.composer')
@@ -5824,7 +6246,11 @@ async function init() {
   refreshAgentService(true)
   byId('openSettings').addEventListener('click', openSettings)
   byId('closeSettings').addEventListener('click', closeSettings)
-  byId('chooseDefaultWorkspace').addEventListener('click', chooseDefaultWorkspace)
+  byId('chooseDefaultWorkspace').addEventListener('click', () => chooseDefaultWorkspace())
+  byId('copyDefaultWorkspace')?.addEventListener('click', async () => {
+    const copied = await copyToClipboard(state.settings?.recentWorkspacePath)
+    setStatus(copied ? '聊天文件夹路径已复制' : '未能复制路径，可选中路径手动复制。')
+  })
   byId('resetDefaultWorkspace').addEventListener('click', resetDefaultWorkspace)
   const settingsAutoSaveIds = ['maxIterations', 'maxConcurrentRuns', 'maxTokens', 'contextWindowTokens', 'keepRecentMessages', 'requestTimeoutSeconds', 'contextAutoCompress']
   for (const id of settingsAutoSaveIds) {

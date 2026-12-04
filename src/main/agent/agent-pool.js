@@ -2,7 +2,7 @@
 
 const path = require('path')
 const crypto = require('crypto')
-const { Agent } = require('./agent')
+const { Agent, CANCELLED_BEFORE_START } = require('./agent')
 
 const not = (value) => value ? false : true
 
@@ -115,7 +115,7 @@ class AgentPool {
       worker.emit = event => {
         if (typeof opts.emit === 'function') opts.emit(Object.assign({}, event, { sessionId: id }))
       }
-      worker.approve = request => typeof opts.approve === 'function' ? opts.approve(request, id) : Promise.resolve(false)
+      worker.approve = (request, signal) => typeof opts.approve === 'function' ? opts.approve(request, id, signal) : Promise.resolve(false)
       return worker
     }
     return {
@@ -185,7 +185,7 @@ class AgentPool {
     const worker = create(
       this.settings,
       (event) => self.emit(self.tag(key, event)),
-      (request) => self.approve(request, key),
+      (request, signal) => self.approve(request, key, signal),
       this.sessionDir(key),
       this.pluginHost,
       this.assetStore
@@ -268,9 +268,10 @@ class AgentPool {
   }
 
   steer(sessionId, text) {
-    const worker = this.running.get(keyOf(sessionId))?.worker
+    const ticket = this.running.get(keyOf(sessionId))
+    const worker = ticket?.worker
     const message = typeof text === 'string' ? text.trim() : ''
-    if (!worker?.steering || !message || message.length > 32000 || worker.steering.length >= 8) return false
+    if (ticket?.rewrite || !worker?.steering || !message || message.length > 32000 || worker.steering.length >= 8) return false
     worker.steering.push(message)
     return true
   }
@@ -288,7 +289,7 @@ class AgentPool {
   /* 执行一条会话。同会话重入 → SESSION_BUSY；池满 → POOL_BUSY。
      两个都是**调用方该看到的错误**，所以 Server 侧会先探一次（拿得到 HTTP 状态码），
      这里的判断是二道闸，防止两个请求同时挤进同一个入口。 */
-  async run(sessionId, text, history, images, memory, unattended, uiActionId, signal, uiCapabilities, workspaceRoot) {
+  async run(sessionId, text, history, images, memory, unattended, uiActionId, signal, uiCapabilities, workspaceRoot, retry) {
     const key = keyOf(sessionId)
     if (this.running.has(key)) {
       throw new Error('SESSION_BUSY: this session is already running')
@@ -313,21 +314,36 @@ class AgentPool {
     let finishRun = null
     const ticket = {
       worker,
+      rewrite: retry?.kind === 'rewrite',
       done: new Promise((resolve) => { finishRun = resolve })
     }
+    const startupCancelled = () => ticket.stopRequested === true
+    let result
     this.running.set(key, ticket)
     try {
       // Host-bound Service sessions use their explicit workspace and Host tools, not the
       // desktop knowledge/session database. Opening it here both crosses that boundary
       // and makes unrelated Host requests depend on local SQLite write permissions.
       if (worker.serviceBinding) worker.knowledgeBound = false
-      if (!unattended && !worker.serviceBinding && this.pluginHost) { const knowledge=this.pluginHost.get('knowledge');if(knowledge){const context=await knowledge.sessionContext(key);worker.knowledgeBound=Boolean(context);if(context)worker.workspaceRoot=context.workspaceRoot} }
+      const knowledge = !unattended && !worker.serviceBinding && this.pluginHost?.get('knowledge')
+      const context = knowledge ? await knowledge.sessionContext(key) : null
       if (signal && signal.aborted) throw new Error('ABORTED')
-      if(not(worker.workspaceRoot))throw new Error('WORKSPACE_NOT_SET: choose a local workspace directory first')
-      await worker.run(text, history, images, memory, uiActionId, signal, unattended ? null : uiCapabilities)
+      if (startupCancelled()) {
+        result = CANCELLED_BEFORE_START
+      } else {
+        if (knowledge) {
+          worker.knowledgeBound = Boolean(context)
+          if (context) worker.workspaceRoot = context.workspaceRoot
+        }
+        if (not(worker.workspaceRoot)) throw new Error('WORKSPACE_NOT_SET: choose a local workspace directory first')
+        if (retry && (unattended || uiActionId || worker.serviceBinding || !(context || workspaceRoot))) throw new Error('TURN_RETRY_UNAVAILABLE')
+        result = await worker.run(text, history, images, memory, uiActionId, signal, unattended ? null : uiCapabilities, startupCancelled, retry)
+      }
     } finally {
-      if (this.running.get(key) === ticket) this.running.delete(key)
+      const ownsTicket = this.running.get(key) === ticket
+      if (ownsTicket) this.running.delete(key)
       finishRun()
+      if (ownsTicket && result === CANCELLED_BEFORE_START) worker.emit({ type: 'finished', cancelled: true, ...(retry ? { retryRequestId: retry.requestId } : {}) })
     }
   }
 
@@ -346,7 +362,10 @@ class AgentPool {
   /* 不带 sessionId = 停全部（老客户端 / 全局急停） */
   abort(sessionId) {
     if (sessionId === undefined || sessionId === null || String(sessionId) === '') return this.abortAll()
-    const worker = this.workers.get(keyOf(sessionId))
+    const key = keyOf(sessionId)
+    const ticket = this.running.get(key)
+    if (ticket) ticket.stopRequested = true
+    const worker = ticket?.worker || this.workers.get(key)
     if (worker) {
       try { worker.abort() } catch (error) {}
     }
@@ -354,9 +373,7 @@ class AgentPool {
   }
 
   abortAll() {
-    for (const worker of this.workers.values()) {
-      try { worker.abort() } catch (error) {}
-    }
+    for (const key of this.workers.keys()) this.abort(key)
     return true
   }
 

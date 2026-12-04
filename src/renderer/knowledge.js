@@ -2,7 +2,7 @@
 ;(function () {
   const $ = id => document.getElementById(id), page = $('knowledgePage')
   if (!page) return
-  let snapshot = { bases: [], documents: [], jobs: [] }, selected = '', editingBase = ''
+  let snapshot = { bases: [], documents: [], jobs: [] }, selected = '', editingBase = '', createdBaseToOpen = ''
   let detail = false, bindingBase = '', previewId = '', fileMatches = null, fileSearchTimer = null, fileSearchToken = 0
   let busy = false, again = false, pending = false, sourceToken = 0, searchToken = 0, priorFocus = null
   const groupStates = new Map()
@@ -108,8 +108,8 @@
     return b
   }
   function clearResults() { sourceToken++; searchToken++; $('knowledgeResults').textContent = ''; $('knowledgeSource').classList.remove('hidden'); $('knowledgeSource').textContent = ''; $('knowledgeSource').append(emptyState('选择左侧文件以预览资料')); $('knowledgeSearch').disabled = false }
-  function choose(id) { detail = true; selected = id; previewId = ''; fileMatches = null; $('knowledgeFileQuery').value = ''; fileSearchToken++; clearResults(); render(); if ($('knowledgeQuery').value.trim()) search() }
-  function hide() {  if(previewUrl){URL.revokeObjectURL(previewUrl);previewUrl=null}; sourceToken++; searchToken++; page.classList.add('hidden'); $('app').classList.remove('knowledge-open'); $('openLibrary').removeAttribute('aria-current') }
+  function choose(id) { createdBaseToOpen = ''; detail = true; selected = id; previewId = ''; fileMatches = null; $('knowledgeFileQuery').value = ''; fileSearchToken++; clearResults(); render(); if ($('knowledgeQuery').value.trim()) search() }
+  function hide() { createdBaseToOpen = ''; if(previewUrl){URL.revokeObjectURL(previewUrl);previewUrl=null}; sourceToken++; searchToken++; page.classList.add('hidden'); $('app').classList.remove('knowledge-open'); $('openLibrary').removeAttribute('aria-current') }
   function open() {
     if(window.workflowUI)window.workflowUI.hide()
     treeCache.clear()
@@ -133,8 +133,14 @@
       for(const [baseId,viewState] of views){const removed=viewState.tabs.filter(t=>t.value.sessionId&&!liveSessions.has(t.value.sessionId));if(removed.length){for(const tab of removed)if(tab.url)URL.revokeObjectURL(tab.url);viewState.tabs=viewState.tabs.filter(t=>!removed.includes(t));if(!viewState.tabs.some(t=>t.target===viewState.active))viewState.active=viewState.tabs.length?viewState.tabs[viewState.tabs.length-1].target:'';if(baseId===selected)previewChanged=true}}
       if(previewChanged&&detail)renderPreviewTabs()
       if (!snapshot.bases.some(b => b.id === selected)) selected = snapshot.bases[0] ? snapshot.bases[0].id : ''
-      render(); notice(snapshot.error || '')
-      if (changed && $('knowledgeQuery').value.trim() && selected) search()
+      if (createdBaseToOpen && snapshot.bases.some(b => b.id === createdBaseToOpen)) {
+        choose(createdBaseToOpen)
+        $('knowledgeImport').focus()
+      } else {
+        render()
+        if (changed && $('knowledgeQuery').value.trim() && selected) search()
+      }
+      notice(snapshot.error || '')
     } catch (e) { notice('知识库暂不可用：' + e.message) }
     finally { busy = false; if (again) { again = false; refresh(true) } }
   }
@@ -280,7 +286,7 @@
   const systemOpen = action('↗',()=>{const target=view().active;if(target&&!target.includes('://'))return window.dsh.openPath(target)});systemOpen.title='使用系统程序打开';systemOpen.setAttribute('aria-label','使用系统程序打开');systemOpen.className='knowledge-system-open';$('knowledgeSharedPreview').append(systemOpen)
   document.body.appendChild($('knowledgeDialog'))
   $('openLibrary').addEventListener('click', open)
-  $('knowledgeClose').addEventListener('click', () => { hide(); $('contentFrame').classList.remove('hidden'); $('app').classList.remove('capabilities-open'); $('openLibrary').focus() })
+  $('knowledgeClose').addEventListener('click', () => { hide(); $('contentFrame').classList.remove('hidden'); $('app').classList.remove('capabilities-open'); $('openLibrary').focus(); window.dispatchEvent(new Event('conversation:visible')) })
   $('knowledgeFileQuery').addEventListener('input', () => {
     clearTimeout(fileSearchTimer); const token = ++fileSearchToken, baseId = selected, query = $('knowledgeFileQuery').value.trim()
     fileMatches = null; render(); $('knowledgeFileStatus').textContent = query ? '正在搜索内容…' : ''
@@ -312,8 +318,11 @@
         const scopes = Array.from($('knowledgeProjectChoices').querySelectorAll('input:checked')).reduce((all, input) => all.concat(JSON.parse(input.dataset.scopes)), [])
         await api('bind', { id: bindingBase, scopes }); pending = false; closeCreate(); await refresh(); return
       }
-      const value = await api(editingBase ? 'rename' : 'create', { id: editingBase, name: $('knowledgeName').value })
-      selected = editingBase || value.id; clearResults(); pending = false; closeCreate(); await refresh()
+      const creating = !editingBase
+      const value = await api(creating ? 'create' : 'rename', { id: editingBase, name: $('knowledgeName').value })
+      if (creating) createdBaseToOpen = value.id
+      else selected = editingBase
+      clearResults(); pending = false; closeCreate(); await refresh()
     } catch (e) { $('knowledgeFormError').textContent = e.message; $('knowledgeName').setAttribute('aria-invalid', 'true') }
     finally { pending = false; $('knowledgeSave').disabled = false }
   })
@@ -340,6 +349,7 @@
       if(stopUploads){item.status='skipped';renderUploads();continue}
       item.status='uploading';renderUploads()
       try{
+        if(file.size>snapshot.limits?.fileBytes)throw Error('超过单文件大小上限')
         const bytes=new Uint8Array(await file.arrayBuffer());let imported
         for(let attempt=0;attempt<120;attempt++){
           if(stopUploads)break

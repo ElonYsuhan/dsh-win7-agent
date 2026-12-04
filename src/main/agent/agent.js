@@ -4,6 +4,7 @@ const { PluginHost } = require('../plugins/plugin-host')
 const { initial, release } = require('../state/session-state')
 const { EVENTS, VERSION } = require('../contracts')
 
+const CANCELLED_BEFORE_START = Symbol('cancelled before start')
 const not = (value) => value ? false : true
 
 class Agent {
@@ -183,7 +184,7 @@ class Agent {
      否则严格模型服务会拒收（400: role 'tool' must follow a 'tool_calls' message） */
   sanitizeHistory(messages) { return this.service('contracts').sanitizeHistory(messages) }
 
-  async run(userText, history, images, memory, uiActionId, signal, uiCapabilities) {
+  async run(userText, history, images, memory, uiActionId, signal, uiCapabilities, startupCancelled, retry) {
     if (this.disposed) throw new Error('AGENT_DISPOSED: this worker is no longer available')
     if (this.runPending) throw new Error('BUSY: the agent is already running')
     let onAbort
@@ -195,11 +196,17 @@ class Agent {
     const ready = this.plugins.ready()
     const work = ready.then(() => {
       if (signal && signal.aborted) throw new Error('ABORTED')
+      if (startupCancelled?.()) return CANCELLED_BEFORE_START
       if (this.disposed) throw new Error('AGENT_DISPOSED: this worker is no longer available')
       const ui = require('../contracts/generative-ui')
       const test = this.plugins.requireService('agentConfig').enableGenerativeUiProtocolForTests === true
       this.rendererCapabilities = ui.negotiate(uiCapabilities === undefined && test ? ui.capabilities() : uiCapabilities)
-      return this.plugins.requireService('agentLoop').run(this, userText, history, images, memory, uiActionId)
+      const loop = this.plugins.requireService('agentLoop')
+      if (retry) {
+        if (typeof loop.retry !== 'function') throw new Error('TURN_RETRY_UNAVAILABLE')
+        return loop.retry(this, retry)
+      }
+      return loop.run(this, userText, history, images, memory, uiActionId)
     })
     // 外部取消必须立刻结束本次运行（即使底层模型请求/工具没有及时响应），
     // 否则服务会一直等 pool.run 返回，面板表现为“停不下来”。
@@ -210,4 +217,4 @@ class Agent {
 
 }
 
-module.exports = { Agent }
+module.exports = { Agent, CANCELLED_BEFORE_START }

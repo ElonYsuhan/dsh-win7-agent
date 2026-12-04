@@ -47,6 +47,7 @@ function assertMessage(message) {
   if (message.tool_calls !== undefined && !Array.isArray(message.tool_calls)) fail('message.tool_calls')
   return message
 }
+function validRetryWorkspace(value) { return typeof value === 'string' && value.length > 0 && value.length <= 4096 && !value.includes('\0') }
 function assertEvent(event) {
   if (!object(event) || event.version !== VERSION || !Object.values(EVENTS).includes(event.type)) fail('event type/version')
   if (!Number.isInteger(event.sequence) || event.sequence < 1 || typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at))) fail('event sequence/time')
@@ -69,6 +70,7 @@ function assertEvent(event) {
   if (event.type === EVENTS.START && data.uiActionId !== undefined && (typeof data.uiActionId !== 'string' || !data.uiActionId || data.uiActionId.length > 96)) fail('turn UI action')
   if (event.type === EVENTS.MEMORY && data.memory !== null && (!object(data.memory) || typeof data.memory.text !== 'string')) fail('memory')
   if (event.type === EVENTS.START && (typeof data.id !== 'string' || !data.id || !Number.isInteger(data.maxSteps) || data.maxSteps < 1)) fail('turn.started')
+  if (event.type === EVENTS.FAIL && data.retryWorkspace !== undefined && !validRetryWorkspace(data.retryWorkspace)) fail('turn.failed retry workspace')
   if ([EVENTS.TOOL_START, EVENTS.TOOL_END].includes(event.type) && (typeof data.id !== 'string' || typeof data.name !== 'string')) fail('tool identity')
   if (event.type === EVENTS.REQUEST_FAILED && (typeof data.reason !== 'string' || !['stop', 'compact', 'without-tools', 'reconnect', 'correct-output', 'regenerate-tools', 'repair-plan'].includes(data.decision))) fail('request.failed')
   if (event.type === EVENTS.TOOL_END && !['success', 'denied', 'disabled', 'error', 'cancelled'].includes(data.outcome)) fail('tool outcome')
@@ -147,4 +149,4 @@ function assertService(name, service) {
   return service
 }
 const { sanitizeHistory } = require('./history')
-module.exports = { sanitizeHistory, EVENT_MODES, assertDecision, assertLimits, VERSION, EVENTS, TERMINAL_EVENTS, SERVICES, assertMessage, assertEvent, assertModelResult, assertTool, assertArguments, assertService }
+module.exports = { sanitizeHistory, EVENT_MODES, assertDecision, assertLimits, VERSION, EVENTS, TERMINAL_EVENTS, SERVICES, assertMessage, assertEvent, assertModelResult, assertTool, assertArguments, assertService, validRetryWorkspace }

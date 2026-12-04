@@ -66,7 +66,52 @@
     const data = text ? JSON.parse(text) : null
     if (response.ok) return data
     const message = data && data.error ? data.error : ('HTTP_' + response.status)
-    throw new Error(message)
+    throw Object.assign(new Error(message), { status: response.status })
+  }
+
+  function sendChat(payload) {
+    const { sessionId } = payload
+    const retryTurnId = payload.rewriteTurnId || payload.retryTurnId
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer = null
+      const finish = (error, value) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        off()
+        if (error) reject(error)
+        else resolve(value)
+      }
+      let retryRequestId = ''
+      let earlyRetryEvents
+      const settleRetry = event => event.rejectedRetry ? finish(new Error(event.message)) : finish(null, true)
+      const off = window.dsh.onEvent((event) => {
+        if (sessionId && event.sessionId && String(event.sessionId) !== String(sessionId)) return
+        if (retryTurnId) {
+          const id = event.type === 'finished' ? event.retryRequestId : event.type === 'error' ? event.rejectedRetry : ''
+          if (id && id === retryRequestId) settleRetry(event)
+          else if (id && !retryRequestId && earlyRetryEvents) earlyRetryEvents.set(id, event)
+          return
+        }
+        if (event.type === 'finished' && !event.retryRequestId) finish(null, true)
+        if (event.type === 'error' && !event.rejectedRetry && !event.retryRequestId) finish(null, false)
+      })
+      timer = setTimeout(() => finish(new Error('AGENT_EVENT_TIMEOUT')), SEND_TIMEOUT_MS)
+      // A fast finish must not beat the event stream subscription.
+      waitForEvents().then(async () => {
+        if (settled) return
+        if (retryTurnId) earlyRetryEvents = new Map()
+        const result = await request('POST', '/api/chat', payload)
+        if (retryTurnId) {
+          retryRequestId = result?.retryRequestId
+          if (!retryRequestId) throw new Error('TURN_RETRY_UNAVAILABLE')
+          const early = earlyRetryEvents.get(retryRequestId)
+          earlyRetryEvents = null
+          if (early) settleRetry(early)
+        }
+      }).catch(error => finish(error))
+    })
   }
 
   window.dsh = {
@@ -86,7 +131,10 @@
     },
     setWorkspace: (target) => request('POST', '/api/workspace', { path: target }),
     pickFolder: () => nativeShell ? nativeShell.pickFolder() : Promise.reject(new Error('NO_NATIVE_PICKER')),
-    listServerDir: (target) => request('GET', '/api/fs/list' + (target ? '?path=' + encodeURIComponent(target) : '')),
+    listServerDir: (target, allowParent = false) => {
+      const query = [target && 'path=' + encodeURIComponent(target), allowParent && 'allowParent=1'].filter(Boolean).join('&')
+      return request('GET', '/api/fs/list' + (query ? '?' + query : ''))
+    },
     pickNativeFolder: () => request('POST', '/api/fs/pick-native', {}),
     mkdirServerDir: (target, name) => request('POST', '/api/fs/mkdir', { path: target, name }),
     createWorkspace: async () => {
@@ -109,6 +157,7 @@
       if (!response.ok) throw new Error(result.error || 'ATTACHMENT_UPLOAD_FAILED')
       return result
     },
+    previewChatAttachment: id => request('GET', '/api/chat/attachments/' + encodeURIComponent(id) + '?preview=1'),
     openChatAttachment: async id => {
       const href = '/api/chat/attachments/' + encodeURIComponent(id)
       if (nativeShell) {
@@ -214,38 +263,11 @@
     /* sessionId = 这条消息属于哪条会话。后端是多实例池（一条会话一台 worker），
        所以 send 只认**这条会话**的收尾事件 —— 并发时别的会话的 finished
        不能把这次 send 结掉（否则第二条会话的 promise 会被提前 resolve）。 */
-    send: (text, history, images, memory, sessionId, uiCapabilities, workspacePath) => {
-      return new Promise((resolve, reject) => {
-        let settled = false
-        let timer = null
-        const finish = (error, value) => {
-          if (settled) return
-          settled = true
-          if (timer) clearTimeout(timer)
-          off()
-          if (error) reject(error)
-          else resolve(value)
-        }
-        const off = window.dsh.onEvent((event) => {
-          if (sessionId && event.sessionId && String(event.sessionId) !== String(sessionId)) return
-          if (event.type === 'finished') {
-            finish(null, true)
-          }
-          if (event.type === 'error') {
-            finish(null, false)
-          }
-        })
-        timer = setTimeout(() => finish(new Error('AGENT_EVENT_TIMEOUT')), SEND_TIMEOUT_MS)
-        /* 首条消息也要先等事件流连上。POST 比 SSE 建连快时，快速完成的
-           finished 会在订阅前丢掉，界面会一直停在「思考中」。 */
-        waitForEvents().then(() => {
-          if (settled) return
-          return request('POST', '/api/chat', { text, history, images, memory, sessionId, uiCapabilities, workspacePath })
-        }).catch((error) => {
-          finish(error)
-        })
-      })
-    },
+    send: (text, history, images, memory, sessionId, uiCapabilities, workspacePath) =>
+      sendChat({ text, history, images, memory, sessionId, uiCapabilities, workspacePath }),
+    retryChat: (sessionId, retryTurnId, uiCapabilities, workspacePath) =>
+      sendChat({ sessionId, retryTurnId, uiCapabilities, workspacePath }),
+    rewriteChat: (sessionId, rewriteTurnId, workspacePath) => sendChat({ sessionId, rewriteTurnId, workspacePath }),
     generativeUiRead: (payload) => request('POST', '/api/generative-ui/read', payload),
     generativeUiChange: (payload) => request('POST', '/api/generative-ui/change', payload),
     generativeUiAction: (payload, capabilities) => waitForEvents().then(() => request('POST', '/api/generative-ui/action', { ...payload, capabilities })),

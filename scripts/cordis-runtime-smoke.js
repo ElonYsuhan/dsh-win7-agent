@@ -7,6 +7,7 @@ const path = require('path')
 const { PluginHost } = require('../src/main/plugins/plugin-host')
 const { Context } = require('../src/main/runtime/vendor/cordis')
 const { Agent } = require('../src/main/agent/agent')
+const { AgentPool } = require('../src/main/agent/agent-pool')
 
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cordis-'))
@@ -140,6 +141,71 @@ async function main() {
     assert(!agent.disposed, 'replacing a model must preserve conversation workers')
     await agent.run('continue after replacement')
     assert(events.some((event) => event.type === 'done' && event.text === 'resumed-model'))
+
+    let requests = 0
+    await host.replace('core/llm', { name: 'core/llm', apply(ctx) {
+      ctx.provide('llm', { request: async () => { requests += 1; return { content: 'startup-test-model', toolCalls: [] } } })
+    } })
+    const startupEvents = []
+    const startupRoot = path.join(root, 'startup-sessions')
+    const pool = new AgentPool({ settings: { data: { maxIterations: 1, workspacePath: root } }, sessionRoot: startupRoot, pluginHost: host,
+      emit(event) { startupEvents.push([event, pool.isRunning(event.sessionId)]) } })
+    const originalGet = host.get
+    const originalReady = host.ready
+    let pauseKnowledge = null
+    let pauseReady = null
+    host.get = function (name) {
+      return name === 'knowledge' ? { sessionContext: () => pauseKnowledge ? pauseKnowledge() : null } : originalGet.call(this, name)
+    }
+    host.ready = function (...args) {
+      return pauseReady ? pauseReady() : originalReady.apply(this, args)
+    }
+    try {
+      const sessionId = 'startup'
+      const snapshot = path.join(startupRoot, sessionId, 'last-session.json')
+      await pool.run(sessionId, 'previous reply')
+      for (const phase of ['knowledge', 'cordis']) {
+        let release
+        let entered
+        const blocked = new Promise(resolve => { release = resolve })
+        const waiting = new Promise(resolve => { entered = resolve })
+        const pause = () => { entered(); return blocked }
+        const history = fs.readFileSync(snapshot, 'utf8')
+        const historyMessages = JSON.parse(history).messages
+        startupEvents.length = 0
+        if (phase === 'knowledge') pauseKnowledge = pause
+        else pauseReady = pause
+        const stopped = pool.run(sessionId, 'must not execute: ' + phase, historyMessages)
+        try {
+          await waiting
+          pool.abort(sessionId)
+          pool.abort(sessionId)
+          assert(pool.isRunning(sessionId), phase + ': slot stays owned while startup is pending')
+          await assert.rejects(pool.run(sessionId, 'too early'), /SESSION_BUSY/)
+          pauseKnowledge = null
+          pauseReady = null
+          await pool.run('parallel', 'unrelated turn')
+          assert(startupEvents.some(([event]) => event.type === 'done' && event.sessionId === 'parallel'))
+        } finally {
+          release(phase === 'knowledge' ? { workspaceRoot: path.join(root, 'cancelled-workspace') } : undefined)
+        }
+        const before = requests
+        await stopped
+        assert.strictEqual(requests, before, phase + ': cancelled turn does not call the model')
+        assert.deepStrictEqual(startupEvents.filter(([event]) => event.sessionId === sessionId),
+          [[{ type: 'finished', cancelled: true, sessionId }, false]], phase + ': one finish after freeing the slot')
+        assert.strictEqual(fs.readFileSync(snapshot, 'utf8'), history, phase + ': prior history stays unchanged')
+        assert.strictEqual(pool.acquire(sessionId).workspaceRoot, root, phase + ': abandoned workspace is not applied')
+        await pool.run(sessionId, 'resend after ' + phase, historyMessages)
+        assert.strictEqual(requests, before + 1, phase + ': next turn runs normally')
+      }
+      console.log('Startup cancellation OK: knowledge and Cordis, one finish, unchanged history, same-session resend, parallel isolation')
+    } finally {
+      host.get = originalGet
+      host.ready = originalReady
+      await pool.dispose()
+    }
+
     let dispatched = false
     await host.replace('core/agent-loop', {
       name: 'core/agent-loop',

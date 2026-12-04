@@ -16,6 +16,8 @@ const RUN_LOOP = [
   '我跑。', '调用。', '好。', '让我跑 renderer-smoke。', '调用。', '好。', '输出。'
 ].join('\n\n') + '\n\n'
 const NL = '\n'
+const RAW_TOOL = '<tool_call>{"name":"counter","arguments":{"value":999}}</tool_call>'
+const EXAMPLES = '引用：`<tool_call>` 或 “<tool_call>”。\n> <tool_call>\n    <tool_call>\n<tool_call> 是普通标记示例。\n````xml\n```\n' + RAW_TOOL + '\n````\n~~~xml\n</tool_call>\n~~~'
 function frame(delta) { return 'data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n' }
 function inspect(text, width) {
   let state = null, reason = '', consumed = 0
@@ -70,11 +72,19 @@ async function main() {
         || (scenario === 'across-steps' && (n === 1 || n === 3))
       if (scenario === 'no-tools' && n === 1) { response.writeHead(400, { 'Content-Type': 'text/plain' }); response.end('model does not support tools'); return }
       if (scenario === 'reconnect-first' && n === 1) { response.destroy(); return }
-      if (scenario === 'json' && n === 1) {
+      if ((scenario === 'json' || scenario === 'protocol-json') && n === 1) {
         response.writeHead(200, { 'Content-Type': 'application/json' })
-        response.end(JSON.stringify({ choices: [{ message: { content: LOOP } }] })); return
+        response.end(JSON.stringify({ choices: [{ message: { content: scenario === 'json' ? LOOP : '我将调用工具。\n<tool_call>' }, finish_reason: 'stop' }] })); return
       }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' }); response.flushHeaders()
+      const writeByChar = text => { for (const char of text) response.write(frame({ content: char })) }
+      const rawProtocol = (scenario === 'protocol-after' && n === 2) || scenario === 'protocol-repeat' || (scenario === 'protocol-mixed' && n === 1)
+      if (rawProtocol || scenario === 'protocol-example') {
+        writeByChar(scenario === 'protocol-example' ? EXAMPLES : '准备调用。\r\n  ' + (scenario === 'protocol-repeat' && n === 2 ? '<tool_call>' : RAW_TOOL))
+        if (scenario !== 'protocol-mixed') { response.end('data: [DONE]\n\n'); return }
+        response.write(frame({ tool_calls: [{ index: 0, id: 'structured-write', type: 'function', function: { name: 'guarded_counter', arguments: '{"value":1}' } }] }))
+        response.end('data: [DONE]\n\n'); return
+      }
       if (scenario === 'length-text' && n === 1) {
         response.write(frame({ content: '阶段一已经列好，后续内容' }))
         response.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] }) + '\n\ndata: [DONE]\n\n')
@@ -83,7 +93,7 @@ async function main() {
       const cutTool = scenario.startsWith('length-tool') &&
         (scenario === 'length-tool-after' ? n === 2 : scenario === 'length-tool-repeat' ? n <= 2 : n === 1)
       if (cutTool) {
-        response.write(frame({ content: '已展示的普通教学方案，保留这段正文。' }))
+        response.write(frame({ content: scenario === 'length-tool-protocol' ? RAW_TOOL : '已展示的普通教学方案，保留这段正文。' }))
         response.write(frame({ tool_calls: [
           { index: 0, id: 'not-dispatched-complete', type: 'function', function: { name: 'counter', arguments: '{"value":999}' } },
           { index: 1, id: 'not-dispatched-partial', type: 'function', function: { name: 'counter', arguments: '{"value":' } }
@@ -103,12 +113,12 @@ async function main() {
         return
       }
       const call = (scenario === 'recover' && n === 1) || (scenario === 'tool-after' && n === 2) || (scenario === 'across-steps' && n === 2)
-        || (scenario === 'length-tool' && n === 2) || (scenario === 'length-tool-repeat' && n === 3)
-        || (scenario === 'length-tool-after' && (n === 1 || n === 3))
+        || (['length-tool', 'length-tool-protocol'].includes(scenario) && n === 2) || (scenario === 'length-tool-repeat' && n === 3)
+        || (scenario === 'length-tool-after' && (n === 1 || n === 3)) || (scenario === 'protocol-after' && (n === 1 || n === 3))
       if (call) {
         response.write(frame({ content: '检查已完成，直接调用工具。' }))
         response.write(frame({ tool_calls: [{ index: 0, id: 'effect-' + n, type: 'function', function: { name: 'counter', arguments: JSON.stringify({ value: 1, example: LOOP }) } }] }))
-      } else response.write(frame({ content: '已根据实际结果完成；普通回答不要求工具调用。' }))
+      } else response.write(frame({ content: scenario === 'protocol-json' ? '无可用工具，未执行此操作。' : '已根据实际结果完成；普通回答不要求工具调用。' }))
       response.end('data: [DONE]\n\n')
     })
   })
@@ -116,7 +126,9 @@ async function main() {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     settings.data.baseURL = 'http://127.0.0.1:' + server.address().port + '/v1'
     host.use({ name: 'test/output-guard-counter', apply(ctx) {
-      ctx.registerTool({ name: 'counter', permission: 'read', parameters: { type: 'object', properties: { value: { type: 'integer' }, example: { type: 'string' } }, required: ['value'] }, execute() { effects += 1; return 'effect-result-' + effects } })
+      const tool = { name: 'counter', permission: 'read', parameters: { type: 'object', properties: { value: { type: 'integer' }, example: { type: 'string' } }, required: ['value'] }, execute() { effects += 1; return 'effect-result-' + effects } }
+      ctx.registerTool(tool)
+      ctx.registerTool({ ...tool, name: 'guarded_counter', permission: 'write' })
     } })
     await host.ready()
     await host.replace('core/flow', { name: 'core/flow', apply(ctx) { ctx.provide('flow', { ...flow, limits: config => ({ ...flow.limits(config), reconnectDelaysMs: [0, 0, 0, 0, 0] }) }) } })
@@ -184,6 +196,46 @@ async function main() {
       }
       console.log('PASS ' + mode + ': automatic smaller-call recovery, no partial dispatch and no replay')
     }
+    for (const mode of ['protocol-after', 'protocol-repeat', 'protocol-json', 'protocol-mixed', 'length-tool-protocol']) {
+      scenario = mode; requests = []; effects = 0
+      if (mode === 'protocol-mixed') settings.data.permissionMode = 'readonly'
+      const test = create(); await test.agent.run('执行并根据实际工具回执报告', [])
+      delete settings.data.permissionMode
+      const saved = host.get('sessions').load(test.agent)
+      assert.strictEqual(saved.execution.status, mode === 'protocol-repeat' ? 'failed' : 'completed', saved.execution.reason)
+      const retries = test.events.filter(event => event.type === 'assistant:retry')
+      assert.strictEqual(retries.filter(event => event.reason === 'correct-output').length, ['protocol-mixed', 'length-tool-protocol'].includes(mode) ? 0 : 1)
+      assert.strictEqual(requests.length, mode === 'protocol-after' ? 4 : mode === 'length-tool-protocol' ? 3 : 2)
+      assert.strictEqual(effects, mode === 'protocol-after' ? 2 : mode === 'length-tool-protocol' ? 1 : 0)
+      assert(!JSON.stringify(saved.messages).includes('<tool_call>'), 'raw protocol cannot become a persisted answer')
+      assert(requests.every(body => !JSON.stringify(body.messages).includes('<tool_call>')), 'raw protocol cannot enter the next model request')
+      assert(!test.events.filter(event => ['assistant:delta', 'assistant:message', 'done'].includes(event.type)).map(event => event.text).join('').includes('<tool'), 'not even a split tag prefix can reach the output')
+      if (mode === 'protocol-after') {
+        const recovery = requests[2].messages
+        assert.strictEqual(recovery.filter(message => message.role === 'tool' && message.content === 'effect-result-1').length, 1)
+        assert(recovery.some(message => message.role === 'system' && message.content.includes('只通过已声明的工具接口重新生成')))
+        assert.deepStrictEqual(test.events.filter(event => event.type === 'tool:start').map(event => event.id), ['effect-1', 'effect-3'])
+      } else if (mode === 'protocol-repeat') {
+        assert(saved.execution.reason.startsWith('MODEL_TOOL_PROTOCOL_INVALID:'))
+        assert(!test.events.some(event => event.type === 'done'))
+        assert(retries.some(event => event.reason === 'output-stopped'))
+      } else if (mode === 'protocol-mixed') {
+        assert.deepStrictEqual(test.events.filter(event => event.type === 'tool:start').map(event => event.id), ['structured-write'])
+        assert(saved.messages.some(message => message.role === 'tool' && message.tool_call_id === 'structured-write' && message.content.startsWith('DENIED:')))
+      } else if (mode === 'length-tool-protocol') {
+        assert.strictEqual(retries.filter(event => event.reason === 'regenerate-tools').length, 1)
+        assert.deepStrictEqual(test.events.filter(event => event.type === 'tool:start').map(event => event.id), ['effect-2'])
+      }
+      console.log('PASS ' + mode + ': no raw protocol or replay, real calls keep existing policy')
+    }
+    scenario = 'protocol-example'; requests = []; effects = 0
+    const example = create(); await example.agent.run('只解释工具调用标记，不要执行', [])
+    const exampleSaved = host.get('sessions').load(example.agent)
+    assert.strictEqual(exampleSaved.execution.status, 'completed')
+    assert.strictEqual(requests.length, 1); assert.strictEqual(effects, 0)
+    assert.strictEqual(example.events.filter(event => event.type === 'assistant:delta').map(event => event.text).join(''), EXAMPLES)
+    assert.strictEqual(exampleSaved.messages.at(-1).content, EXAMPLES)
+    console.log('PASS quoted, inline, indented and fenced protocol examples remain intact across split deltas')
     scenario = 'length-tool-cancel'; requests = []; effects = 0
     const toolCancelled = create((event, agent) => { if (event.type === 'assistant:retry' && event.reason === 'regenerate-tools') agent.abort() })
     await toolCancelled.agent.run('取消自动补全', [])

@@ -8,9 +8,10 @@ const os = require('os')
 const { pickNativeFolder } = require('./native-folder')
 const { AgentPool } = require('../src/main/agent/agent-pool')
 const { SettingsStore } = require('./settings-store')
+const { isWorkspaceDirectory } = require('../src/main/agent/settings')
 const { PluginHost } = require('../src/main/plugins/plugin-host')
 const { AssetStore } = require('../src/main/agent/asset-store')
-const { fetchModelList } = require('../src/main/agent/model-list')
+const { fetchModelList, probeOllamaChatSupport } = require('../src/main/agent/model-list')
 const { handleFileApi, readPublishedHtml } = require('./file-api')
 const { handleTerminalApi, teardownAll } = require('./terminal-api')
 const { UiStore } = require('./ui-store')
@@ -68,7 +69,7 @@ pluginHost.loadFromDirectory(path.join(AGENT_HOME, 'plugins'))
 const pool = new AgentPool({
   settings: settingsStore,
   emit: (event) => broadcast(event),
-  approve: (approvalRequest, sessionId) => requestApproval(approvalRequest, sessionId),
+  approve: requestApproval,
   sessionRoot: path.join(AGENT_HOME, 'sessions'),
   pluginHost,
   assetStore
@@ -189,19 +190,24 @@ function broadcast(event) {
 
 /* 审批请求也带 sessionId：弹窗答复要回到发起它的那台 worker。
    没有这个戳，两条会话同时要授权时就分不清是谁在等。 */
-function requestApproval(approvalRequest, sessionId) {
+function requestApproval(approvalRequest, sessionId, signal) {
+  if (signal?.aborted) return Promise.resolve(false)
   const id = crypto.randomUUID()
   const owner = sessionId ? String(sessionId) : ''
+  const event = { type: 'approval', id, request: approvalRequest, sessionId: owner || undefined }
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      if (pendingApprovals.has(id)) {
-        pendingApprovals.delete(id)
-        broadcast({ type: 'approval', id, expired: true, request: approvalRequest, sessionId: owner || undefined })
-        resolve(false)
-      }
-    }, 300000)
-    pendingApprovals.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value) }, approvalRequest, sessionId: owner })
-    broadcast({ type: 'approval', id, request: approvalRequest, sessionId: owner || undefined })
+    const finish = (value, reason) => {
+      if (!pendingApprovals.delete(id)) return
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      resolve(value)
+      if (reason) broadcast({ ...event, [reason]: true })
+    }
+    const abort = () => finish(false, 'cancelled')
+    const timer = setTimeout(() => finish(false, 'expired'), 300000)
+    pendingApprovals.set(id, { resolve: finish })
+    signal?.addEventListener('abort', abort, { once: true })
+    broadcast(event)
   })
 }
 
@@ -213,11 +219,7 @@ async function forceResetAgent() {
 }
 
 function clearPendingApprovals() {
-  for (const id of Array.from(pendingApprovals.keys())) {
-    const pending = pendingApprovals.get(id)
-    pendingApprovals.delete(id)
-    try { pending.resolve(false) } catch (error) {}
-  }
+  for (const pending of pendingApprovals.values()) pending.resolve(false)
 }
 
 function stateValue() {
@@ -415,21 +417,23 @@ async function handleApi(request, response, url) {
   /* 终端（三期）：spawn + 管道 + SSE，见 terminal-api.js。关面板不杀会话，历史保在这边。 */
   if (await handleTerminalApi({ url, request, response, json, readBody })) return true
   if (url.pathname === '/api/fs/list' && request.method === 'GET') {
-    const requested = url.searchParams.get('path') || os.homedir()
-    const target = path.resolve(requested)
-    try {
-      const entries = await fs.promises.readdir(target, { withFileTypes: true })
-      const dirs = entries
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => ({ name: entry.name, path: path.join(target, entry.name) }))
-        .sort((left, right) => left.name.localeCompare(right.name))
-      json(response, 200, {
-        path: target,
-        parent: path.dirname(target) === target ? null : path.dirname(target),
-        dirs
-      })
-    } catch (error) {
-      json(response, 400, { error: 'DIR_LIST_FAILED: ' + error.message })
+    const requested = path.resolve(url.searchParams.get('path') || os.homedir())
+    const allowParent = url.searchParams.get('allowParent') === '1'
+    for (let target = requested; ; target = path.dirname(target)) {
+      const parent = path.dirname(target) === target ? null : path.dirname(target)
+      try {
+        const entries = await fs.promises.readdir(target, { withFileTypes: true })
+        const dirs = entries
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => ({ name: entry.name, path: path.join(target, entry.name) }))
+          .sort((left, right) => left.name.localeCompare(right.name))
+        json(response, 200, { path: target, parent, dirs, ...(target === requested ? {} : { unavailablePath: requested }) })
+        break
+      } catch (error) {
+        if (allowParent && parent && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue
+        json(response, 400, { error: 'DIR_LIST_FAILED: ' + error.message })
+        break
+      }
     }
     return true
   }
@@ -447,11 +451,14 @@ async function handleApi(request, response, url) {
       return true
     }
     try {
-      await fs.promises.mkdir(target, { recursive: true })
-      json(response, 200, { path: target })
+      await fs.promises.mkdir(target)
     } catch (error) {
-      json(response, 400, { error: 'MKDIR_FAILED: ' + error.message })
+      if (error.code !== 'EEXIST' || !isWorkspaceDirectory(target)) {
+        json(response, 400, { error: 'MKDIR_FAILED: ' + error.message })
+        return true
+      }
     }
+    json(response, 200, { path: target })
     return true
   }
   if (url.pathname === '/api/workspace' && request.method === 'POST') {
@@ -461,6 +468,7 @@ async function handleApi(request, response, url) {
       json(response, 400, { error: 'WORKSPACE_REQUIRED' })
       return true
     }
+    await fs.promises.mkdir(path.resolve(workspacePath), { recursive: true })
     settingsStore.update({ workspacePath })
     pool.setWorkspace(workspacePath)
     pool.clear()
@@ -471,8 +479,8 @@ async function handleApi(request, response, url) {
   if (url.pathname === '/api/models' && request.method === 'POST') {
     const body = await readBody(request)
     try {
-      const models = await fetchModelList(body.baseURL, body.apiKey)
-      json(response, 200, { models })
+      if (typeof body.model === 'string') json(response, 200, { chatSupported: await probeOllamaChatSupport(body.baseURL, body.apiKey, body.model) })
+      else json(response, 200, { models: await fetchModelList(body.baseURL, body.apiKey) })
     } catch (error) {
       json(response, 400, { error: 'MODEL_LIST_FAILED: ' + error.message })
     }
@@ -528,6 +536,10 @@ async function handleApi(request, response, url) {
   if (download && request.method === 'GET') {
     if (!isLoopbackAddress(request.socket.remoteAddress)) { json(response, 403, { error: 'FORBIDDEN' }); return true }
     try {
+      if (url.searchParams.get('preview') === '1') {
+        json(response, 200, await chatAttachments.readText(CHAT_ATTACHMENTS, 'desktop', download[1]))
+        return true
+      }
       const attachment = await chatAttachments.file(CHAT_ATTACHMENTS, 'desktop', download[1])
       if (url.searchParams.get('native') === '1') {
         json(response, 200, { path: attachment.path })
@@ -579,8 +591,15 @@ async function handleApi(request, response, url) {
     const history = Array.isArray(body.history) ? body.history : undefined
     const images = Array.isArray(body.images) ? body.images : []
     const memory = body.memory && typeof body.memory === 'object' ? body.memory : undefined
+    const rewrite = body.rewriteTurnId !== undefined
+    const retryTurnId = rewrite ? body.rewriteTurnId : body.retryTurnId
+    if (retryTurnId !== undefined && (!sessionId || typeof retryTurnId !== 'string' || !retryTurnId || retryTurnId.length > 128 ||
+      (rewrite && body.retryTurnId !== undefined) || ['text', 'history', 'images', 'memory'].some(key => body[key] !== undefined))) {
+      json(response, 400, { error: rewrite ? 'TURN_REWRITE_INVALID' : 'TURN_RETRY_INVALID' })
+      return true
+    }
     /* 只发图片不写字是合法输入（用户报过 400）：没有文字、也没有图片才算空。 */
-    if (text.trim() === '' && images.length === 0) {
+    if (retryTurnId === undefined && text.trim() === '' && images.length === 0) {
       json(response, 400, { error: 'TEXT_REQUIRED' })
       return true
     }
@@ -603,16 +622,19 @@ async function handleApi(request, response, url) {
       if (workspacePath) {
         const resolved = path.resolve(workspacePath), data = settingsStore.all()
         const allowed = [data.workspacePath, data.recentWorkspacePath, ...(data.projects || []).flatMap(project => project.folders || [])].filter(Boolean).map(item => path.resolve(item))
-        if (!allowed.includes(resolved) || !fs.existsSync(resolved)) { json(response, 400, { error: 'WORKSPACE_INVALID' }); return true }
+        if (!allowed.includes(resolved) || !isWorkspaceDirectory(resolved)) { json(response, 400, { error: 'WORKSPACE_INVALID' }); return true }
         workspacePath = resolved
       }
     }
     let modelText
-    try { modelText = await chatAttachments.modelText(CHAT_ATTACHMENTS, 'desktop', text) }
-    catch (error) { json(response, error.status || 500, { error: error.status ? error.message : 'ATTACHMENT_READ_FAILED' }); return true }
-    pool.run(sessionId, modelText, history, images.length > 0 ? images : undefined, memory, undefined, undefined, undefined, uiCapabilities, workspacePath)
-      .catch((error) => broadcast(pool.tag(sessionId, { type: 'error', message: error.message })))
-    json(response, 202, { ok: true, sessionId: sessionId })
+    if (retryTurnId === undefined) {
+      try { modelText = await chatAttachments.modelText(CHAT_ATTACHMENTS, 'desktop', text) }
+      catch (error) { json(response, error.status || 500, { error: error.status ? error.message : 'ATTACHMENT_READ_FAILED' }); return true }
+    }
+    const retry = retryTurnId === undefined ? undefined : { turnId: retryTurnId, requestId: crypto.randomUUID(), ...(rewrite ? { kind: 'rewrite' } : {}) }
+    pool.run(sessionId, modelText, history, images.length > 0 ? images : undefined, memory, undefined, undefined, undefined, uiCapabilities, workspacePath, retry)
+      .catch((error) => broadcast(pool.tag(sessionId, { type: 'error', message: error.message, ...(retry ? { rejectedRetry: retry.requestId } : {}) })))
+    json(response, 202, { ok: true, sessionId: sessionId, ...(retry ? { retryRequestId: retry.requestId } : {}) })
     return true
   }
   if (url.pathname === '/api/stop' && request.method === 'POST') {
@@ -643,7 +665,6 @@ async function handleApi(request, response, url) {
       json(response, 404, { error: 'APPROVAL_NOT_FOUND' })
       return true
     }
-    pendingApprovals.delete(String(body.id || ''))
     pending.resolve(body.approved === true)
     json(response, 200, { ok: true })
     return true

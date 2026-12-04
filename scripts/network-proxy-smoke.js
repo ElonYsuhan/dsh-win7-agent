@@ -23,7 +23,7 @@ if (process.argv[2] === '--mock-win-registry') {
 }
 const appRoot = process.env.AGENT_PROXY_TEST_APP || path.resolve(__dirname, '..')
 const proxy = require(path.join(appRoot, 'src/main/agent/network-proxy'))
-const { fetchModelList } = require(path.join(appRoot, 'src/main/agent/model-list'))
+const { fetchModelList, probeOllamaChatSupport } = require(path.join(appRoot, 'src/main/agent/model-list'))
 const { requestChat } = require(path.join(appRoot, 'src/main/agent/llm'))
 
 const names = ['AGENT_MODEL_PROXY', 'AGENT_HTTP_PROXY', 'AGENT_HTTPS_PROXY', 'AGENT_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_EXTRA_CA_CERTS', 'AGENT_TEST_CA']
@@ -128,6 +128,9 @@ async function main() {
         const text = Buffer.from(JSON.stringify({ data: [{ id: '模拟模型' }] }))
         for (const byte of text) res.write(Buffer.from([byte]))
         res.end()
+      } else if (req.url === '/api/show') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(req.headers.authorization === 'Bearer mock-model-key' ? { capabilities: ['embedding'] } : {}))
       } else if (req.url === '/api/chat') {
         res.writeHead(200, { 'content-type': 'application/x-ndjson' })
         res.end(JSON.stringify({ message: { content: '测试成功' }, done: true }) + '\n')
@@ -184,6 +187,9 @@ async function main() {
     const localBase = 'http://127.0.0.1:' + model.address().port
     const before = observed.http.length
     assert.deepStrictEqual(await fetchModelList(localBase + '/v1', 'mock-model-key'), ['模拟模型'])
+    assert.strictEqual(await probeOllamaChatSupport(localBase + '/ollama', 'mock-model-key', 'tenant-model'), false)
+    assert.strictEqual(await probeOllamaChatSupport(localBase + '/ollama', 'other-key', 'tenant-model'), null)
+    assert.strictEqual(await probeOllamaChatSupport(localBase + '/v1', 'mock-model-key', 'tenant-model'), null)
     assert.strictEqual(observed.http.length, before, 'loopback must bypass proxy')
     const ipv6 = http.createServer(handler)
     let ipv6Available = false

@@ -149,7 +149,7 @@ function resolveRecentWorkspace(data, home) {
   const canonical = (value) => {
     const absolute = path.resolve(value)
     try { return fs.realpathSync.native(absolute) } catch (error) {
-      if (error.code !== 'ENOENT') throw error
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
       const parent = path.dirname(absolute)
       return parent === absolute ? absolute : path.join(canonical(parent), path.basename(absolute))
     }
@@ -159,6 +159,16 @@ function resolveRecentWorkspace(data, home) {
   const workspace = candidates.find(candidate => candidate && !projects.some(project => isInside(project, canonical(candidate))))
   if (!workspace) throw new Error('RECENT_WORKSPACE_CONFLICT: regular conversations require a non-project workspace')
   return path.resolve(workspace)
+}
+
+function ensureDefaultRecentWorkspace(workspace, home) {
+  if (workspace === path.resolve(home, 'workspace') || workspace === path.resolve(home, 'chat-workspace')) {
+    fs.mkdirSync(workspace, { recursive: true })
+  }
+}
+
+function isWorkspaceDirectory(workspace) {
+  try { return fs.statSync(workspace).isDirectory() } catch (_) { return false }
 }
 
 class Settings {
@@ -185,7 +195,7 @@ class Settings {
       this.data.recentWorkspacePath = recentWorkspacePath
       this.save()
     }
-    fs.mkdirSync(recentWorkspacePath, { recursive: true })
+    ensureDefaultRecentWorkspace(recentWorkspacePath, this.home)
   }
 
   save() {
@@ -231,11 +241,11 @@ class Settings {
     if (patch.recentWorkspacePath !== undefined) next.recentWorkspacePath = patch.recentWorkspacePath ? path.resolve(patch.recentWorkspacePath) : ''
     const normalized = normalize(next)
     normalized.recentWorkspacePath = resolveRecentWorkspace(normalized, this.home)
-    fs.mkdirSync(normalized.recentWorkspacePath, { recursive: true })
+    ensureDefaultRecentWorkspace(normalized.recentWorkspacePath, this.home)
     this.data = normalized
     this.save()
     return this.all()
   }
 }
 
-module.exports = { Settings, DEFAULTS, normalizeModel, makeId, resolveRecentWorkspace }
+module.exports = { Settings, DEFAULTS, normalizeModel, makeId, resolveRecentWorkspace, ensureDefaultRecentWorkspace, isWorkspaceDirectory }

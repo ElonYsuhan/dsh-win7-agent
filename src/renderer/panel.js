@@ -37,9 +37,7 @@
   let terminalResizeObserver = null
 
   const MIN_PANEL = 240
-  /** 会话区至少留这么宽 —— 面板拖到头也不许把它挤没（这就是「最大」那条边界）。
-      至少保留 320px，避免文件面板把聊天正文和输入框挤成窄条。 */
-  const MIN_CHAT = 320
+  const MIN_CHAT = 520
   /** 资源管理器（文件列表）的宽度 */
   const DEFAULT_EXPLORER = 210
   const MIN_EXPLORER = 120
@@ -1167,8 +1165,20 @@
     if (not(host)) return
     host.textContent = ''
 
-    /* 第一部分：关联的所有工作区目录 */
-    host.appendChild(groupTitle('工作区', panel.roots.length))
+    const recent = panel.context?.scope === 'recent'
+    host.appendChild(groupTitle(recent ? '当前聊天文件夹' : '工作区', panel.roots.length))
+    if (recent && panel.context.workspacePath) {
+      const path = emptyHint(panel.context.workspacePath)
+      path.classList.add('workspace-path-full')
+      host.appendChild(path)
+      for (const [text, callback] of [[dsh()?.isDesktop ? '打开目录' : '复制路径', panel.context.openWorkspace], ['更换目录', panel.context.chooseWorkspace]]) {
+        if (typeof callback !== 'function') continue
+        const button = document.createElement('button')
+        button.type = 'button'; button.className = 'link-button'; button.textContent = text
+        button.addEventListener('click', callback)
+        host.appendChild(button)
+      }
+    }
     if (not(hasApi())) {
       host.appendChild(emptyHint('文件接口不可用。请用桌面应用打开，或让服务端（server/index.js）提供服务。'))
       return
@@ -1187,8 +1197,8 @@
       host.appendChild(failed)
       return
     }
-    if (not(panel.roots.length)) {
-      host.appendChild(emptyHint(panel.context && panel.context.scope === 'recent' ? '当前为普通会话，未关联项目目录。' : '当前项目还没有关联工作目录。'))
+    if (!panel.roots.length && (!recent || !panel.context.workspacePath)) {
+      host.appendChild(emptyHint(recent ? '当前会话没有可显示的聊天文件夹。' : '当前项目还没有关联工作目录。'))
     }
     for (const root of panel.roots) {
       const row = treeNode(root.path, 'dir', root.name, { depth: 0 })
@@ -1211,7 +1221,8 @@
 
     /* 第二部分：只列工作区之外、明确归当前会话的产物。项目文件已经在上面的树里。 */
     const sessionOnly = panel.sessionFiles.filter((target) => not(isWorkspaceFile(target)))
-    host.appendChild(groupTitle('本会话文件', sessionOnly.length))
+    host.appendChild(groupTitle('本会话资源', sessionOnly.length))
+    host.appendChild(emptyHint('此处不统计输入附件；输入附件可在发送消息中展开预览。'))
     if (not(sessionOnly.length)) {
       host.appendChild(emptyHint('这次会话还没有生成独立资源。'))
     }

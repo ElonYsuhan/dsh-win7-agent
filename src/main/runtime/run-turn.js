@@ -2,7 +2,8 @@
 
 // Default agent loop. The Cordis core/agent-loop plugin owns its lifetime.
 const { partitionRecovered } = require('../agent/skills')
-const { EVENTS } = require('../contracts')
+const { realpathSync } = require('fs')
+const { EVENTS, validRetryWorkspace } = require('../contracts')
 const capabilityNotice = require('../agent/skills/capability-notice')
 const { executionPolicy, isProposalRestatement, isContinuationHandoff, currentProposal, isWorkProposal } = require('../flow/sageflow-planning')
 const not = (value) => value ? false : true
@@ -43,12 +44,82 @@ function waitForReconnect(ms, signal) {
   })
 }
 
-async function run(userText, history, images, memory, uiActionId) {
+function rawToolLine(line, complete) {
+  const text = line.replace(/^ {0,3}/, '')
+  for (const tag of ['<tool_call>', '</tool_call>']) {
+    if (text.length < tag.length && tag.startsWith(text)) return complete ? 'ordinary' : 'pending'
+    if (!text.startsWith(tag)) continue
+    const tail = text.slice(tag.length).trimStart()
+    if (!tail) return complete ? 'invalid' : 'pending'
+    if (tag === '<tool_call>') {
+      if (tail.startsWith('{') || tail.startsWith('</tool_call>')) return 'invalid'
+      if (!complete && '</tool_call>'.startsWith(tail)) return 'pending'
+    }
+    break
+  }
+  return 'ordinary'
+}
+
+// Separate from legacy DSML/XML rescue: raw <tool_call> text is never converted
+// into calls. Only hold an ambiguous line head, so ordinary prose still streams.
+function createRawToolGuard() {
+  let lineStart = 0, scanned = 0, ordinary = false, fence = '', invalid = false
+  return (source, final = false) => {
+    while (!invalid) {
+      const newline = source.indexOf('\n', scanned)
+      const end = newline < 0 ? source.length : newline
+      scanned = end
+      if (!ordinary && !fence) {
+        const decision = rawToolLine(source.slice(lineStart, end), newline >= 0 || final)
+        if (decision === 'pending') return { end: lineStart, invalid: false }
+        if (decision === 'invalid') { invalid = true; break }
+        ordinary = true
+      }
+      if (newline < 0) return { end, invalid: false }
+      // Match Markdown fences by delimiter and length; a shorter fence inside
+      // a longer one is example text, not a closing boundary.
+      const marker = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(source.slice(lineStart, end))
+      if (marker) {
+        const [, delimiter, remainder] = marker
+        if (!fence && (delimiter[0] === '~' || !remainder.includes('`'))) fence = delimiter
+        else if (fence && delimiter[0] === fence[0] && delimiter.length >= fence.length && !remainder.trim()) fence = ''
+      }
+      lineStart = scanned = newline + 1
+      ordinary = false
+    }
+    return { end: lineStart, invalid: true }
+  }
+}
+
+function canonicalWorkspace(root) {
+  try { return realpathSync.native(root) } catch (_) { return '' }
+}
+
+async function run(userText, history, images, memory, uiActionId, retry) {
   if (this.disposed) {
     throw new Error('AGENT_DISPOSED: this worker is no longer available')
   }
   if (not(this.workspaceRoot)) {
     throw new Error('WORKSPACE_NOT_SET: choose a local workspace directory first')
+  }
+  const retryWorkspace = !this.settings.data.unattended && !this.serviceBinding && !this.directChat && !uiActionId ? canonicalWorkspace(this.workspaceRoot) : ''
+  const rewrite = retry?.kind === 'rewrite'
+  let saved, retainedUser
+  if (rewrite) {
+    saved = this.service('sessions').load(this)
+    const last = saved.messages.at(-1)
+    if (saved.execution.id !== retry.turnId || saved.execution.status !== 'completed' || last?.role !== 'assistant' ||
+      typeof last.content !== 'string' || !last.content.trim() || last.tool_calls?.length) throw new Error('TURN_REWRITE_UNAVAILABLE')
+  } else if (retry) {
+    saved = this.service('sessions').load(this)
+    retainedUser = saved.messages.at(-1)
+    const { execution } = saved
+    if (execution.id !== retry.turnId || execution.status !== 'failed' || execution.retry?.messageCount !== saved.messages.length || retainedUser?.role !== 'user') {
+      throw new Error('TURN_RETRY_UNAVAILABLE')
+    }
+    if (execution.retry.workspace !== retryWorkspace) throw new Error('TURN_RETRY_WORKSPACE_CHANGED')
+    const content = retainedUser.content
+    userText = typeof content === 'string' ? content : content?.find(part => part?.type === 'text')?.text || ''
   }
   this.abortController = new AbortController()
   const signal = this.abortController.signal
@@ -57,6 +128,7 @@ async function run(userText, history, images, memory, uiActionId) {
   let limits
   let maxIterations
   let started = false
+  let modelRequestFailed = false
   let timedOut = false
   let flowCancelled = false
   let deadline = null
@@ -67,11 +139,14 @@ async function run(userText, history, images, memory, uiActionId) {
   let taskRequests = 0
   let taskOutputBytes = 0
   let outputCorrections = 0
+  let correctedToolProtocol = false
   let toolCallCorrections = 0
+  let inputIndex = -1
+  let inputContent
   try {
     limits = contracts.assertLimits(flow.limits(this.settings.data))
     maxIterations = limits.maxSteps
-    this.state = this.service('sessions').load(this)
+    this.state = saved || this.service('sessions').load(this)
     /* telemetry：首次从磁盘装载且带历史 → session.restored（只报一次，
        每轮 load 都报会把恢复数刷成轮次数）。 */
     if (this.state.sequence > 0 && !this.telemetryRestoredReported) {
@@ -87,6 +162,7 @@ async function run(userText, history, images, memory, uiActionId) {
     if (memory !== undefined || Array.isArray(history)) this.adoptMemory(memory)
     this.record(EVENTS.START, { id: 'turn_' + Date.now().toString(36) + '_' + (this.state.sequence + 1), maxSteps: maxIterations, ...(uiActionId ? { uiActionId } : {}) })
     started = true
+    if (rewrite) this.record(EVENTS.TOOLS_DISABLED, {})
     if (this.sessionId && Object.keys(this.state.ui.surfaces).length) this.emit({ type: 'ui:interaction', snapshot: require('../contracts/generative-ui-interaction').snapshot(this.state, this.sessionId) })
     if (limits.turnTimeoutMs > 0) deadline = setTimeout(() => { timedOut = true; this.abort() }, limits.turnTimeoutMs)
     let systemContent = await this.plugins.buildSystemPrompt(this.systemPrompt(), signal, this.executionContext, this)
@@ -105,24 +181,29 @@ async function run(userText, history, images, memory, uiActionId) {
     if (preparedHistory[0] && preparedHistory[0].role === 'system') preparedHistory[0] = { role: 'system', content: systemContent }
     else preparedHistory.unshift({ role: 'system', content: systemContent })
     this.replaceHistory(this.sanitizeHistory(preparedHistory))
-    const imageParts = await this.buildImageParts(images)
     const text = String(userText || '')
-    /* 只发图片（用户报过报错）：不要塞 {"type":"text","text":""} 段，
-       严格一点的模型服务会直接判 400；图片段本身就能单独作为 user content。 */
-    const userContent = imageParts.length > 0
-      ? (text === '' ? imageParts : [{ type: 'text', text }].concat(imageParts))
-      : text
-    const historyEnd = this.messages.length
+    const historyEnd = this.messages.length - (retainedUser ? 1 : 0)
     let directHistory = null
     let directActive = null
-    this.appendMessage({ role: 'user', content: userContent })
-    this.emit({ type: 'user', text })
+    if (!retainedUser && !rewrite) {
+      const imageParts = await this.buildImageParts(images)
+      const userContent = imageParts.length > 0
+        ? (text === '' ? imageParts : [{ type: 'text', text }].concat(imageParts))
+        : text
+      this.appendMessage({ role: 'user', content: userContent })
+      this.emit({ type: 'user', text })
+    }
+    if (!rewrite && !uiActionId && this.messages[this.messages.length - 1]?.role === 'user') {
+      inputIndex = this.messages.length - 1
+      inputContent = this.messages[inputIndex].content
+    }
     this.plugins.events.emit('agent:beforeRun', { agent: this, userText: text })
-    if (!unattended && !this.serviceBinding && !uiActionId) this.steering = []
+    if (!rewrite && !unattended && !this.serviceBinding && !uiActionId) this.steering = []
     while (this.state.execution.step < maxIterations) {
       const iteration = this.state.execution.step
       if (signal.aborted) break
-      for (const instruction of this.steering?.splice(0) || []) {
+      const steering = this.steering?.splice(0) || []
+      for (const instruction of steering) {
         this.appendMessage({ role: 'user', content: instruction })
         this.emit({ type: 'user:steered', text: instruction })
       }
@@ -137,7 +218,7 @@ async function run(userText, history, images, memory, uiActionId) {
       let requestId = ''
       while (this.state.execution.attempt < limits.maxAttempts) {
         const attempt = this.state.execution.attempt
-        if (!unattended && !directChat) await this.ensureContextBudget(systemContent, signal)
+        if (!rewrite && !unattended && !directChat) await this.ensureContextBudget(systemContent, signal)
         if (signal.aborted) break
         const proposalShown = ['general', 'complex'].includes(this.sageflowWorkMode) &&
           isWorkProposal(this.sageflowWorkMode, currentProposal(this, null, this.sageflowWorkMode))
@@ -145,9 +226,13 @@ async function run(userText, history, images, memory, uiActionId) {
         const phaseSystem = planPolicy
           ? systemContent.replace(/<!--SAGEFLOW_ENTRY_BEGIN-->[\s\S]*?<!--SAGEFLOW_ENTRY_END-->/u, planPolicy.prompt)
           : systemContent
-        const requestSystem = (outputCorrections > 0 && flow.outputCorrection ? phaseSystem + String.fromCharCode(10, 10) + flow.outputCorrection : phaseSystem) +
+        const correction = correctedToolProtocol
+          ? '上一条响应把工具调用协议写成了普通正文，该响应没有执行任何工具。只通过已声明的工具接口重新生成本次未执行的结构化调用，等真实结果后再报告。不要重复任何已有回执的步骤；若无可用工具，直接说明阻塞，不要声称成功。'
+          : flow.outputCorrection
+        const requestSystem = (outputCorrections > 0 && correction ? phaseSystem + '\n\n' + correction : phaseSystem) +
           (planPolicy && !phaseSystem.includes('<!--SAGEFLOW_EXECUTION_PHASE-->') ? '\n\n' + planPolicy.prompt : '') +
-          (toolCallCorrections > 0 && flow.toolCallRecovery ? '\n\n' + flow.toolCallRecovery(toolCallCorrections) : '')
+          (toolCallCorrections > 0 && flow.toolCallRecovery ? '\n\n' + flow.toolCallRecovery(toolCallCorrections) : '') +
+          (rewrite ? '\n\n用户通过界面的重新组织回答操作，仅要求重写最新一条助手回答。根据已有上下文和工具结果重新表达；不继续任务、不执行工具、不声称做了任何新操作。' : '')
         let activeMessages = directActive
           ? [...directActive.messages, ...this.messages.slice(directActive.through)]
           : this.messages.slice(historyEnd)
@@ -221,6 +306,8 @@ async function run(userText, history, images, memory, uiActionId) {
         // Decoder state is local to this request/channel; the turn's correction
         // budget is not reset by reconnects or successful tool steps.
         const outputStates = { content: null, thinking: null }
+        const scanRawTool = createRawToolGuard()
+        let forwardedContent = 0
         const inspectOutput = (channel, text) => {
           if (typeof flow.observeOutput !== 'function') return
           const checked = flow.observeOutput(outputStates[channel], text)
@@ -259,7 +346,12 @@ async function run(userText, history, images, memory, uiActionId) {
                   dsmlSuppressed = true
                   this.emit({ type: 'status', text: 'malformed tool-call text detected; cleaning up' })
                 }
-                if (not(dsmlSuppressed) && !holdProposal && !planPolicy?.suppressRestatement) this.emit({ type: 'assistant:delta', requestId, text: delta.text })
+                // Keep accepting structured deltas on this response; only the raw content is suppressed.
+                const { end } = scanRawTool(streamedContent)
+                if (!dsmlSuppressed && !holdProposal && !planPolicy?.suppressRestatement && end > forwardedContent) {
+                  this.emit({ type: 'assistant:delta', requestId, text: streamedContent.slice(forwardedContent, end) })
+                  forwardedContent = end
+                }
               }
               if (delta.type === 'thinking') {
                 inspectOutput('thinking', delta.text)
@@ -275,6 +367,18 @@ async function run(userText, history, images, memory, uiActionId) {
           })
           if (unattended && Buffer.byteLength(JSON.stringify(result), 'utf8') > unattended.outputBytes) throw new Error('TASK_OUTPUT_LIMIT')
           contracts.assertModelResult(result)
+          if (rewrite && (result.toolCalls?.length || capabilityNotice.hasLeakMarker(result.content) || !result.content?.trim())) {
+            throw new Error('TURN_REWRITE_TEXT_REQUIRED')
+          }
+          if (result.content) {
+            const { end, invalid } = (result.content === streamedContent ? scanRawTool : createRawToolGuard())(result.content, true)
+            if (invalid && !result.toolCalls?.length) {
+              const error = new Error('MODEL_TOOL_PROTOCOL_INVALID: 模型把工具调用写成了正文，未执行该调用。请重试或更换支持结构化工具调用的模型。')
+              error.code = 'MODEL_TOOL_PROTOCOL_INVALID'
+              throw error
+            }
+            if (invalid) result = { ...result, content: result.content.slice(0, end).trimEnd() }
+          }
           const approvedRepair = directChat && require('../flow/sageflow-plan-repair').pendingRepair(this.hostOperationContext?.planSubmission)
           if (approvedRepair && (!result.toolCalls?.length || result.toolCalls.some(call =>
             call.function?.name === 'request_user_choice' && /继续|确认|执行/u.test(call.function.arguments || '')))) {
@@ -322,9 +426,10 @@ async function run(userText, history, images, memory, uiActionId) {
         } catch (error) {
           result = null
           lastError = error
-          const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: error && error.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error) || this.contextService.isPromptRejection?.(error), outputCorrections, maxOutputCorrections: limits.maxOutputCorrections || 0 }), ['stop', 'without-tools', 'compact', 'reconnect', 'correct-output', 'regenerate-tools', 'repair-plan'])
+          const invalidToolProtocol = error?.code === 'MODEL_TOOL_PROTOCOL_INVALID'
+          const proposed = contracts.assertDecision(flow.retry({ error: error && error.message, code: invalidToolProtocol ? 'MODEL_OUTPUT_LOOP' : error?.code, toolsEnabled: this.state.execution.toolsEnabled, attempt, aborted: signal.aborted, contextLengthError: this.contextService.isContextLengthError(error) || this.contextService.isPromptRejection?.(error), outputCorrections, maxOutputCorrections: limits.maxOutputCorrections || 0 }), ['stop', 'without-tools', 'compact', 'reconnect', 'correct-output', 'regenerate-tools', 'repair-plan'])
           // Correction retries retain the existing unattended request/token budgets.
-          let retry = unattended && !['reconnect', 'correct-output', 'regenerate-tools'].includes(proposed) ? 'stop' : proposed
+          let retry = unattended && !['reconnect', 'correct-output', 'regenerate-tools'].includes(proposed) || rewrite && proposed === 'compact' ? 'stop' : proposed
           if (directChat && retry === 'compact') {
             const recovered = this.contextService.recoverDirectHistory(this.messages.slice(1, historyEnd), directHistory, requestMessages, error)
             if (recovered) directHistory = recovered
@@ -353,11 +458,13 @@ async function run(userText, history, images, memory, uiActionId) {
           /* telemetry：决策在抛错之后才算出，回填到已记录的失败请求上 */
           { const telemetry = this.plugins.get('telemetry'); if (telemetry && telemetry.collector) telemetry.collector.recordRetryDecision(String(this.sessionId || 'default'), requestId, retry) }
           if (retry === 'stop') {
-            if (error && error.code === 'MODEL_OUTPUT_LOOP' && !signal.aborted) this.emit({ type: 'assistant:retry', requestId, reason: 'output-stopped', text: '已停止模型的重复输出；不会把口头承诺当作工具执行成功。请调整任务或更换模型后重试。', delayMs: 0 })
+            if (invalidToolProtocol && !signal.aborted) this.emit({ type: 'assistant:retry', requestId, reason: 'output-stopped', text: '已停止无效的工具调用输出，未执行该调用；已有工具回执仍保留。', delayMs: 0 })
+            else if (error?.code === 'MODEL_OUTPUT_LOOP' && !signal.aborted) this.emit({ type: 'assistant:retry', requestId, reason: 'output-stopped', text: '已停止模型的重复输出；不会把口头承诺当作工具执行成功。请调整任务或更换模型后重试。', delayMs: 0 })
             break
           }
           const delayMs = retry === 'reconnect' ? ((limits.reconnectDelaysMs || [])[attempt] || 0) : 0
-          const text = retry === 'repair-plan' ? '正在沿用原确认自动修正剩余动作，已成功项不会重复执行。' : retry === 'regenerate-tools' ? '模型本段工具参数未生成完整，正在自动缩小分片重新准备；已完成操作不重复执行。' : retry === 'correct-output' ? '检测到模型重复描述操作，正在纠偏一次；不会重放已完成的工具步骤。' : retry === 'reconnect'
+          const correctionNotice = invalidToolProtocol ? '模型把工具调用写成了正文，正在纠偏一次；不会重放已完成的工具步骤。' : '检测到模型重复描述操作，正在纠偏一次；不会重放已完成的工具步骤。'
+          const text = retry === 'repair-plan' ? '正在沿用原确认自动修正剩余动作，已成功项不会重复执行。' : retry === 'regenerate-tools' ? '模型本段工具参数未生成完整，正在自动缩小分片重新准备；已完成操作不重复执行。' : retry === 'correct-output' ? correctionNotice : retry === 'reconnect'
             ? '模型连接中断，' + (delayMs ? (delayMs / 1000 + ' 秒后') : '即将') + '自动重连（第 ' + (attempt + 2) + '/' + limits.maxAttempts + ' 次）；不会重放已完成的工具步骤。'
             : (retry === 'without-tools' ? '模型不支持工具调用，正在重新生成本次回复。' :
               directChat ? '正在整理上下文，随后继续执行。' : '正在调整上下文并重新生成本次回复。')
@@ -366,7 +473,8 @@ async function run(userText, history, images, memory, uiActionId) {
             // Text already shown before the interrupted arguments remains useful.
             // Preserve it without committing any of that response's tool calls.
             const content = streamedContent || (typeof error.content === 'string' ? error.content : '')
-            if (content && !capabilityNotice.hasLeakMarker(content)) {
+            if (content && !capabilityNotice.hasLeakMarker(content) &&
+                !(content === streamedContent ? scanRawTool : createRawToolGuard())(content, true).invalid) {
               this.appendMessage({ role: 'assistant', content, finishReason: 'length' })
               if (!holdProposal) this.emit({ type: 'assistant:message', requestId, text: content })
             }
@@ -383,6 +491,7 @@ async function run(userText, history, images, memory, uiActionId) {
           }
           if (retry === 'correct-output') {
             outputCorrections += 1
+            correctedToolProtocol = invalidToolProtocol
             continue
           }
           if (retry === 'reconnect') {
@@ -404,9 +513,13 @@ async function run(userText, history, images, memory, uiActionId) {
         }
       }
       if (signal.aborted) break
-      if (not(result)) throw (lastError || new Error('LLM_NO_RESULT'))
+      if (not(result)) {
+        // Only the first model step can fail without any earlier tool or steering effects.
+        modelRequestFailed = Boolean(lastError && iteration === 0 && !steering.length && !this.steering?.length && this.messages.at(-1)?.role === 'user')
+        throw (lastError || new Error('LLM_NO_RESULT'))
+      }
       const assistant = { role: 'assistant', content: result.content || null,
-        ...(result.finishReason ? { finishReason: result.finishReason } : {}) }
+        ...(rewrite ? { rewritten: true } : {}), ...(result.finishReason ? { finishReason: result.finishReason } : {}) }
       const calls = flow.normalizeCalls(result.toolCalls, this.state.execution.id + '_' + iteration)
       /* 内置 skill：模型把工具调用当正文打印时抢救成真实调用，走统一闸口 */
       if (assistant.content && capabilityNotice.hasLeakMarker(assistant.content)) {
@@ -589,17 +702,22 @@ async function run(userText, history, images, memory, uiActionId) {
     }
   } catch (error) {
     if (this.running) {
-      try { this.record(timedOut ? EVENTS.TIMEOUT : (signal.aborted || (error && error.message === 'ABORTED') ? EVENTS.CANCEL : EVENTS.FAIL), { reason: String(error.message || error) }) } catch (persistenceError) {
-        this.emit({ type: 'error', message: persistenceError.message })
+      try {
+        const outcome = timedOut ? EVENTS.TIMEOUT : (signal.aborted || error?.message === 'ABORTED') ? EVENTS.CANCEL : EVENTS.FAIL
+        const retryable = outcome === EVENTS.FAIL && modelRequestFailed && validRetryWorkspace(retryWorkspace)
+        this.record(outcome, { reason: String(error.message || error), ...(retryable ? { retryWorkspace } : {}) })
+      } catch (persistenceError) {
+        this.emit({ type: 'error', message: persistenceError.message, ...(retry ? { retryRequestId: retry.requestId } : {}) })
       }
     }
     if (signal.aborted || (error && error.message === 'ABORTED')) {
       this.emit({ type: 'status', text: timedOut ? 'turn deadline reached' : (flowCancelled ? 'stopped by flow policy' : 'stopped by user') })
     } else {
       const friendly = directChat && this.contextService.contextFailureMessage?.(error)
-      this.emit(friendly
+      const event = friendly
         ? { type: 'error', code: 'CONTEXT_RECOVERY_BLOCKED', message: friendly, diagnostic: String(error.message || error) }
-        : { type: 'error', message: error && error.message ? error.message : String(error) })
+        : { type: 'error', message: error && error.message ? error.message : String(error) }
+      this.emit(retry ? { ...event, retryRequestId: retry.requestId } : event)
     }
   } finally {
     const deferred = this.steering
@@ -611,9 +729,15 @@ async function run(userText, history, images, memory, uiActionId) {
     this.plugins.events.emit('agent:afterRun', { agent: this })
     const completedMessages = this.messages
     const completedMemory = this.memory
-    this.emit(started
-      ? { type: 'finished', messages: completedMessages, memory: completedMemory, execution: this.state.execution, ui: require('../contracts/generative-ui-interaction').snapshot(this.state, this.sessionId || '') }
-      : { type: 'finished' })
+    const stoppedInput = this.state.execution.status === 'cancelled' ? completedMessages[inputIndex] : null
+    const stoppedUserIndex = stoppedInput?.role === 'user' && (stoppedInput.content === inputContent ||
+      JSON.stringify(stoppedInput.content) === JSON.stringify(inputContent)) ? inputIndex : undefined
+    const completion = started
+      ? { type: 'finished', messages: completedMessages, memory: completedMemory, execution: this.state.execution,
+          ui: require('../contracts/generative-ui-interaction').snapshot(this.state, this.sessionId || ''),
+          ...(stoppedUserIndex === undefined ? {} : { stoppedUserIndex }) }
+      : { type: 'finished' }
+    this.emit(retry ? { ...completion, retryRequestId: retry.requestId, ...(rewrite ? { rewrite: true } : {}) } : completion)
     /* 完整历史由渲染层持有，并会在下一次 run 重新传入。空闲 worker 只需要保留
        浏览器等会话资源；继续攥着几 MB 的消息数组会让 maxWorkers 倍增常驻内存。 */
     this.releaseConversation()

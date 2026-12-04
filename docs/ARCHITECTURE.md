@@ -567,9 +567,11 @@ this is not evidence of a Windows 7 hardware test.
 An ordinary (recent) conversation resolves its workspace only from the separate
 `recentWorkspacePath`; legacy per-session workspace snapshots never update that
 default. Settings load/update share one Node16 IO resolver that repairs a recent
-path inside a configured project (including real-path aliases), persists the
-repair and creates the independent directory. The default is `workspace` under
-user data, with `chat-workspace` as the alternative if that default is a project.
+path inside a configured project (including real-path aliases) and persists the
+repair. It initializes only the built-in recent directory: `workspace` under user
+data, or `chat-workspace` if the former belongs to a project. Loading settings
+or changing projects does not recreate a missing custom folder; the user can
+select an existing folder or explicitly create one.
 Historical conversation messages are not rewritten.
 
 The renderer sends the resolved workspace per turn. HTTP and IPC validate known

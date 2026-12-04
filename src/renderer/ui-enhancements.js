@@ -214,19 +214,20 @@
     out.push('检查这个项目的 Win7 兼容性')
     return out.slice(0,3)
   }
-  api.empty = function(container) {
+  api.empty = function(container, projectName) {
     const box=el('section','chat-empty');box.appendChild(el('h2','','从一个具体任务开始'))
-    box.appendChild(el('p','muted','选择项目后，描述目标；执行步骤和产物会显示在对话中。'))
+    box.appendChild(el('p','muted',projectName ? '当前项目：'+projectName+'。描述目标即可开始。' : '普通会话不需要选择项目。直接输入你的目标，或从下面的示例开始。'))
     const list=el('div','chat-empty-actions')
-    const fill=items=>{list.textContent='';for(const text of items)list.appendChild(button(text,()=>{host.setInput(text);doc.getElementById('input').focus()}))}
-    fill(FALLBACK_SUGGESTIONS);box.appendChild(list);container.appendChild(box)
-    suggestions().then(fill).catch(()=>{})
+    const fill=items=>{list.textContent='';for(const item of items){const [label,text]=Array.isArray(item)?item:[item,item];list.appendChild(button(label,()=>{host.setInput(text);doc.getElementById('input').focus()}))}}
+    if(projectName){fill(FALLBACK_SUGGESTIONS);suggestions().then(fill).catch(()=>{})}
+    else fill([['写文档','请帮我写一份可编辑文档。用途：；读者：；篇幅：；必须包含：'],['做PPT','请帮我做一份可编辑PPT。主题：；受众：；页数：；风格：'],['UI设计','请帮我设计一个界面。场景：；用户：；关键操作：；视觉风格：']])
+    box.appendChild(list);container.appendChild(box)
   }
   function setupComposerMenu(input) {
     const trigger = doc.getElementById('composerMore')
     const menu = doc.getElementById('composerMoreMenu')
-    const groups = Array.from(menu.querySelectorAll('.composer-menu-group'))
-    const visibleActions = () => Array.from(menu.querySelectorAll('.composer-menu-group:not([hidden]) button'))
+    const groups = /** @type {HTMLDivElement[]} */ (Array.from(menu.querySelectorAll('.composer-menu-group')))
+    const visibleActions = () => /** @type {HTMLButtonElement[]} */ (Array.from(menu.querySelectorAll('.composer-menu-group:not([hidden]) button')))
     let opener = null
     const close = (restoreFocus) => {
       if (!opener) return
@@ -292,7 +293,7 @@
       if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
         event.preventDefault()
         const items = visibleActions()
-        const index = items.indexOf(doc.activeElement)
+        const index = items.indexOf(/** @type {HTMLButtonElement} */ (doc.activeElement))
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
         items[next].focus()
       }
@@ -314,10 +315,12 @@
     const overlay=el('div','artifact-overlay'),card=el('section','quick-menu'),list=el('div','reference-list'),search=el('input');search.placeholder='筛选当前目录';search.setAttribute('aria-label','筛选文件')
     overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label','选择引用文件')
     const previous = /** @type {HTMLElement|null} */ (doc.activeElement),close=()=>{overlay.remove();if(previous)previous.focus()}
-    card.appendChild(button('返回项目根目录',()=>load('')));card.appendChild(search);card.appendChild(list);card.appendChild(button('关闭',close));overlay.appendChild(card);doc.body.appendChild(overlay);search.focus()
+    const recentPath = host.referencePath?.() ?? null
+    if (recentPath !== null) card.appendChild(el('p','workspace-path-full','当前聊天文件夹：'+(recentPath||'未设置')))
+    card.appendChild(button(recentPath === null ? '返回项目根目录' : '返回聊天文件夹',()=>load('')));card.appendChild(search);card.appendChild(list);card.appendChild(button('关闭',close));overlay.appendChild(card);doc.body.appendChild(overlay);search.focus()
     let items=[]
     const render=()=>{list.textContent='';for(const item of items.filter(x=>x.name.toLowerCase().includes(search.value.toLowerCase())))list.appendChild(button((item.dir?'目录 · ':'文件 · ')+item.name,()=>{if(item.dir)load(item.path);else{const current=host.input().replace(/@\s*$/,'');host.setInput(current+' @'+JSON.stringify(item.path)+' ');close()}}))}
-    async function load(target){try{list.textContent='正在读取…';search.value='';if(target){const data=await root.dsh.fsTree(target,1);items=(data.entries||[]).slice()}else{const data=await root.dsh.fsRoots();items=(data.roots||[]).map(x=>({name:x.name||x.path,path:x.path,dir:true}))}render()}catch(error){list.textContent=error.message}}
+    async function load(target){try{list.textContent='正在读取…';search.value='';const folder=target||recentPath;if(folder){const data=await root.dsh.fsTree(folder,1);items=(data.entries||[]).slice()}else if(recentPath===null){const data=await root.dsh.fsRoots();items=(data.roots||[]).map(x=>({name:x.name||x.path,path:x.path,dir:true}))}else{items=[];list.textContent='请先设置聊天文件夹。';return}render()}catch(error){list.textContent=error.message}}
     search.addEventListener('input',render);overlay.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();close()}if(e.key==='Tab'){const all=Array.from(card.querySelectorAll('button,input'));const i=all.indexOf(/** @type {Element} */ (doc.activeElement));if(e.shiftKey&&i===0){e.preventDefault();all[all.length-1].focus()}else if(!e.shiftKey&&i===all.length-1){e.preventDefault();all[0].focus()}}});overlay.addEventListener('click',e=>{if(e.target===overlay)close()});await load('')
   }
   api.connection=function(connected,message){

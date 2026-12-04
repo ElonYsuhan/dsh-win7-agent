@@ -623,6 +623,10 @@ input[type="checkbox"] {
   border-color: #ef4444;
 }
 
+.bubble.error .turn-retry {
+  margin-top: 8px;
+}
+
 .bubble.notice {
   align-self: flex-start;
   background: rgba(245, 158, 11, 0.12);
@@ -2761,22 +2765,18 @@ button.primary:hover:not(:disabled) {
    所以切到别的会话时按钮呈「停止」是真的（那个会话确实还在跑），不是残留脏状态。
    写出来 + 点一枚小圆点，用户就不会以为发送坏了。 */
 .composer-run-hint {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  min-width: 0;
   margin: 0 2px 6px;
   font-size: var(--font-size-caption);
   line-height: 1.4;
   color: var(--muted);
 }
 
-.composer-run-hint::before {
-  content: '';
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #f59e0b;
+.composer-queue-status {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-run-hint.hidden {
@@ -3021,10 +3021,28 @@ button.primary:hover:not(:disabled) {
 
 .settings-inline-path {
   min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
   color: var(--muted);
   font-size: var(--font-size-caption);
+}
+
+.workspace-path-full, .sent-attachment-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sent-attachment {
+  margin-block: 6px;
+}
+
+.sent-attachment > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.sent-attachment-preview {
+  max-height: 16em;
+  overflow: auto;
+  margin-block: 6px;
 }
 
 .settings-text-button {

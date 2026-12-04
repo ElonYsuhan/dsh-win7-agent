@@ -1,6 +1,6 @@
 'use strict'
 
-const { VERSION, EVENTS, TERMINAL_EVENTS, assertEvent, assertMessage } = require('../contracts')
+const { VERSION, EVENTS, TERMINAL_EVENTS, assertEvent, assertMessage, validRetryWorkspace } = require('../contracts')
 const generativeUI = require('../contracts/generative-ui')
 const interaction = require('../contracts/generative-ui-interaction')
 const STATUS = Object.freeze({
@@ -31,6 +31,7 @@ function reduce(state, event) {
   switch (event.type) {
     case EVENTS.HISTORY:
       next.messages = copy(data.messages)
+      delete execution.retry
       if (!data.messages.length) next.ui = { ...state.ui, surfaces: {} }
       break
     case EVENTS.MESSAGE:
@@ -118,6 +119,10 @@ function reduce(state, event) {
       execution.deniedCount = data.outcome === 'denied' ? execution.deniedCount + 1 : 0
       break
     default:
+      if (event.type === EVENTS.FAIL && data.retryWorkspace !== undefined) {
+        if (execution.phase !== 'model' || execution.step !== 1 || !execution.lastError || execution.uiActionId || state.messages.at(-1)?.role !== 'user') throw new Error('STATE_TURN_NOT_RETRYABLE')
+        execution.retry = { workspace: data.retryWorkspace, messageCount: state.messages.length }
+      }
       execution.status = STATUS[event.type]; execution.phase = 'settled'; execution.activeTool = null
       execution.reason = String(data.reason || ''); execution.endedAt = event.at
       if (execution.uiActionId) {
@@ -146,6 +151,8 @@ function restore(snapshot) {
     if (!['idle', 'preparing', 'model', 'tool', 'continuing', 'settled'].includes(saved.phase)) throw new Error('STATE_PHASE_INVALID')
     if (saved.deniedCount !== undefined && (!Number.isInteger(saved.deniedCount) || saved.deniedCount < 0)) throw new Error('STATE_DENIAL_COUNT_INVALID')
     if (saved.toolsEnabled !== undefined && typeof saved.toolsEnabled !== 'boolean') throw new Error('STATE_TOOLS_FLAG_INVALID')
+    if (saved.retry !== undefined && (saved.status !== 'failed' || saved.step !== 1 || !saved.lastError || saved.uiActionId ||
+      !validRetryWorkspace(saved.retry?.workspace) || saved.retry.messageCount !== state.messages.length || state.messages.at(-1)?.role !== 'user')) throw new Error('STATE_TURN_RETRY_INVALID')
     if (saved.activeTool !== null && (!saved.activeTool || typeof saved.activeTool.id !== 'string' || typeof saved.activeTool.name !== 'string')) throw new Error('STATE_ACTIVE_TOOL_INVALID')
     state.execution = { ...state.execution, ...copy(saved) }
   }

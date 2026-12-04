@@ -3,7 +3,7 @@
 const fs = require('fs')
 const path = require('path')
 const mcpContract = require('../src/main/contracts/mcp')
-const { resolveRecentWorkspace } = require('../src/main/agent/settings')
+const { resolveRecentWorkspace, ensureDefaultRecentWorkspace } = require('../src/main/agent/settings')
 
 const DEFAULT_MODEL_ID = 'default'
 const DEFAULT_MODEL_NAME = '\u9ed8\u8ba4\u6a21\u578b'
@@ -148,7 +148,6 @@ class SettingsStore {
     this.file = path.join(agentHome, 'settings.json')
     this.data = normalize({ workspacePath: process.env.WORKSPACE_PATH || path.join(agentHome, 'workspace') })
     this.load()
-    fs.mkdirSync(this.data.workspacePath, { recursive: true })
   }
 
   load() {
@@ -160,6 +159,7 @@ class SettingsStore {
         console.error('[settings] load failed:', error.message)
       }
       this.save()
+      if (error.code === 'ENOENT' && process.env.WORKSPACE_PATH) fs.mkdirSync(this.data.workspacePath, { recursive: true })
     }
     if (not(this.data.workspacePath)) {
       this.data.workspacePath = path.join(this.home, 'workspace')
@@ -169,7 +169,7 @@ class SettingsStore {
       this.data.recentWorkspacePath = recentWorkspacePath
       this.save()
     }
-    fs.mkdirSync(recentWorkspacePath, { recursive: true })
+    ensureDefaultRecentWorkspace(recentWorkspacePath, this.home)
   }
 
   save() {
@@ -215,9 +215,8 @@ class SettingsStore {
     if (patch.recentWorkspacePath !== undefined) next.recentWorkspacePath = patch.recentWorkspacePath ? path.resolve(patch.recentWorkspacePath) : ''
     const normalized = normalize(next)
     normalized.recentWorkspacePath = resolveRecentWorkspace(normalized, this.home)
-    fs.mkdirSync(normalized.recentWorkspacePath, { recursive: true })
+    ensureDefaultRecentWorkspace(normalized.recentWorkspacePath, this.home)
     this.data = normalized
-    if (this.data.workspacePath) fs.mkdirSync(this.data.workspacePath, { recursive: true })
     this.save()
     return this.all()
   }

@@ -76,6 +76,7 @@ async function main() {
           assert(pending.body.approvals[0].request.title.includes('host__host__lookup'))
           const decision = await request(port, 'POST', route + '/approvals/' + pending.body.approvals[0].id, userToken, { approved: true, remember: 'session' })
           assert.equal(decision.status, 200); approved = true
+          assert.equal(decision.body.remember, 'session')
           assert.equal(service.sessionGrants.get(created.body.sessionId), true)
           // 会话级授权后，同一会话的后续审批直接通过，不再生成待处理项。
           assert.equal(await service.pool.approve({ kind: 'write', signature: 'later_tool' }, created.body.sessionId), true)

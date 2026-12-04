@@ -268,13 +268,12 @@ async function createService(options) {
         connector.event(binding.hostId, payload, binding.clientId || '')
       }
     },
-    approve(request, sessionId, workflowSignal) {
-      // 会话级授权（用户在面板上选择“本会话全部允许”）后不再逐个弹审批。
-      if (!workflowSignal && !['plan', 'choice'].includes(request.kind) && sessionGrants.get(sessionId) === true) return Promise.resolve(true)
-      if (workflowSignal?.aborted) return Promise.resolve(false)
-      const run = !workflowSignal && runs.get(sessionId)
-      const approvalSignal = workflowSignal || run?.signal
+    approve(request, sessionId, signal, workflow = false) {
+      const run = !workflow && runs.get(sessionId)
+      const approvalSignal = signal || run?.signal
       if (approvalSignal?.aborted) return Promise.resolve(false)
+      // 会话级授权（用户在面板上选择“本会话全部允许”）后不再逐个弹审批。
+      if (!workflow && !['plan', 'choice'].includes(request.kind) && sessionGrants.get(sessionId) === true) return Promise.resolve(true)
       const previousPhase = run?.phase
       if (run) trackPhase(run, 'approval')
       return new Promise(resolve => {
@@ -288,7 +287,7 @@ async function createService(options) {
         }
         const abort = () => finish(false)
         const timer = expiresAt ? setTimeout(abort, 300000) : undefined
-        approvals.set(id, { id, sessionId, request, expiresAt, resolve: finish, timer, workflow: Boolean(workflowSignal) })
+        approvals.set(id, { id, sessionId, request, expiresAt, resolve: finish, timer, workflow })
         approvalSignal?.addEventListener('abort', abort, { once: true })
         repo.event(sessionId, { type: 'approval', id, request })
         repo.audit('approval.requested', { sessionId, approvalId: id,
@@ -540,7 +539,7 @@ const hostApiTool = direct && typeof plugins.tools.register === 'function' && !p
       if (requireOnline && (!isLive() || !isSameBinding())) throw Error('宿主未在线或项目已切换，请从原项目重新连接后继续')
       return {
         serviceBinding: { id, hostId, userId, clientId, projectId },
-        workflowToolApproval: (request, signal) => poolOptions.approve(request, id, signal),
+        workflowToolApproval: (request, signal) => poolOptions.approve(request, id, signal, true),
         serviceToolPolicy(tool) {
           if (!isSameBinding() || !hostAllowed(user, host)) return false
           if (requireOnline && !isLive()) return false
