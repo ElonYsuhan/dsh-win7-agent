@@ -496,6 +496,34 @@ function ok(name, cond, extra) {
   results.push({ name, pass: Boolean(cond), extra: extra === undefined ? '' : String(extra) })
 }
 
+{
+  const source = fs.readFileSync(path.join(ROOT, 'examples/extensions/office-preview/client/word.mjs'), 'utf8')
+  const createElement = tag => {
+    const el = makeEl(tag)
+    el.append = (...children) => children.forEach(child => el.appendChild(child))
+    el.replaceChildren = (...children) => { el.textContent = ''; el.append(...children) }
+    return el
+  }
+  const createView = vm.runInNewContext(source.slice(source.indexOf('const element ='), source.indexOf('const normalize =')) + '\ncreateView', {
+    document: { createElement }, ResizeObserver: class { observe() {} disconnect() {} },
+  })
+  const root = createElement('div'), calls = [], errors = []
+  const fault = Error('test page unavailable')
+  const view = createView(root, new AbortController().signal, error => errors.push(error))
+  view.setEntries([{ label: '同名标题', page: 0, level: 1 }, { label: '同名标题', page: 1, level: 1 }, { label: '下一页', page: 2, level: 1 }], {
+    topVisiblePage: 0,
+    scrollToPage(page, { behavior }) { calls.push([page, behavior]); if (page === 2) throw fault },
+  })
+  const [, first, second, unavailable] = root.querySelectorAll('button')
+  second.click()
+  const selectedSecond = second.getAttribute('aria-current') === 'location' && first.getAttribute('aria-current') === null
+  first.click()
+  const selectedFirst = first.getAttribute('aria-current') === 'location' && second.getAttribute('aria-current') === null
+  unavailable.click()
+  ok('Word 同名目录跳到各自页码且仅报告实际滚动错误', selectedSecond && selectedFirst
+    && JSON.stringify(calls) === '[[1,"auto"],[0,"auto"],[2,"auto"]]' && errors.length === 1 && errors[0] === fault)
+}
+
 const iconsSrc = readRenderer('icons.js')
 const cssSrc = readRenderer('style.css')
 const ribbonSrc = readRenderer('workflow-ribbon.css')
@@ -741,7 +769,7 @@ const panelStatic = {
   editorAutosave: panelSrc.indexOf('AUTOSAVE_DELAY') !== -1
     && panelSrc.indexOf('function releaseEditorIfLeaving') !== -1
     && panelSrc.indexOf('await releaseEditorIfLeaving(target)') !== -1
-    && panelSrc.indexOf('if (not(open)) flushSave()') !== -1
+    && /if \(not\(open\)\)\s*(?:\{\s*)?flushSave\(\)/.test(panelSrc)
     && panelSrc.indexOf("ta.addEventListener('blur'") !== -1
     && panelSrc.indexOf("window.addEventListener('beforeunload'") !== -1,
   /* 冲突：mtime 不一样就不覆盖，要人点「强制保存」（force → expectedMtime 传 0 = 不检查） */

@@ -1,0 +1,68 @@
+:root {
+  color-scheme: light;
+  --preview-surface: #fff;
+  --preview-paper: #fff;
+  --preview-rule: #c9c9c9;
+  --preview-ink: #252525;
+  --preview-focus: #555555;
+  --preview-current: #e8e8e8;
+  --pdf-scrollbar: #b8b8b8;
+}
+:root[data-preview-theme='dark'] {
+  color-scheme: dark;
+  --preview-surface: #212121;
+  --preview-paper: #181818;
+  --preview-rule: #4c4c4c;
+  --preview-ink: #eee;
+  --preview-focus: #b8b8b8;
+  --preview-current: #373737;
+  --pdf-scrollbar: #555555;
+}
+[data-preview-view='pdf'] [data-preview-directory] {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-anchor: none;
+}
+[data-preview-view='pdf'] [data-preview-entries] {
+  display: grid;
+  gap: 4px;
+}
+[data-preview-view='pdf'] [data-preview-index] {
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+}
+[data-preview-view='pdf'] [data-preview-thumbnail] {
+  --pdf-thumb-max-height: min(600px, 75vh);
+  width: min(100%, calc(var(--pdf-thumb-max-height) * var(--pdf-thumb-ratio)));
+  aspect-ratio: var(--pdf-thumb-ratio);
+}
+[data-preview-view='pdf'][data-preview-narrow] [data-preview-thumbnail] { --pdf-thumb-max-height: max(32px, 16vh) }
+[data-preview-view='pdf'] [data-preview-thumbnail] canvas { background: transparent }
+[data-preview-view='pdf'] :is([data-preview-directory], [data-preview-content])::-webkit-scrollbar { width: 10px }
+[data-preview-view='pdf'] :is([data-preview-directory], [data-preview-content])::-webkit-scrollbar-thumb {
+  background: var(--pdf-scrollbar);
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background-clip: padding-box;
+}
+[data-preview-view='pdf'] [data-preview-content] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+.pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+}
+.pdf-page {
+  flex: none;
+  background: white;
+  box-shadow: 0 0 0 1px var(--preview-rule), 0 2px 7px #0002;
+}
+.pdf-page canvas { display: block; width: 100%; height: 100% }

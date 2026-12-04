@@ -243,6 +243,9 @@ contextBridge.exposeInMainWorld('dsh', {
   fsFile: (target) => ipcRenderer.invoke('fs:file', target),
   fsRawUrl: () => '',
   fsPreviewUrl: (target) => ipcRenderer.invoke('fs:preview-url', target),
+  fsOfficePreview: (target, options) => ipcRenderer.invoke('fs:office', target, options),
+  fsDocumentOriginal: (target, root, revision, token) => ipcRenderer.invoke('fs:word-original', target, root, revision, token),
+  fsCancelDocumentOriginal: token => ipcRenderer.invoke('fs:cancel-word-original', token),
   fsText: (target) => ipcRenderer.invoke('fs:text', target),
   /* 编辑保存：data 是 base64 字符串（渲染层定的编码），expectedMtime 冲突时主进程会抛
      MTIME_CONFLICT —— 渲染层据此提示「文件被外部改过」。与 web-bridge.js 签名一致。 */

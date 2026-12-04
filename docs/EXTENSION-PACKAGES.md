@@ -121,13 +121,22 @@ window.AgentClientModules.define('example.growth', {
 })
 ```
 
-当前公开 Slot 为 `capabilities.tabs`（能力中心标签页）与 `composer.toolbar`（输入框
-右侧工具栏）。标签页贡献包含唯一 id、title、mount；工具栏贡献包含唯一 id、mount。
-mount 同步返回可选的清理函数，函数可以异步，停用等待其完成。不是所有宿主界面
-均已插件化。
+当前公开 Slot 为 `capabilities.tabs`（能力中心标签页）、`composer.toolbar`（输入框
+右侧工具栏）和 `document.preview`（文件右栏原件预览）。标签页贡献包含唯一 id、title、mount；工具栏贡献包含唯一 id、mount。
+mount 同步返回可选的清理函数，函数可以异步。不是所有宿主界面均已插件化。
+
+`document.preview` 按文件扩展名注册 `formats`，每种格式只允许一个已启用的提供者。宿主保留文件入口和权限校验；每次挂载通过 `read()` 读取当前文件的有界快照，通过 `paint()` 把字节与校验过的资源传给 `sandbox="allow-scripts"` 的专用 iframe。查看器不开同源权限，不接收文件路径、凭据或宿主 IPC，且其 CSP 禁止网络连接。插件的同页 Client 仍是受信任代码；只有独立查看器位于沙箱中。
+
+`agent.office-preview` 固定使用 `@silurus/ooxml@0.91.0`，为 `.docx`、`.pptx`、`.xlsx` 提供独立的目录及内容区，原件读取上限为 8 MiB。PPT 按幻灯片顺序显示居中、自适应栏宽的缩略图和标题，缺少标题时显示编号。Excel 仅列可见表，使用已有公式缓存，不重算或打开外链。用 `scripts/pack-office-preview.js` 从已校验的离线归档构建，包内包含许可和资源清单；须在能力中心手动安装和启用，不预装、不联网转换。停用时 Word 和 PPT 自动回退到图文预览。预览栏不提供关联版式或手动切换图文的入口，既有 PDF 关联记录和服务接口保留。Office 包不包含独立 PDF 查看器。
+
+Word、PPT、Excel、PDF 查看器通过已认证的帧端口注册目录开关。支持该协议的宿主在刷新旁显示目录图标，展开时高亮；宿主未提供目录开关或旧插件未注册时，保留查看器内的目录按钮。
+
+`agent.pdf-preview` 是独立安装、启停和卸载的 PDF 原件查看器，不接管 Office 关联的版式 PDF。从固定的 Mozilla `pdfjs-dist@6.5.438` 离线归档使用 `scripts/pack-pdf-preview.js` 构建；脚本绑定源码提交和归档摘要，包内保留 Apache-2.0 及 CMap、字体、图片解码和色彩资源的相应许可，以及构建资源 SHA-256 清单。原件在不透明帧中由真实 classic Blob Worker 绘制，资源随包加载，不联网，不初始化交互批注、表单、XFA 或文档脚本。目录为书签目标页或页码绘制可见范围内的原件缩略图，与正文独立滚动；缩略图沿用同一个 Worker、串行绘制并回收远处画布。原件上限 8 MiB、3,000 页并限制滚动高度和画布占用。不提供密码输入或手动切换按钮；停用后自动回到既有浏览器预览。
+
+Chromium 108 兼容性验证不代表 Win7 真机验收。
 
 - `api.connection.call(method, input)` 调用本插件声明的 Host 方法，固定版本及摘要。
-- `api.assets.text(path)`、`url(path, mime)`、`style(path)` 读取本插件公开目录；
+- `api.assets.bytes(path)`、`text(path)`、`url(path, mime)`、`style(path)` 读取本插件公开目录；
   样式与资源 URL 由加载器跟踪释放，组件自身事件及任务仍须注册 Cordis effect。
 - `api.session.current()` 返回当前会话 id 与历史粗估 token（宿主按消息身份缓存，
   不返回消息正文），用于只读展示；插件不能借此写会话。

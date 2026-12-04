@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xtpCZafGNxrwmwvTkQj4GWoddFUYCALt3PrH20FFLqw=' blob: 'wasm-unsafe-eval'; worker-src blob:; style-src blob:; img-src blob: data:; font-src blob: data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>原件预览</title>
+<main id="document-preview"></main>
+<script>
+'use strict'
+if (parent !== self && self.origin === 'null') {
+  const controller = new AbortController()
+  const { signal } = controller
+  const challenge = location.hash.slice(1)
+  const origin = location.protocol === 'file:' ? 'file://' : location.origin
+  let port, dispose
+  const urls = []
+  const resource = (bytes, type) => {
+    const url = URL.createObjectURL(new Blob([bytes], { type }))
+    urls.push(url)
+    return url
+  }
+  const close = () => {
+    if (signal.aborted) return
+    controller.abort()
+    try { dispose?.() } finally {
+      for (const url of urls) URL.revokeObjectURL(url)
+      port?.postMessage('closed')
+      port?.close()
+    }
+  }
+  addEventListener('pagehide', close, { once: true })
+  function connect(event) {
+    if (!/^[a-f0-9]{32}$/.test(challenge) || event.source !== parent || event.origin !== origin || event.data !== challenge || event.ports.length !== 1) return
+    removeEventListener('message', connect)
+    port = event.ports[0]
+    let initialized = false, toggleDirectory
+    port.onmessage = async ({ data }) => {
+      if (data === 'close') { close(); return }
+      if (signal.aborted) return
+      if (data === 'directory:toggle') {
+        if (toggleDirectory) port.postMessage(toggleDirectory() ? 'directory:expanded' : 'directory:collapsed')
+        return
+      }
+      if (data === 'theme:light' || data === 'theme:dark') {
+        document.documentElement.dataset.previewTheme = data.slice(6)
+        return
+      }
+      if (initialized) return
+      initialized = true
+      const report = () => { if (!signal.aborted) port.postMessage('failed') }
+      try {
+        const style = document.createElement('link')
+        style.rel = 'stylesheet'
+        style.href = resource(data.style, 'text/css')
+        const styled = new Promise((resolve, reject) => { style.onload = resolve; style.onerror = reject })
+        document.head.append(style)
+        await styled
+        if (signal.aborted) return
+        const { mount } = await import(resource(data.module, 'text/javascript'))
+        if (signal.aborted) return
+        const registerDirectory = data.hostDirectory === true ? (toggle => { toggleDirectory = toggle }) : undefined
+        dispose = await mount(document.getElementById('document-preview'), data.payload, { resource, signal, report, registerDirectory })
+        if (signal.aborted) dispose?.()
+        else {
+          port.postMessage('painted')
+          if (toggleDirectory) port.postMessage('directory:expanded')
+        }
+      } catch { report() }
+    }
+    port.postMessage('ready')
+  }
+  addEventListener('message', connect)
+}
+</script>
+</html>

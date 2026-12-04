@@ -915,6 +915,8 @@
 
   let projectPanelOpen = localStorage.getItem(OPEN_KEY) === '1'
 
+  const ORIGINAL_DOCUMENT_LABELS = { '.docx': 'Word', '.pptx': 'PPT', '.xlsx': 'Excel', '.pdf': 'PDF' }
+
   function setContext(value) {
     const context = value || {}
     const key = JSON.stringify([context.scope, context.projectId || '', context.projectName || '', context.scope === 'recent' ? context.sessionId || '' : '', context.folders || [], context.workspacePath || ''])
@@ -924,11 +926,15 @@
     const previousSession = panel.sessionId
     refreshSessionContext()
     if (!changed) {
-      if (previousSession !== panel.sessionId) renderTree()
+      if (previousSession !== panel.sessionId) {
+        renderTree()
+        if (Object.hasOwn(ORIGINAL_DOCUMENT_LABELS, extOf(baseOf(panel.active)))) renderPreview()
+      }
       return
     }
     panel.contextKey = key
     panel.contextRevision += 1
+    closeOriginalPreview()
     panel.roots = []
     panel.children = {}
     panel.expanded = {}
@@ -942,13 +948,21 @@
     renderTree()
     if (context.scope !== 'project') setOpen(false)
     else setOpen(projectPanelOpen)
+    if (panel.open && panel.active) renderPreview()
   }
 
   function setOpen(open) {
     const app = byId('app')
     if (not(app)) return
     /* 收起面板 = 用户先收工了：编辑器里没落盘的那一段先写掉 */
-    if (not(open)) flushSave()
+    if (not(open)) {
+      flushSave()
+      if (Object.hasOwn(ORIGINAL_DOCUMENT_LABELS, extOf(baseOf(panel.active)))) {
+        previewRequest += 1
+        closeOriginalPreview()
+      }
+    }
+    const wasOpen = panel.open
     panel.open = Boolean(open)
     if (panel.context && panel.context.scope === 'project') projectPanelOpen = panel.open
     app.classList.toggle('panel-open', panel.open)
@@ -966,7 +980,7 @@
       refreshSessionContext()
       if (not(panel.roots.length)) loadRoots()
       else renderTree()
-      if (not(panel.tabs.length)) renderPreview()
+      if (not(panel.tabs.length) || (!wasOpen && Object.hasOwn(ORIGINAL_DOCUMENT_LABELS, extOf(baseOf(panel.active))))) renderPreview()
       return
     }
     /* 面板都收起来了，「只看文件」那套自然也不该留着 */
@@ -1407,13 +1421,17 @@
 
   async function openFile(target, options) {
     const name = baseOf(target)
+    const pick = ++filePick
+    const revision = panel.contextRevision
     /* 换到别的文件：把上一个文件没落盘的写掉，编辑器跟着转场 */
-    if ((await releaseEditorIfLeaving(target)) === false) return
-    if (tabIndex(target) < 0) {
-      panel.tabs.push({ path: target, name: name, kind: (options && options.kind) || kindCache[target] || 'text' })
+    if ((await releaseEditorIfLeaving(target)) === false || pick !== filePick || revision !== panel.contextRevision) return
+    const index = tabIndex(target)
+    if (index < 0) {
+      panel.tabs.push({ path: target, name, contextKey: panel.contextKey, kind: (options && options.kind) || kindCache[target] || 'text' })
       /* 标签页最多留 12 个，前面的一律关掉（内存 + 视觉都好） */
       while (panel.tabs.length > 12) panel.tabs.shift()
-    }
+    } else if (options?.selectExisting !== true) panel.tabs[index].contextKey = panel.contextKey
+    if (/\.docx$/i.test(target) && options?.selectExisting !== true) panel.tabs[tabIndex(target)].expected = options?.expected
     panel.active = target
     renderTabs()
     renderTree()
@@ -1460,11 +1478,84 @@
     return box
   }
 
+  let previewRequest = 0
+  let originalPreview = null
+  function closeOriginalPreview() {
+    originalPreview?.abort()
+    originalPreview = null
+  }
+  window.addEventListener('pagehide', closeOriginalPreview)
+  let filePick = 0
+
+  function documentToolbar(meta) {
+    const bar = previewBar(meta, false)
+    const action = (label, icon) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'icon-button small-icon'
+      button.title = label
+      button.setAttribute('aria-label', label)
+      button.innerHTML = window.renderIcon(icon)
+      bar.append(button)
+      return button
+    }
+    const directoryToggle = action('预览目录', 'panel')
+    directoryToggle.hidden = true
+    action('刷新预览', 'refresh').addEventListener('click', renderPreview)
+    return { bar, directoryToggle }
+  }
+
+  function renderDocumentOriginal(host, target, meta, format, label, current, directoryToggle) {
+    const api = dsh()
+    if (!panel.open || !meta.previewRevision || typeof api.fsDocumentOriginal !== 'function' || !window.clientPlugins?.mountDocument) return false
+    const controller = new AbortController()
+    originalPreview = controller
+    if (directoryToggle) controller.signal.addEventListener('abort', () => {
+      directoryToggle.hidden = true
+      directoryToggle.removeAttribute('aria-pressed')
+    }, { once: true })
+    const result = window.clientPlugins.mountDocument(host, {
+      format, signal: controller.signal,
+      onDirectoryChange: directoryToggle ? expanded => {
+        if (!current() || controller.signal.aborted) return
+        directoryToggle.setAttribute('aria-pressed', String(expanded))
+        directoryToggle.hidden = false
+      } : undefined,
+      async read(signal) {
+        if (signal.aborted || !current()) throw new Error('ABORTED')
+        const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+        const cancel = () => { Promise.resolve(api.fsCancelDocumentOriginal(token)).catch(() => {}) }
+        signal.addEventListener('abort', cancel, { once: true })
+        try { return await api.fsDocumentOriginal(target, meta.rootIdentity, meta.previewRevision, token) }
+        finally { signal.removeEventListener('abort', cancel) }
+      },
+      notify(state, error) {
+        if (state === 'painted' || !current() || controller.signal.aborted) return
+        controller.abort()
+        host.classList.remove('is-fit')
+        const message = String(error?.message || '')
+        const reason = /FILE_CHANGED|WORKSPACE_NOT_SET|PATH_ESCAPE/.test(message) ? '文件或工作区已变更，请刷新。'
+          : /FILE_TOO_LARGE|OFFICE_PREVIEW_LIMIT/.test(message) ? '文件超出原件预览上限。'
+            : '文件损坏、格式不受支持，或预览器未能完成渲染。'
+        host.appendChild(card(`未能渲染 ${label} 原件`, 'warning', [reason]))
+      },
+      onUnavailable() { if (current() && panel.open) renderPreview() },
+    })
+    if (!result) {
+      closeOriginalPreview()
+      return false
+    }
+    if (directoryToggle) directoryToggle.addEventListener('click', result.toggleDirectory, { signal: controller.signal })
+    if (!controller.signal.aborted) host.classList.add('is-fit')
+    return true
+  }
+
   async function renderPreview() {
+    closeOriginalPreview()
     const host = byId('panelPreview')
     if (not(host)) return
     host.textContent = ''
-    host.classList.remove('is-fit')
+    host.classList.remove('is-fit', 'is-document')
     /* is-editing：把预览区切成「工具条 + 撑满的 textarea」的纵向布局（见 style.css） */
     host.classList.remove('is-editing')
 
@@ -1475,6 +1566,14 @@
 
     const target = panel.active
     const name = baseOf(target)
+    const request = ++previewRequest
+    const revision = panel.contextRevision
+    const current = () => panel.active === target && revision === panel.contextRevision && request === previewRequest
+    const tab = panel.tabs[tabIndex(target)]
+    if (tab && tab.contextKey !== undefined && tab.contextKey !== panel.contextKey) {
+      host.appendChild(placeholder('切换回文件所在工作区后可预览。'))
+      return
+    }
 
     if (not(hasApi())) {
       host.appendChild(placeholder('文件接口不可用，无法预览。'))
@@ -1488,7 +1587,7 @@
       meta = null
     }
     /* 面板打开期间用户可能又点了别的文件 —— 只认最新那一次 */
-    if (panel.active !== target) return
+    if (!current()) return
 
     if (not(meta)) {
       host.appendChild(card('打不开这个文件', 'warning', [target, '文件可能已被删除，或不在关联的工作区内。']))
@@ -1499,6 +1598,52 @@
     const ext = String(meta.ext || extOf(name))
     kindCache[target] = kind
     syncMarkdownPreviewButton()
+    const documentExt = ext.toLowerCase()
+    const format = documentExt.slice(1)
+    const labelForOriginal = Object.hasOwn(ORIGINAL_DOCUMENT_LABELS, documentExt) ? ORIGINAL_DOCUMENT_LABELS[documentExt] : ''
+
+    const officeFallback = kind === 'office' && (format === 'docx' || format === 'pptx')
+    if (labelForOriginal) {
+      const { bar, directoryToggle } = documentToolbar(meta)
+      host.classList.add('is-document')
+      host.appendChild(bar)
+      if (renderDocumentOriginal(host, target, meta, format, labelForOriginal, current, directoryToggle)) return
+      if (officeFallback) host.append(placeholder(`${labelForOriginal} 原件预览未启用，以下是图文预览。`))
+      else if (format === 'pdf') host.append(placeholder('PDF 原件预览插件未启用，以下使用浏览器预览。'))
+      else host.append(placeholder('Excel 原件预览未启用。'))
+    }
+    if (officeFallback && typeof dsh().fsOfficePreview === 'function') {
+      const loading = placeholder('正在读取 Office 文件…')
+      host.appendChild(loading)
+      try {
+        const value = await dsh().fsOfficePreview(target)
+        if (!current()) return
+        loading.remove()
+        if (value.kind === 'office-presentation' && value.revision) {
+          value.loadSlide = index => {
+            if (!current()) return null
+            return dsh().fsOfficePreview(target, { slide: index, revision: value.revision })
+          }
+        }
+        window.filePreview.render(host, value)
+      } catch (error) {
+        if (!current()) return
+        loading.remove()
+        const message = String(error.message || '')
+        if (/\b(?:API_NOT_FOUND|HTTP_404)\b/.test(message)) {
+          host.appendChild(card('Office 预览接口不可用', 'warning', ['当前服务没有提供 Office 预览接口，尚未读取文件。请确认服务已更新并重启，再刷新页面。']))
+        } else {
+          let reason = '未能完成 Office 预览。'
+          if (/FILE_TOO_LARGE|OFFICE_PREVIEW_LIMIT|ZIP_.*LIMIT|XML_.*LIMIT/.test(message)) reason = '文件超出内嵌预览限制。'
+          else if (message.includes('FILE_CHANGED')) reason = '文件正在修改，请刷新预览。'
+          else if (/\b(?:ENOENT|PATH_ESCAPE|WORKSPACE_NOT_SET)\b/.test(message)) reason = '文件已移动，或不在当前工作区。'
+          else if (/\b(?:EBUSY|EPERM|EACCES)\b/.test(message)) reason = '暂时无法读取文件，请检查它是否被占用或当前服务是否有读取权限。'
+          else if (/OFFICE_PREVIEW_(?:INVALID|UNSUPPORTED)/.test(message)) reason = '未能解析 Office 文件结构。文件可能损坏、已加密，或使用了不支持的格式。'
+          host.appendChild(card('无法内嵌预览', 'warning', [reason]))
+        }
+      }
+      return
+    }
 
     if (kind === 'code' || kind === 'text' || kind === 'markdown') {
       let editing = editorIsFor(target)
@@ -1514,7 +1659,7 @@
           decoded = null
         }
       }
-      if (panel.active !== target) return
+      if (!current()) return
       if (not(decoded)) {
         host.appendChild(card('读取失败', 'warning', [target]))
         return
@@ -1546,7 +1691,7 @@
       } catch (error) {
         url = ''
       }
-      if (panel.active !== target) return
+      if (!current()) return
       if (not(url)) {
         host.appendChild(card('无法内嵌预览', 'warning', [target]))
         return

@@ -1,0 +1,13 @@
+{
+  "formatVersion": 1,
+  "publisher": "agent",
+  "name": "office-preview",
+  "displayName": "Office 原件预览",
+  "description": "在右栏离线显示 DOCX、PPTX 和 XLSX 原件，支持目录导航。",
+  "version": "1.1.2",
+  "type": "plugin",
+  "engines": { "extensionApi": 1, "node": "16", "electron": "22", "chromium": "108" },
+  "targets": ["any"],
+  "entry": "index.cjs",
+  "client": { "apiVersion": 1, "root": "client", "entry": "client/index.js", "methods": [] }
+}

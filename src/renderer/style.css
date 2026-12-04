@@ -4946,6 +4946,25 @@ body.resizing-term .terminal-resize {
   justify-content: center;
 }
 
+.panel-preview.is-document.is-fit {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+}
+
+.panel-preview.is-document > .preview-bar { flex: 0 0 auto; }
+.panel-preview.is-document > .preview-bar .small-icon[hidden] { display: none; }
+.panel-preview.is-document > .preview-bar .small-icon[aria-pressed="true"] { background: var(--selection-bg); }
+
+.panel-preview.is-document.is-fit > .preview-pdf,
+.panel-preview.is-document.is-fit > .document-preview-frame {
+  display: block;
+  width: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  border: 0;
+}
+
 /* 二进制 / Office / 压缩包：给一张说明卡 */
 .preview-card {
   margin: 20px 16px;

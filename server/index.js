@@ -262,6 +262,10 @@ function serveStatic(request, response, pathname) {
     }
     try { if (codeIntegrity && /\.(?:js|html|css)$/.test(target)) codeIntegrity.verifyFile(target, buffer) } catch (_) { json(response, 503, { error: '程序文件校验失败，请重新安装可信程序包' }); return }
     const type = MIME[path.extname(target).toLowerCase()] || 'application/octet-stream'
+    if (pathname === '/document-preview-frame.html') {
+      response.setHeader('X-Frame-Options', 'SAMEORIGIN')
+      response.setHeader('Content-Security-Policy', "frame-ancestors 'self'; sandbox allow-scripts; base-uri 'none'; form-action 'none'")
+    }
     response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' })
     response.end(buffer)
   })

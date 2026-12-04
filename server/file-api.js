@@ -22,7 +22,12 @@
 const fs = require('fs')
 const fsp = fs.promises
 const path = require('path')
+const { createHash } = require('crypto')
+const entryIdentity = entry => `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`
+const entryRevision = entry => `${entryIdentity(entry)}:${entry.size}:${entry.mtimeNs}:${entry.ctimeNs}`
 const { isInside, existingRealPath } = require('../src/main/agent/path-guard')
+
+const DOCUMENT_ORIGINAL_EXTS = new Set(['.docx', '.pptx', '.xlsx', '.pdf'])
 
 const not = (value) => value ? false : true
 
@@ -323,15 +328,20 @@ async function describeFile(settingsStore, requested) {
   if (not(requested)) throw new Error('PATH_REQUIRED')
   const roots = accessRoots(settingsStore)
   const resolved = resolveInWorkspace(roots, requested)
-  const stat = await fsp.stat(resolved.absolute)
+  const [stat, rootStat] = await Promise.all([
+    fsp.stat(resolved.absolute, { bigint: true }),
+    fsp.stat(resolved.root.path, { bigint: true })
+  ])
   if (stat.isDirectory()) throw new Error('IS_DIRECTORY: ' + resolved.absolute)
+  if (!stat.isFile()) throw new Error('NOT_A_REGULAR_FILE')
+  const size = Number(stat.size)
   const kind = kindOf(resolved.absolute)
   let isText = kind === 'code' || kind === 'markdown' || kind === 'text'
-  if (isText && stat.size > 0) {
+  if (isText && size > 0) {
     // 有扩展名说是文本，再嗅探一次头部 —— 防 .js 里塞二进制
     const handle = await fsp.open(resolved.absolute, 'r')
     try {
-      const buffer = Buffer.alloc(Math.min(SNIFF_BYTES, stat.size))
+      const buffer = Buffer.alloc(Math.min(SNIFF_BYTES, size))
       await handle.read(buffer, 0, buffer.length, 0)
       isText = isProbablyText(buffer)
     } finally {
@@ -344,8 +354,10 @@ async function describeFile(settingsStore, requested) {
     path: resolved.absolute,
     root: resolved.root.path,
     name: path.basename(resolved.absolute),
-    size: stat.size,
-    mtime: stat.mtimeMs,
+    size,
+    mtime: Number(stat.mtimeNs) / 1e6,
+    rootIdentity: entryIdentity(rootStat),
+    ...(DOCUMENT_ORIGINAL_EXTS.has(extensionOf(resolved.absolute)) ? { previewRevision: entryRevision(stat) } : {}),
     ext: extensionOf(resolved.absolute),
     kind: isText ? kind : (passthrough ? kind : 'binary'),
     isText: isText
@@ -492,6 +504,40 @@ async function handleFileApi(url, request, response, deps) {
   }
 
   /* 原样吐字节：图片 <img>、PDF <iframe>、以及文本预览（走 Range 只取头部）都用它 */
+  if (name === '/api/fs/document-preview' && request.method === 'GET') {
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    response.once('close', cancel)
+    try {
+      const bytes = await readDocumentOriginal(settingsStore, url.searchParams.get('path'), url.searchParams.get('root'), url.searchParams.get('revision'), controller.signal)
+      if (!response.destroyed) {
+        response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+        response.end(bytes)
+      }
+    } catch (error) {
+      const code = documentOriginalError(error)
+      if (!response.destroyed) json(response, code === 'PATH_ESCAPE' ? 403 : code === 'FILE_TOO_LARGE' ? 413 : code === 'FILE_CHANGED' ? 409 : 400, { error: code })
+    } finally { response.removeListener('close', cancel) }
+    return true
+  }
+
+  if (request.method === 'GET' && name === '/api/fs/office') {
+    const target = url.searchParams.get('path')
+    try {
+      const result = await previewWorkspaceOffice(settingsStore, target, {
+          slide: url.searchParams.has('slide') ? url.searchParams.get('slide') : undefined,
+          revision: url.searchParams.has('revision') ? url.searchParams.get('revision') : undefined
+        })
+      json(response, 200, result)
+    } catch (error) {
+      const message = String(error.message)
+      const status = message.startsWith('PATH_ESCAPE') ? 403 : message.startsWith('FILE_TOO_LARGE') ? 413
+        : error.code === 'ENOENT' ? 404 : 400
+      json(response, status, { error: message })
+    }
+    return true
+  }
+
   if (name === '/api/fs/raw' && (request.method === 'GET' || request.method === 'HEAD')) {
     const requested = url.searchParams.get('path')
     if (not(requested)) {
@@ -591,6 +637,99 @@ async function handleFileApi(url, request, response, deps) {
   return false
 }
 
+const MAX_OFFICE_BYTES = 8 * 1024 * 1024
+
+function checkAbsoluteFilePath(target) {
+  if (typeof target !== 'string' || !path.isAbsolute(target) || target.length > 4096 || /[\u0000-\u001f]/.test(target)) {
+    throw new Error('PATH_ESCAPE: 需要工作区内的绝对文件路径')
+  }
+}
+
+function documentOriginalError(error) {
+  const code = String(error.message).split(':', 1)[0]
+  if (error.code === 'ENOENT') return 'FILE_CHANGED'
+  return /^(PATH_ESCAPE|WORKSPACE_NOT_SET|FILE_CHANGED|FILE_TOO_LARGE|ABORTED|OFFICE_PREVIEW_(?:INVALID|LIMIT|UNSUPPORTED))$/.test(code) ? code : 'DOCUMENT_PREVIEW_FAILED'
+}
+
+async function readDocumentOriginal(settingsStore, target, rootIdentity, revision, signal) {
+  checkAbsoluteFilePath(target)
+  if (typeof rootIdentity !== 'string' || !/^[0-9:-]{1,128}$/.test(rootIdentity) ||
+      typeof revision !== 'string' || !/^[0-9:-]{1,256}$/.test(revision)) throw new Error('FILE_CHANGED')
+  const check = () => { if (signal.aborted) throw new Error('ABORTED') }
+  check()
+  const { absolute, root } = resolveInWorkspace(accessRoots(settingsStore), target)
+  const extension = extensionOf(absolute)
+  if (!DOCUMENT_ORIGINAL_EXTS.has(extension)) throw new Error('OFFICE_PREVIEW_UNSUPPORTED')
+  const handle = await fsp.open(absolute, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0))
+  let bytes
+  try {
+    const stat = await handle.stat({ bigint: true })
+    if (!stat.isFile() || entryRevision(stat) !== revision) throw new Error('FILE_CHANGED')
+    if (stat.size > MAX_OFFICE_BYTES) throw new Error('FILE_TOO_LARGE')
+    const verifyPath = async () => {
+      check()
+      const actual = resolveInWorkspace(accessRoots(settingsStore), target)
+      if (absolute !== actual.absolute || root.path !== actual.root.path) throw new Error('FILE_CHANGED')
+      const [current, parent] = await Promise.all([fsp.stat(absolute, { bigint: true }), fsp.stat(root.path, { bigint: true })])
+      if (entryRevision(current) !== revision || entryIdentity(parent) !== rootIdentity) throw new Error('FILE_CHANGED')
+    }
+    await verifyPath()
+    const buffer = Buffer.alloc(Number(stat.size) + 1)
+    let size = 0
+    while (size < buffer.length) {
+      check()
+      const { bytesRead } = await handle.read(buffer, size, Math.min(256 * 1024, buffer.length - size), size)
+      if (!bytesRead) break
+      size += bytesRead
+    }
+    if (size !== Number(stat.size) || entryRevision(await handle.stat({ bigint: true })) !== revision) throw new Error('FILE_CHANGED')
+    await verifyPath()
+    bytes = buffer.subarray(0, size)
+  } finally { await handle.close() }
+  check()
+  const { wordOutline, presentationOutline } = require('../src/main/mcp/documents/office-preview')
+  const entries = extension === '.docx' ? wordOutline(bytes) : extension === '.pptx' ? presentationOutline(bytes) : []
+  const outline = Buffer.from(JSON.stringify(entries))
+  if (outline.length > 512 * 1024) throw new Error('OFFICE_PREVIEW_LIMIT')
+  const length = Buffer.alloc(4)
+  length.writeUInt32LE(outline.length)
+  return Buffer.concat([length, outline, bytes])
+}
+
+async function previewWorkspaceOffice(settingsStore, target, options = {}) {
+  checkAbsoluteFilePath(target)
+  const { absolute } = resolveInWorkspace(accessRoots(settingsStore), target)
+  const ext = extensionOf(absolute)
+  if (!['.docx', '.pptx'].includes(ext)) throw new Error('OFFICE_PREVIEW_UNSUPPORTED')
+  const paged = options.slide !== undefined || options.revision !== undefined
+  const slide = paged && /^\d{1,3}$/.test(String(options.slide)) ? Number(options.slide) : 0
+  if (paged && (ext !== '.pptx' || !/^\d{1,3}$/.test(String(options.slide)) || slide >= 300 ||
+      typeof options.revision !== 'string' || !/^[a-f0-9]{64}$/.test(options.revision))) throw new Error('OFFICE_PREVIEW_PAGE_INVALID')
+  const handle = await fsp.open(absolute, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0))
+  let buffer
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile()) throw new Error('NOT_A_REGULAR_FILE')
+    if (stat.size > MAX_OFFICE_BYTES) throw new Error('FILE_TOO_LARGE: Office 预览上限为 8 MB')
+    buffer = Buffer.alloc(stat.size + 1)
+    let size = 0
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size)
+      if (!bytesRead) break
+      size += bytesRead
+    }
+    if (size !== stat.size || stat.mtimeMs !== (await handle.stat()).mtimeMs) throw new Error('FILE_CHANGED: 文件正在变化，请刷新')
+    buffer = buffer.subarray(0, size)
+  } finally {
+    await handle.close()
+  }
+  const revision = ext === '.pptx' ? createHash('sha256').update(buffer).digest('hex') : ''
+  if (paged && options.revision !== revision) throw new Error('FILE_CHANGED: 源文件已修改，请刷新预览')
+  const value = require('../src/main/mcp/documents/office-preview').previewOffice(buffer, path.basename(absolute), { slide })
+  if (paged && slide >= value.slides.length) throw new Error('OFFICE_PREVIEW_PAGE_INVALID')
+  return revision ? { ...value, revision } : value
+}
+
 /**
  * 读一个文件的字节（同样过两道安全闸）。
  * 只有主进程 IPC 那条路用得上 —— HTTP 那边走 /raw 流式吐，不进内存。
@@ -617,6 +756,9 @@ module.exports = {
   resolveInWorkspace,
   describeTree,
   describeFile,
+  readDocumentOriginal,
+  documentOriginalError,
+  previewWorkspaceOffice,
   readWorkspaceFile,
   writeWorkspaceFile,
   readTree,

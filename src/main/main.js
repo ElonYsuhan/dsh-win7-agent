@@ -19,6 +19,7 @@ const chatAttachmentRoot = () => path.join(app.getPath('userData'), 'chat-attach
 const { assertSender, trustedSender, attachWebSecurity } = require('../../shell/ipc-security')
 const ipcFiles = [path.join(__dirname, '..', 'renderer', 'index.html')]
 const { attachNavigationGuard } = require('../../shell/navigation-guard')
+const documentPreviewReads = new Map()
 
 const not = (value) => value ? false : true
 let mainWindow = null
@@ -134,6 +135,8 @@ function createWindow() {
   })
 
   mainWindow.on('closed', () => {
+    for (const controller of documentPreviewReads.values()) controller.abort()
+    documentPreviewReads.clear()
     mainWindow = null
   })
 }
@@ -525,6 +528,23 @@ licensedHandle('fs:tree', async (_event, payload) => {
 licensedHandle('fs:file', async (_event, target) => {
   const api = fileApi()
   return api.describeFile(settings, target)
+})
+
+licensedHandle('fs:office', (_event, target, options) => fileApi().previewWorkspaceOffice(settings, target, options))
+
+licensedHandle('fs:word-original', async (_event, target, root, revision, token) => {
+  if (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) || documentPreviewReads.size >= 4 || documentPreviewReads.has(token)) throw new Error('DOCUMENT_PREVIEW_BUSY')
+  const controller = new AbortController()
+  documentPreviewReads.set(token, controller)
+  const api = fileApi()
+  try {
+    const body = await api.readDocumentOriginal(settings, target, root, revision, controller.signal)
+    return body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+  } catch (error) { throw new Error(api.documentOriginalError(error)) }
+  finally { if (documentPreviewReads.get(token) === controller) documentPreviewReads.delete(token) }
+})
+licensedHandle('fs:cancel-word-original', (_event, token) => {
+  documentPreviewReads.get(token)?.abort()
 })
 
 /* IPC 这条没有 <img src> 能直接用的地址，所以把字节包成 data URL 交回去 */

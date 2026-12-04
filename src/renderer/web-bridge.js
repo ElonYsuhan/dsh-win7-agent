@@ -4,6 +4,7 @@
   const not = (value) => value ? false : true
 
   if (not(window.dsh)) {
+  const documentPreviewReads = new Map()
   const listeners = []
   let eventSource = null
   const SEND_TIMEOUT_MS = 3660000
@@ -129,6 +130,23 @@
     fsFile: (target) => request('GET', '/api/fs/file?path=' + encodeURIComponent(target)),
     fsRawUrl: (target) => '/api/fs/raw?path=' + encodeURIComponent(target),
     fsPreviewUrl: (target) => Promise.resolve('/api/fs/raw?path=' + encodeURIComponent(target)),
+    fsOfficePreview: (target, options) => {
+      const query = new URLSearchParams({ path: target })
+      if (options) { query.set('slide', options.slide); query.set('revision', options.revision) }
+      return request('GET', '/api/fs/office?' + query)
+    },
+    async fsDocumentOriginal(target, root, revision, token) {
+      if (documentPreviewReads.size >= 4 || documentPreviewReads.has(token)) throw new Error('DOCUMENT_PREVIEW_BUSY')
+      const controller = new AbortController()
+      documentPreviewReads.set(token, controller)
+      try {
+        const query = new URLSearchParams({ path: target, root, revision })
+        const response = await fetch('/api/fs/document-preview?' + query, { signal: controller.signal, cache: 'no-store' })
+        if (!response.ok) throw new Error((await response.json()).error)
+        return await response.arrayBuffer()
+      } finally { documentPreviewReads.delete(token) }
+    },
+    fsCancelDocumentOriginal: token => documentPreviewReads.get(token)?.abort(),
     /* 编辑保存：data 是 base64（字节由渲染层的 encodeText 按原编码产出），
        expectedMtime 不匹配 → 409 MTIME_CONFLICT。与 preload.js 签名一致。 */
     fsWrite: (target, data, expectedMtime) => request('POST', '/api/fs/write', { path: target, data, expectedMtime }),

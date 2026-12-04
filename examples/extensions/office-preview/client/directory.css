@@ -1,0 +1,115 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.5 'Microsoft YaHei UI', system-ui, sans-serif;
+  --preview-surface: #e6ecf1;
+  --preview-paper: #f5f8fa;
+  --preview-rule: #bccbd6;
+  --preview-ink: #243544;
+  --preview-focus: #177699;
+  --preview-current: #d4e9ed;
+  background: var(--preview-surface);
+  color: var(--preview-ink);
+}
+body, #document-preview { height: 100vh; margin: 0; overflow: hidden }
+[data-preview-view], [data-preview-view] * { box-sizing: border-box }
+[data-preview-view] {
+  display: grid;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  grid-template: 'bar bar bar' auto 'directory splitter content' minmax(0, 1fr) /
+    var(--preview-directory-width, clamp(124px, 28%, 240px)) 12px minmax(0, 1fr);
+}
+[data-preview-view][data-preview-narrow] {
+  grid-template: 'bar' auto 'directory' minmax(0, 28%) 'content' minmax(0, 1fr) / minmax(0, 1fr);
+}
+[data-preview-view][data-preview-directory-hidden] {
+  grid-template: 'bar' auto 'content' minmax(0, 1fr) / minmax(0, 1fr);
+}
+[data-preview-view] [hidden], [data-preview-narrow] [data-preview-splitter] { display: none !important }
+[data-preview-bar], [data-preview-directory] { background: var(--preview-paper) }
+[data-preview-bar] { grid-area: bar; padding: 3px 8px; border-bottom: 1px solid var(--preview-rule) }
+[data-preview-directory] {
+  grid-area: directory;
+  padding: 7px;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+[data-preview-narrow] [data-preview-directory] { border-bottom: 1px solid var(--preview-rule) }
+[data-preview-directory] h2 { margin: 0 6px 4px; font-size: 1em }
+[data-preview-entries] { list-style: none; padding: 0; margin: 0 }
+[data-preview-toggle], [data-preview-index] {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  padding: 3px 6px;
+}
+[data-preview-index] {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+[data-preview-toggle]:hover, [data-preview-index]:hover, [data-preview-index][aria-current='location'] {
+  background: var(--preview-current);
+}
+[data-preview-index][aria-current='location'] { border-inline-start-color: var(--preview-focus) }
+[data-preview-view] :focus-visible { outline: 2px solid var(--preview-focus); outline-offset: -2px }
+[data-preview-splitter] {
+  grid-area: splitter;
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+  background: var(--preview-paper);
+  border-inline: 1px solid var(--preview-rule);
+}
+[data-preview-splitter]::after {
+  content: '';
+  position: absolute;
+  inset: calc(50% - 11px) 3px auto;
+  height: 22px;
+  border-radius: 2px;
+  background: var(--preview-focus);
+}
+[data-preview-splitter]:hover, [data-preview-resizing] [data-preview-splitter] { background: var(--preview-current) }
+[data-preview-resizing] { cursor: col-resize; user-select: none }
+[data-preview-thumbnail] {
+  order: -1;
+  position: relative;
+  width: min(100%, 144px);
+  aspect-ratio: var(--preview-slide-ratio, 1.7778);
+  background: var(--preview-surface);
+  border: 1px solid var(--preview-rule);
+  overflow: hidden;
+}
+[data-preview-thumbnail] canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: white }
+[data-preview-narrow] [data-preview-index] { flex-direction: row; align-items: center; gap: 8px }
+[data-preview-narrow] [data-preview-thumbnail] { width: 56px; flex: none }
+[data-preview-view='pptx'] [data-preview-directory] { overflow-x: hidden; overflow-y: auto }
+[data-preview-view='pptx'] [data-preview-index] { flex-direction: column; align-items: center; text-align: center }
+[data-preview-view='pptx'] [data-preview-thumbnail] { width: 100% }
+[data-preview-view='pptx'][data-preview-narrow] [data-preview-thumbnail] {
+  width: min(100%, calc(max(32px, 16vh) * var(--preview-slide-ratio)));
+}
+[data-preview-content] { grid-area: content; position: relative; min-width: 0; min-height: 0; overflow: hidden }
+[data-preview-content]:focus-visible { outline-offset: -3px; z-index: 1 }
+[data-preview-sheet-canvas] { width: 100%; height: 100%; display: block }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --preview-surface: #202a35;
+    --preview-paper: #283746;
+    --preview-rule: #4a6172;
+    --preview-ink: #dbe6ee;
+    --preview-focus: #85cadb;
+    --preview-current: #344f5d;
+  }
+}

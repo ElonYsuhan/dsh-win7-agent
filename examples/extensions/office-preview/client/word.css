@@ -1,0 +1,30 @@
+:root{color-scheme:light dark;font:14px/1.5 'Microsoft YaHei UI',system-ui,sans-serif;background:#e6ecf1;color:#243544}
+*{box-sizing:border-box}
+body{margin:0}
+body,#document-preview{height:100vh;margin:0;overflow:hidden}
+.word-view{display:grid;height:100%;min-width:0;grid-template:'toolbar toolbar toolbar' auto 'index divider pages' minmax(0,1fr)/var(--directory-width,clamp(112px,28%,240px)) 10px minmax(0,1fr)}
+.word-view.directory-hidden{grid-template:'toolbar' auto 'pages' minmax(0,1fr)/minmax(0,1fr)}
+.word-view [hidden]{display:none!important}
+.word-directory-bar{grid-area:toolbar;display:flex;align-items:center;padding:4px 8px;background:#f5f8fa;border-bottom:1px solid #bccbd6}
+.word-directory{grid-area:index;min-width:0;overflow:auto;overscroll-behavior:contain;background:#f5f8fa;padding:7px}
+.word-directory h2{font-size:1em;margin:0 0 6px;padding-inline:4px}
+.word-directory ol{list-style:none;margin:0;padding:0}
+.word-directory ol ol{padding-inline-start:7px;border-inline-start:1px solid #bccbd6}
+.word-view button{font:inherit;color:inherit;cursor:pointer;border:1px solid transparent;border-radius:5px;background:transparent;padding:3px 5px}
+.word-directory button{width:100%;text-align:start;overflow-wrap:anywhere}
+.word-view button:hover,.word-directory button[aria-current='location']{background:#d4e9ed;color:#163d47}
+.word-view :focus-visible{outline:2px solid #177699;outline-offset:-2px}
+.word-divider{grid-area:divider;position:relative;cursor:col-resize;touch-action:none;background:#d7e1e8}
+.word-divider::after{content:'';position:absolute;inset:calc(50% - 11px) 3px auto;height:22px;border-radius:3px;background:#6b8496}
+.word-view.resizing{user-select:none}
+.word-pages{grid-area:pages;position:relative;min-width:0;min-height:0;overflow:hidden}
+@media(max-width:345px){
+ .word-view:not(.directory-hidden){grid-template:'toolbar' auto 'index' minmax(0,28%) 'pages' minmax(0,1fr)/minmax(0,1fr)}
+ .word-divider{display:none}
+}
+@media(prefers-color-scheme:dark){
+ :root{background:#202a35;color:#dbe6ee}
+ .word-directory-bar,.word-directory{background:#283746;border-color:#4a6172}
+ .word-divider{background:#415362}
+ .word-directory ol ol{border-color:#4a6172}
+}
