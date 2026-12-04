@@ -3,8 +3,10 @@ const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('p
 const {StdioClient}=require('../src/main/mcp/stdio-client')
 const {PluginHost}=require('../src/main/plugins/plugin-host')
 const {Settings}=require('../src/main/agent/settings')
-const {TOOLS}=require('../src/main/contracts/document-tools')
+const {TOOLS,PPTX_LIMITS}=require('../src/main/contracts/document-tools')
 const {readZip,writeZip}=require('../src/main/mcp/documents/zip')
+const X=require('../src/main/mcp/documents/xml')
+const {preview}=require('../src/main/knowledge/file-preview')
 const {serve}=require('../src/main/mcp/documents/server')
 const {PassThrough}=require('stream')
 let count=0
@@ -20,12 +22,70 @@ async function protocol(root){
  const init=await send({jsonrpc:'2.0',id:2,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'test',version:'1'}}})
  ok('协议：协商版本并只声明 tools',init.result.protocolVersion==='2025-06-18'&&Object.keys(init.result.capabilities).join()==='tools')
  const n=responses.length;await send({jsonrpc:'2.0',method:'notifications/initialized'});ok('协议：通知不发送响应',responses.length===n)
- ok('协议：六个工具有 schema 和 annotations',(await send({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools.every(t=>t.inputSchema&&t.annotations))
+ const listed=(await send({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools
+ ok('协议：七个工具有 schema 和 annotations',listed.length===7&&listed.every(t=>t.inputSchema&&t.annotations))
  ok('协议：未知方法与未知工具区分错误',(await send({jsonrpc:'2.0',id:4,method:'resources/list'})).error.code===-32601&&(await send({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'nope'}})).error.code===-32602)
  ok('协议：参数错误返回 -32602',(await send({jsonrpc:'2.0',id:6,method:'tools/call',params:{name:'docx_read',arguments:{}}})).error.code===-32602)
  ok('协议：文件错误是工具 isError',(await send({jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'docx_read',arguments:{path:'missing.docx'}}})).result.isError)
  ok('协议：ping 可用',(await send({jsonrpc:'2.0',id:8,method:'ping'})).result)
+ ok('协议：取消排队中的 PPTX 创建不产生文件或响应',await (async()=>{
+   const request={jsonrpc:'2.0',id:9,method:'tools/call',params:{name:'pptx_create',arguments:{output:'cancelled.pptx',slides:[{title:'取消'}]}}}
+   const cancel={jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:9}}
+   input.write([request,cancel].map(x=>JSON.stringify(x)+'\n').join(''))
+   // The following ping is a barrier on the same dispatch queue.
+   const ping=await send({jsonrpc:'2.0',id:10,method:'ping'})
+   return ping.id===10&&!responses.some(r=>r.id===9)&&!fs.existsSync(path.join(root,'cancelled.pptx'))
+ })())
  input.end();await service.close()
+}
+
+async function inspectPptx(target, expected){
+ const files=readZip(fs.readFileSync(target))
+ const docs=new Map(Array.from(files,([name,bytes])=>[name,X.parse(bytes.toString('utf8'))]))
+ const P='http://schemas.openxmlformats.org/presentationml/2006/main',A='http://schemas.openxmlformats.org/drawingml/2006/main'
+ const manifest=X.children(docs.get('[Content_Types].xml'),'Override')
+ for(const override of manifest){
+   const part=override.attrs.PartName.slice(1)
+   assert(docs.has(part),part)
+   const type={presentation:'presentationml.presentation.main',sldMaster:'presentationml.slideMaster',sldLayout:'presentationml.slideLayout',sld:'presentationml.slide',theme:'theme'}[docs.get(part).local]
+   assert(type,part)
+   assert.strictEqual(override.attrs.ContentType,'application/vnd.openxmlformats-officedocument.'+type+'+xml')
+ }
+ assert.strictEqual(new Set(manifest.map(n=>n.attrs.PartName)).size,4+expected.length)
+ function related(source,id,type,target){
+   const folder=path.posix.dirname(source)
+   const rels=source?path.posix.join(folder,'_rels',path.posix.basename(source)+'.rels'):'_rels/.rels'
+   const rel=X.children(docs.get(rels),'Relationship').find(r=>r.attrs.Id===id)
+   assert(rel,rels+' '+id)
+   assert.strictEqual(rel.attrs.Type,'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'+type)
+   assert.strictEqual(rel.attrs.TargetMode,undefined)
+   assert.strictEqual(path.posix.join(folder,rel.attrs.Target),target)
+   assert(docs.has(target),target)
+ }
+ const main='ppt/presentation.xml',master='ppt/slideMasters/slideMaster1.xml',layout='ppt/slideLayouts/slideLayout1.xml'
+ const presentation=docs.get(main)
+ assert.strictEqual(presentation.uri,P)
+ related('','rId1','officeDocument',main)
+ related(main,X.descendants(presentation,'sldMasterId',P)[0].attrs['r:id'],'slideMaster',master)
+ related(master,X.descendants(docs.get(master),'sldLayoutId',P)[0].attrs['r:id'],'slideLayout',layout)
+ related(master,'rId2','theme','ppt/theme/theme1.xml')
+ related(layout,'rId1','slideMaster',master)
+ const ids=X.descendants(presentation,'sldId',P)
+ assert.strictEqual(new Set(ids.map(id=>id.attrs.id)).size,expected.length)
+ assert.strictEqual(ids.length,expected.length)
+ for(const [index,groups] of expected.entries()){
+   const part='ppt/slides/slide'+(index+1)+'.xml'
+   related(main,ids[index].attrs['r:id'],'slide',part)
+   related(part,'rId1','slideLayout',layout)
+   const slide=docs.get(part),shapes=X.descendants(slide,'sp',P)
+   assert.strictEqual(shapes.length,groups.length)
+   assert(!X.descendants(slide,'pic',P).length)
+   assert(shapes.every(s=>X.descendants(s,'cNvSpPr',P)[0].attrs.txBox==='1'&&X.child(s,'txBody')))
+   assert.deepStrictEqual(shapes.map(s=>X.descendants(X.child(s,'txBody'),'t',A).map(X.text)),groups)
+ }
+ ok('PPTX 原始 OOXML：关系链、内容类型、顺序及原生可编辑文本框',true)
+ const view=await preview(target)
+ ok('生成的 PPTX 经实际文件预览提取各页标题与正文',view.kind==='office'&&view.text===expected.flat(2).join('\n'))
 }
 async function main(){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'document-mcp-')),workspace=path.join(root,'workspace');fs.mkdirSync(workspace)
@@ -35,7 +95,9 @@ async function main(){
  async function rejected(name,args,pattern){const r=await client.callTool(name,args);return r.isError&&pattern.test(r.content[0].text)}
  try{
   await protocol(workspace);await client.start()
-  ok('真实 stdio 初始化发现六个工具',(await client.listTools()).length===6)
+  const discovered=await client.listTools(),pptxTool=discovered.find(t=>t.name==='pptx_create')
+  ok('真实 stdio 发现七个工具，PPTX 创建契约与写入标注一致',discovered.length===7&&pptxTool&&pptxTool.annotations.readOnlyHint===false)
+  assert.deepStrictEqual(pptxTool.inputSchema,TOOLS.find(t=>t.name==='pptx_create').inputSchema)
   await call('docx_create',{output:'原文.docx',paragraphs:[{text:'报告标题',heading:1},{text:'预算 & <增长> 中文 😀'}],tables:[[['项目','金额'],['收入','100']]]})
   const word=await call('docx_read',{path:'原文.docx'});ok('Word 中文、转义字符与表格读写',word.paragraphs[1].text==='预算 & <增长> 中文 😀'&&word.tables[0][1][0]==='收入')
   const before=fs.readFileSync(path.join(workspace,'原文.docx'))
@@ -44,11 +106,16 @@ async function main(){
   ok('拒绝陈旧版本编辑',await rejected('docx_edit',{path:'原文.docx',output:'conflict.docx',revision:'stale',changes:[{index:0,text:'x'}]},/REVISION_CONFLICT/))
   ok('输出禁止覆盖现有文件',await rejected('docx_create',{output:'原文.docx',paragraphs:[{text:'overwrite'}]},/EEXIST/))
   ok('路径越界拒绝',await rejected('docx_read',{path:'../outside.docx'},/PATH_ESCAPE/))
-  fs.mkdirSync(path.join(root,'outside'))
+  const outside=path.join(root,'outside'),link=path.join(workspace,'link')
+  fs.mkdirSync(outside)
+  const outsideReal=fs.realpathSync.native(outside)
   let linkCreated=true
-  try{fs.symlinkSync(path.join(root,'outside'),path.join(workspace,'link'),'dir')}
+  try{fs.symlinkSync(outsideReal,link,process.platform==='win32'?'junction':'dir')}
   catch(error){linkCreated=false;console.log('SKIP  符号链接逃逸拒绝：当前环境不允许创建目录符号链接（'+(error.code||error.message)+'）')}
-  if(linkCreated)ok('符号链接逃逸拒绝',await rejected('docx_create',{output:'link/escape.docx',paragraphs:[{text:'x'}]},/PATH_ESCAPE/))
+  if(linkCreated){
+   assert.strictEqual(fs.realpathSync.native(link),outsideReal,'目录链接夹具应指向真实目标')
+   ok('符号链接逃逸拒绝',await rejected('docx_create',{output:'link/escape.docx',paragraphs:[{text:'x'}]},/PATH_ESCAPE/))
+  }
   await call('xlsx_create',{output:'账目.xlsx',sheets:[{name:'收入',cells:[{cell:'A1',value:'金额',bold:true},{cell:'B1',value:12.5,numberFormat:'number'},{cell:'C1',formula:'B1*2'},{cell:'A2',value:'=literal'},{cell:'B2',value:true}]},{name:'空表',cells:[]}]})
   const sheet=await call('xlsx_read',{path:'账目.xlsx',sheet:'收入',range:'A1:C3'})
   ok('Excel 工作表、数字、布尔、公式和样式',sheet.sheets.length===2&&sheet.cells.find(c=>c.cell==='B1').value===12.5&&sheet.cells.find(c=>c.cell==='C1').formula==='B1*2'&&sheet.cells.find(c=>c.cell==='A1').styleId===4&&sheet.cells.find(c=>c.cell==='A2').value==='=literal'&&sheet.cells.find(c=>c.cell==='B2').value===true)
@@ -77,14 +144,40 @@ async function main(){
   const context={workspaceRoot:workspace,settings:settings.data,approve:async()=>{throw new Error('must not ask')}}
   const read=await host.executeTool('mcp__documents__docx_read',{path:'原文.docx'},context);ok('原生 Cordis 注册后经真实 MCP 读取',JSON.parse(read).paragraphs[0].text==='报告标题')
   const denied=await host.executeTool('mcp__documents__docx_create',{output:'denied.docx',paragraphs:[]},context);ok('只读权限在进程启动前阻止写入',denied.startsWith('DENIED:')&&!fs.existsSync(path.join(workspace,'denied.docx')))
+  const deckTool='mcp__documents__pptx_create',deckName='季度汇报.pptx'
+  const deck={output:deckName,slides:[{title:'季度 & <汇报> "2026"'},{title:'下一步',text:['保留中文与非 BMP 字符 𠮷',"<p:pic> & '字面文本'"]}]}
+  ok('PowerPoint 创建遵循 Cordis 只读权限',String(await host.executeTool(deckTool,deck,context)).startsWith('DENIED:')&&!fs.existsSync(path.join(workspace,deckName)))
   const other=path.join(root,'other');fs.mkdirSync(other);const writeContext={...context,workspaceRoot:other,settings:{permissionMode:'workspace'}}
+  const created=JSON.parse(await host.executeTool(deckTool,deck,{...writeContext,workspaceRoot:workspace}))
+  const target=path.join(workspace,deckName),original=fs.readFileSync(target)
+  ok('PowerPoint 经 Cordis 到真实 stdio 创建并返回文件信息',created.path===deckName&&created.bytes===original.length&&/^[a-f0-9]{64}$/.test(created.revision))
+  await inspectPptx(target,[[[deck.slides[0].title]],[[deck.slides[1].title],deck.slides[1].text]])
+  ok('PowerPoint 目标冲突被拒且保留原字节',await rejected('pptx_create',{...deck,slides:[{title:'禁止覆盖'}]},/EEXIST/)&&fs.readFileSync(target).equals(original))
+  for(const output of ['../escape.pptx',path.join(workspace,'absolute.pptx'),...(linkCreated?['link/escape.pptx']:[])]){
+   assert(await rejected('pptx_create',{...deck,output},/PATH_ESCAPE/),output)
+  }
+  ok('PowerPoint 拒绝父路径越界、绝对路径和可用的目录链接越界',!fs.existsSync(path.join(root,'escape.pptx'))&&!fs.existsSync(path.join(root,'outside','escape.pptx'))&&!fs.existsSync(path.join(workspace,'absolute.pptx')))
+  ok('PowerPoint 不创建父目录，不接受其他扩展名',await rejected('pptx_create',{...deck,output:'missing/out.pptx'},/ENOENT/)&&!fs.existsSync(path.join(workspace,'missing'))&&await rejected('pptx_create',{...deck,output:'wrong.xlsx'},/DOCUMENT_EXTENSION_REQUIRED/))
+  const invalid=[
+   [[],/PPTX_SLIDE_LIMIT/],
+   [Array(PPTX_LIMITS.slides+1).fill({title:'超过页数'}),/PPTX_SLIDE_LIMIT/],
+   [[{title:'x'.repeat(PPTX_LIMITS.title+1)}],/INVALID_PPTX_TEXT/],
+   [[{title:'x',text:Array(PPTX_LIMITS.paragraphs+1).fill('超出段数')}],/PPTX_PARAGRAPH_LIMIT/],
+   [[{title:'x',text:['字'.repeat(PPTX_LIMITS.paragraph+1)]}],/INVALID_PPTX_TEXT/],
+   [[{title:'x',text:['\ud800']}],/INVALID_PPTX_TEXT/],
+   [[{title:'x',text:['bad\u0000']}],/INVALID_XML_CHARACTER/]
+  ]
+  for(const [slides,error] of invalid)assert(await rejected('pptx_create',{output:'invalid.pptx',slides},error),String(error))
+  ok('PowerPoint 运行时限制页数、段数、长度与无效字符，不发布文件',!fs.existsSync(path.join(workspace,'invalid.pptx')))
   await host.executeTool('mcp__documents__docx_create',{output:'isolated.docx',paragraphs:[{text:'隔离'}]},writeContext)
   ok('按调用固定工作区，无共享 cwd 污染',fs.existsSync(path.join(other,'isolated.docx'))&&!fs.existsSync(path.join(workspace,'isolated.docx')))
-  const controller=new AbortController();controller.abort();await assert.rejects(()=>host.executeTool('mcp__documents__docx_read',{path:'原文.docx'},{...context,signal:controller.signal}),/ABORTED/);ok('取消不会启动文件操作',true)
+  const controller=new AbortController();controller.abort()
+  await assert.rejects(()=>host.executeTool(deckTool,{...deck,output:'already-cancelled.pptx'},{...writeContext,signal:controller.signal}),/ABORTED/)
+  ok('Cordis 已取消的 PPTX 创建不执行写入',!fs.existsSync(path.join(other,'already-cancelled.pptx')))
   settings.update({disabledBuiltinMcp:['documents']});await host.get('mcp').reload();ok('内置文档服务可停用且工具注销',!host.getToolDefinitions().some(t=>t.function.name.startsWith('mcp__documents__')))
   ok('临时文件完成后清理',!fs.readdirSync(workspace).some(n=>n.endsWith('.tmp')))
   console.log('Document MCP: '+count+' checks passed; '+process.version)
-  if(process.env.DOCUMENT_MCP_FIXTURE_DIR){fs.mkdirSync(process.env.DOCUMENT_MCP_FIXTURE_DIR,{recursive:true});for(const n of ['原文.docx','修订.docx','账目.xlsx','修订.xlsx'])fs.copyFileSync(path.join(workspace,n),path.join(process.env.DOCUMENT_MCP_FIXTURE_DIR,n))}
+  if(process.env.DOCUMENT_MCP_FIXTURE_DIR){fs.mkdirSync(process.env.DOCUMENT_MCP_FIXTURE_DIR,{recursive:true});for(const n of ['原文.docx','修订.docx','账目.xlsx','修订.xlsx',deckName])fs.copyFileSync(path.join(workspace,n),path.join(process.env.DOCUMENT_MCP_FIXTURE_DIR,n))}
  } finally {await client.close();if(host)await host.dispose();fs.rmSync(root,{recursive:true,force:true})}
 }
 main().catch(e=>{console.error(e);process.exitCode=1})

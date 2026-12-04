@@ -6,6 +6,7 @@ const crypto = require('crypto')
 const { existingRealPath, ensureParentInside, relativeDisplay } = require('../../agent/path-guard')
 const { LIMIT, readZip, writeZip } = require('./zip')
 const engine = require('./ooxml')
+const { createPresentation } = require('./presentation')
 function abort(signal) { if (signal && signal.aborted) throw new Error('ABORTED') }
 function revision(buffer) { return crypto.createHash('sha256').update(buffer).digest('hex') }
 function extension(file, expected) { if (typeof file !== 'string' || !file.trim() || file.includes('\0') || path.extname(file).toLowerCase() !== expected) throw new Error('DOCUMENT_EXTENSION_REQUIRED: '+expected) }
@@ -24,7 +25,13 @@ async function save(root,file,ext,files,signal) {
   finally { await fsp.unlink(temp).catch(()=>{}) }
 }
 async function execute(root,name,args,signal) {
-  const ext=name.startsWith('docx_')?'.docx':'.xlsx';abort(signal)
+  abort(signal)
+  if(name==='pptx_create') {
+    extension(args.output,'.pptx')
+    if(path.isAbsolute(args.output)||path.win32.parse(args.output).root||args.output.includes(':'))throw new Error('PATH_ESCAPE: output must be workspace-relative')
+    return save(root,args.output,'.pptx',createPresentation(args),signal)
+  }
+  const ext=name.startsWith('docx_')?'.docx':'.xlsx'
   if(name.endsWith('_read')) {const source=await load(root,args.path,ext,signal);return {...(name==='docx_read'?engine.readWord(source.files,args):engine.readSheet(source.files,args)),revision:source.revision}}
   if(name.endsWith('_create'))return save(root,args.output,ext,name==='docx_create'?engine.createWord(args):engine.createSheet(args),signal)
   const source=await load(root,args.path,ext,signal)

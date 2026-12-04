@@ -158,4 +158,4 @@ function editSheet(files,args) {
   files.set('xl/workbook.xml',X.patch(bookSource,[calc?{start:calc.start,end:calc.end,text:recalc}:{start:book.closeStart,end:book.closeStart,text:recalc}]))
   return files
 }
-module.exports = { readWord, createWord, editWord, readSheet, createSheet, editSheet }
+module.exports = { parts, xml, readWord, createWord, editWord, readSheet, createSheet, editSheet }

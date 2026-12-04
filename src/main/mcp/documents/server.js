@@ -27,7 +27,7 @@ function serve(root, input, output) {
       if(phase!=='new'){fail(m.id,-32600,'Already initialized');return}
       if(typeof params.protocolVersion!=='string'||!params.clientInfo||typeof params.clientInfo.name!=='string'||typeof params.clientInfo.version!=='string'||!params.capabilities||typeof params.capabilities!=='object'){fail(m.id,-32602,'initialize requires protocolVersion, capabilities and clientInfo');return}
       const version=PROTOCOLS.includes(params.protocolVersion)?params.protocolVersion:PROTOCOLS[0]
-      phase='initializing';result({protocolVersion:version,capabilities:{tools:{listChanged:false}},serverInfo:{name:'agent-document-tools',version:VERSION},instructions:'Offline Word/Excel tools. Paths are confined to the root supplied by the host. Writes always create new files. No macro execution or formula evaluation.'});return
+      phase='initializing';result({protocolVersion:version,capabilities:{tools:{listChanged:false}},serverInfo:{name:'agent-document-tools',version:VERSION},instructions:'Offline Word, Excel and PowerPoint tools. Paths are confined to the root supplied by the host. Writes always create new files. No macro execution or formula evaluation.'});return
     }
     if(phase!=='ready'){fail(m.id,-32000,'Initialization required');return}
     if(m.method==='tools/list'){

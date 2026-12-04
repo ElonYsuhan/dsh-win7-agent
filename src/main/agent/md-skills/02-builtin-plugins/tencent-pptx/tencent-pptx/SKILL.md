@@ -7,7 +7,13 @@ version: v20260904
 
 # Tencent-PPTX Skill
 
-## 快速导航
+## 本应用离线兼容路径（优先于下方托管环境教程）
+
+- 技能目录不在用户工作区。读取任何随包参考文件时，继续用同一个技能 ID 调用 `load_skill`，例如 `{"name":"02-builtin-plugins/tencent-pptx/tencent-pptx","file":"references/create-from-scratch.md"}`。`file` 从技能根目录起算，不用 `read_file` 或命令行读取。
+- 本应用不提供 `slidep`。把主题或可读取的参考材料整理成逐页标题与正文，按上面的调用方式加载 `references/create-from-scratch.md`，走其中的 `mcp__documents__pptx_create` 路径。下方涉及 SlideDSL、`slidep` 和 `present_files` 的托管环境步骤不适用于本应用，不要运行、安装或下载这些工具。
+- 本路径只创建含可编辑文本框的新 `.pptx`，不复刻参考稿样式、不保留图像或图表，也不编辑旧稿。若需求超出能力，先说明限制；若文档工具未启用或创建失败，如实说明，不把提纲当作已生成文件。
+
+## 快速导航（提供 slidep 的环境）
 | 任务类型 | 执行路径 |
 |---| --- | 
 | 从零开始创建、生成PPT      | 阅读 [create-from-scratch](references/create-from-scratch.md) |
@@ -52,9 +58,9 @@ version: v20260904
 - 页面文件：`{两位序号}.slide`，如 `01.slide`。
 - 资源文件：禁用中文、空格、特殊字符。
 
-## 环境介绍
+## 托管环境介绍（不适用于本应用）
 
-slidep 已安装到 Node 托管环境中，可直接使用以下子命令：
+若托管环境已提供 slidep，可使用以下子命令：
 
 | 命令 | 用途 |
 |------|------|

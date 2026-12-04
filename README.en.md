@@ -29,7 +29,7 @@ Previously named DSH Agent, the repository retains the directory name `dsh-win7-
 - A project can associate multiple workspace folders. In Edit Workspace, any associated folder opens in the system file manager; non-desktop pages copy the path rather than attempting to open a remote machine folder.
 - Workflow canvas, node configuration, human tasks, execution instances, schedules and artifact archiving.
 - SQLite knowledge bases, document import, retrieval and version records.
-- Built-in document MCP for basic Word and Excel operations, plus trusted local stdio and intranet Streamable HTTP MCP servers.
+- Built-in document MCP for basic Word and Excel operations and offline creation of 1–100-slide, 16:9 PPTX files with editable titles and body text; supports trusted local stdio and intranet Streamable HTTP MCP servers.
 - On-demand Skills and tool/runtime plugins with Cordis-managed lifetimes.
 - A desktop shell that manages a local Agent service by default, with an optional remote intranet service mode.
 
