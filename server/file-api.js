@@ -696,6 +696,104 @@ async function readDocumentOriginal(settingsStore, target, rootIdentity, revisio
   return Buffer.concat([length, outline, bytes])
 }
 
+function publishedHtmlReceipt(messages, callId, fileIndex) {
+  let awaiting = false
+  let receipt = null
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role === 'tool') {
+      if (!awaiting || message.tool_call_id !== callId) continue
+      awaiting = false
+      if (message.error || message.isError || message.name && message.name !== 'publish_files' ||
+          typeof message.content !== 'string' || message.content.length > 16 * 1024) continue
+      try { receipt = JSON.parse(message.content) } catch (_) {}
+      continue
+    }
+    awaiting = false
+    if (message?.role === 'assistant') {
+      const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+      if (calls.length) {
+        awaiting = calls.some(call => call?.id === callId && call.function?.name === 'publish_files')
+        continue
+      }
+      if (message.content && receipt?.type === 'workspace-files' && receipt.version === 1 &&
+          Array.isArray(receipt.files) && receipt.files.length <= 12) {
+        const file = receipt.files[fileIndex]
+        if (file) return { rootIdentity: receipt.rootIdentity, file }
+      }
+    }
+    receipt = null
+  }
+  return null
+}
+
+function publishedSessionScope(sessions, sessionId, settings) {
+  let scope
+  for (const [key, list] of Object.entries(sessions || {})) {
+    for (const session of list) {
+      if (session?.id !== sessionId) continue
+      if (scope || session.knowledgeBaseId) return null
+      scope = { key, session }
+    }
+  }
+  if (!scope) return null
+  const { key, session } = scope
+  if (key === '__recent__' && session.scope === 'recent' && !session.projectId) {
+    return { session, root: settings.recentWorkspacePath }
+  }
+  if (session.scope === 'project' && key === session.projectId) {
+    const project = (settings.projects || []).find(item => item?.id === key)
+    return { session, root: project?.folders?.[0] }
+  }
+  return null
+}
+
+async function readPublishedHtml(settingsStore, uiStore, conversation, request, signal) {
+  const unavailable = () => new Error('PUBLISHED_HTML_UNAVAILABLE')
+  const check = () => { if (signal.aborted) throw new Error('ABORTED') }
+  const { sessionId, toolCallId, fileIndex } = request || {}
+  if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId) ||
+      typeof toolCallId !== 'string' || !toolCallId || toolCallId.length > 256 ||
+      !Number.isInteger(fileIndex) || fileIndex < 0 || fileIndex >= 12) throw unavailable()
+  check()
+  // A UiStore snapshot only locates a receipt; the selected root comes from settings.
+  const scope = publishedSessionScope(uiStore.data.sessions, sessionId, settingsStore.data)
+  if (!scope || typeof scope.root !== 'string' || !path.isAbsolute(scope.root)) throw unavailable()
+  const active = conversation(sessionId)
+  const receipt = publishedHtmlReceipt(active?.messages, toolCallId, fileIndex) ||
+    publishedHtmlReceipt(scope.session.messages, toolCallId, fileIndex)
+  if (!receipt) throw unavailable()
+  const { path: relative, bytes, fileIdentity } = receipt.file
+  if (typeof relative !== 'string' || relative.length > 512 || !/\.html?$/i.test(relative) ||
+      /[\x00-\x1f\x7f\\:*?"<>|]/.test(relative) || relative.split('/').some(part => !part || /[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i.test(part)) ||
+      !Number.isSafeInteger(bytes) || bytes < 0 || bytes > 64 * 1024) throw unavailable()
+  const root = await fsp.realpath(scope.root)
+  const target = path.resolve(root, relative)
+  if (!isInside(root, target)) throw unavailable()
+  async function verifyPath() {
+    check()
+    if (await fsp.realpath(scope.root) !== root || await fsp.realpath(target) !== target) throw unavailable()
+    const [parent, current] = await Promise.all([fsp.stat(root, { bigint: true }), fsp.stat(target, { bigint: true })])
+    if (!parent.isDirectory() || entryIdentity(parent) !== receipt.rootIdentity || !current.isFile() ||
+        entryIdentity(current) !== fileIdentity || current.size !== BigInt(bytes)) throw unavailable()
+    return entryRevision(current)
+  }
+  const revision = await verifyPath()
+  const handle = await fsp.open(target, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0))
+  try {
+    if (entryRevision(await handle.stat({ bigint: true })) !== revision || await verifyPath() !== revision) throw unavailable()
+    const buffer = Buffer.alloc(bytes)
+    for (let offset = 0; offset < bytes;) {
+      check()
+      const { bytesRead } = await handle.read(buffer, offset, bytes - offset, offset)
+      if (!bytesRead) throw unavailable()
+      offset += bytesRead
+    }
+    if (entryRevision(await handle.stat({ bigint: true })) !== revision || await verifyPath() !== revision) throw unavailable()
+    check()
+    return buffer
+  } finally { await handle.close() }
+}
+
 async function previewWorkspaceOffice(settingsStore, target, options = {}) {
   checkAbsoluteFilePath(target)
   const { absolute } = resolveInWorkspace(accessRoots(settingsStore), target)
@@ -757,6 +855,7 @@ module.exports = {
   describeTree,
   describeFile,
   readDocumentOriginal,
+  readPublishedHtml,
   documentOriginalError,
   previewWorkspaceOffice,
   readWorkspaceFile,

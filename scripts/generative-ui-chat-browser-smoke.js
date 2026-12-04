@@ -53,6 +53,20 @@ async function main() {
   const home = path.join(temporary, 'home'), workspace = path.join(temporary, 'workspace')
   fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(workspace, { recursive: true })
   fs.writeFileSync(path.join(home, 'generative-ui-test-only'), 'isolated test\n')
+  const html = '<!doctype html><html><head><title>静态文件</title><style>h1 { color: rgb(27, 77, 111) }</style></head><body><h1>已发布的历史文件</h1><img src="https://invalid.example/unused"><!--' + 'x'.repeat(40000) + '--></body></html>'
+  const identity = file => { const s = fs.statSync(file, { bigint: true }); return `${s.dev}:${s.ino}:${s.birthtimeNs}` }
+  const published = path.join(workspace, 'published.html')
+  fs.writeFileSync(published, html)
+  const receipt = { type: 'workspace-files', version: 1, rootIdentity: identity(workspace), files: [{ path: 'published.html', bytes: Buffer.byteLength(html), fileIdentity: identity(published) }] }
+  const history = [{ role: 'user', content: '发布报告' },
+    { role: 'assistant', tool_calls: [{ id: 'history-publish', function: { name: 'publish_files', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'history-publish', content: JSON.stringify(receipt) },
+    { role: 'assistant', content: '已发布 `published.html`' },
+    ...Array.from({ length: 45 }, () => ({ role: 'assistant', content: '仅提及 `published.html`' }))]
+  fs.writeFileSync(path.join(home, 'ui-store.json'), JSON.stringify({
+    sessions: { __recent__: [{ id: 'published_history', scope: 'recent', title: '历史发布预览', messages: history }] },
+    currentSessionId: 'published_history', prefs: {}, updatedAt: Date.now()
+  }))
   const requests = []
   let pendingModelResponse = null
   function testSurface(revision) {
@@ -64,7 +78,9 @@ async function main() {
       { id: 'form', type: 'form', label: '分析条件', children: ['note', 'archived'] },
       { id: 'note', type: 'input', label: '备注', stateKey: 'note', maxLength: 20 },
       { id: 'archived', type: 'checkbox', label: '包含归档', stateKey: 'archived' },
-      ...business.components.filter(component => !['layout', 'send'].includes(component.id)),
+      ...business.components.filter(component => !['layout', 'send'].includes(component.id)).map(component => component.id === 'sketch'
+        ? { id: 'sketch', type: 'visual', title: '真实静态页面', html: '<style>h1 { color: rgb(27, 77, 111) }</style><main><h1>聊天 HTML 页面</h1></main>' }
+        : component),
       { id: 'analyze', type: 'button', label: '分析当前参数', actionId: 'analyze' }
     ], actions: [{ id: 'analyze', type: 'ask_agent', message: '根据当前参数更新图表', stateKeys: ['factor', 'note', 'region', 'row', 'node', 'point'] }] }
   }
@@ -136,7 +152,7 @@ async function main() {
     let ready = false
     for (let i = 0; i < 100; i += 1) { if (await health(servicePort)) { ready = true; break }; await pause(100) }
     assert(ready, 'isolated Agent service failed to start: ' + logs)
-    assert.strictEqual(await post(servicePort, '/api/settings', { workspacePath: workspace, permissionMode: 'workspace', contextAutoCompress: false,
+    assert.strictEqual(await post(servicePort, '/api/settings', { workspacePath: workspace, recentWorkspacePath: workspace, permissionMode: 'workspace', contextAutoCompress: false,
       models: [{ id: 'test-model', name: '隔离模型', baseURL: 'http://127.0.0.1:' + model.address().port + '/v1', model: 'synthetic', apiKey: 'test-only' }], currentModelId: 'test-model' }), 200)
     await listen(proxy)
     const url = 'http://127.0.0.1:' + proxy.address().port + '/'

@@ -169,7 +169,7 @@ export function prepareTree(view: SurfaceView, actions = { enabled: false, reaso
       case 'map':
         return { id: component.id, type: 'map', title: component.title, points: component.points, selected: String(view.state[component.selectionKey]) }
       case 'visual':
-        return { id: component.id, type: 'visual', title: component.title, html: component.html, height: component.height === undefined ? 360 : component.height }
+        return { id: component.id, type: 'visual', title: component.title, html: component.html, height: component.height }
       case 'button':
         return { id: component.id, type: 'button', label: component.label, actionId: component.actionId, disabled: !actions.enabled, disabledReason: actions.enabled ? '' : actions.reason }
       default: {

@@ -54,6 +54,24 @@ async function main(){
   ok('计划按实际报告展示完成和受阻状态',await driver.evaluate('document.querySelectorAll("#taskPlan .plan-item").length===2 && document.getElementById("taskPlan").textContent.includes("受阻")'))
   ok('流程图与 SVG 原生预览并提供导出按钮',await driver.evaluate('document.querySelectorAll(".artifact-preview svg").length===2 && Array.from(document.querySelectorAll(".artifact-actions button")).some(x=>x.textContent==="导出 SVG")'))
   ok('SVG 脚本和事件属性不进入页面',await driver.evaluate('!window.__svgUnsafe && document.querySelectorAll(".artifact-preview script,.artifact-preview [onclick]").length===0'))
+  ok('围栏 SVG 在窄栏内保持比例且没有内层滚动', await driver.evaluate(`(() => {
+    const host = document.createElement('div'); host.style.width = '180px'; document.body.append(host);
+    const cases = [['viewBox="0 0 400 1600"', 1/4], ['viewBox="0 0 1600 400"', 4], ['width="80" height="400"', 1/5], ['viewBox="invalid"', 2]];
+    const measured = cases.every(([attrs, ratio]) => {
+      host.innerHTML = '<pre><code data-lang="svg"></code></pre>';
+      host.querySelector('code').textContent = '<svg xmlns="http://www.w3.org/2000/svg" ' + attrs + '><rect width="80" height="80"/></svg>';
+      window.agentUI.artifacts(host);
+      const preview = host.querySelector('.artifact-preview'), box = preview.querySelector('svg').getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.width <= preview.clientWidth + 1 && box.height <= innerHeight/2 + 1 &&
+        Math.abs(box.width / box.height - ratio) < 0.02 && getComputedStyle(preview).overflow === 'visible' && preview.scrollHeight <= preview.clientHeight + 1;
+    });
+    host.remove(); return measured;
+  })()`))
+  await driver.click('.artifact-preview-fit ~ details summary')
+  await driver.click('.artifact-preview-fit ~ details summary')
+  await driver.evaluate('Array.from(document.querySelectorAll(".artifact-preview-fit"))[0].parentElement.querySelectorAll("button")[1].click();true')
+  ok('SVG 放大层仍可用并支持 Escape', await driver.evaluate('Boolean(document.querySelector(".artifact-viewer svg"))'))
+  await driver.keypress('ESC')
   ok('结束后动画、状态行与发送按钮一致',await driver.evaluate('!currentRunning() && document.querySelectorAll(".thinking-active").length===0 && document.getElementById("runStatus").classList.contains("hidden")'))
   await driver.evaluate(`(async()=>{await selectSession(${JSON.stringify(other)});await selectSession(${JSON.stringify(data.id)});return true})()`,{awaitPromise:true})
   ok('已完成会话切回仍从权威消息恢复计划',await driver.evaluate('document.querySelectorAll("#taskPlan .plan-item").length===2 && document.getElementById("taskPlan").textContent.includes("受阻")'))
@@ -71,6 +89,37 @@ async function main(){
   await driver.keypress('ESC');ok('气泡 Escape 关闭并返回加号，不拒绝待处理授权',await driver.evaluate('byId("composerMoreMenu").classList.contains("hidden") && document.activeElement===byId("composerMore") && !window.__approvalResult'))
   await driver.click('#approvalDeny');await wait(()=>driver.evaluate('Boolean(window.__approvalResult)'),'approval result')
   ok('拒绝按钮给出真实拒绝决定并收起卡片',await driver.evaluate('window.__approvalResult.approved===false && document.getElementById("approvalModal").classList.contains("hidden")'))
+  const approval = await driver.evaluate(`(async()=>{
+    const old=window.dsh.approve, calls=[];
+    const request={kind:'command',program:'test',title:'测试授权',detail:'isolated approval'};
+    const event=(id,sessionId=state.currentSessionId)=>({type:'approval',id,sessionId,request});
+    const errors=()=>document.querySelectorAll('.bubble.error').length;
+    const before=errors(), grants=sessionApprovals(currentSession()).slice();
+    window.dsh.approve=async(id,approved)=>{
+      calls.push([id,approved]);
+      if(id==='active')return {ok:true};
+      if(id==='unreachable')throw new Error('transport unavailable');
+      return old(id,approved);
+    };
+    try {
+      const shown=handleEvent(event('expired-visible'));
+      const queued=handleEvent(event('expired-queued',${JSON.stringify(other)}));
+      const active=handleEvent(event('active'));
+      await handleEvent({...event('expired-queued',${JSON.stringify(other)}),expired:true});
+      await handleEvent({...event('expired-visible'),expired:true});
+      await Promise.all([shown,queued]);
+      const nextVisible=state.approvalCurrentId==='active'&&!byId('approvalModal').classList.contains('hidden');
+      byId('approvalDeny').click(); await active;
+      const stale=handleEvent(event('gone-before-click'));
+      byId('approvalSession').click(); await stale;
+      const staleClean=errors()===before&&JSON.stringify(sessionApprovals(currentSession()))===JSON.stringify(grants);
+      const failed=handleEvent(event('unreachable'));
+      byId('approvalOnce').click(); await failed;
+      return {calls,nextVisible,staleClean,transportVisible:errors()===before+1&&document.querySelector('.bubble.error:last-child')?.textContent.includes('未能确认授权结果')};
+    } finally {window.dsh.approve=old;}
+  })()`,{awaitPromise:true})
+  ok('当前与排队授权超时不回传，下一条仍可真实拒绝',approval.nextVisible&&JSON.stringify(approval.calls)==='[["active",false],["gone-before-click",true],["unreachable",true]]')
+  ok('迟到决定遇到真实 404 不弹红框、不保存会话放行；网络失败仍有提示',approval.staleClean&&approval.transportVisible)
   await driver.evaluate('setInputContent("@");document.getElementById("input").dispatchEvent(new InputEvent("input",{bubbles:true}));true')
   await wait(()=>driver.evaluate('document.querySelectorAll(".reference-list button").length>0'),'file roots')
   await driver.click('.reference-list button');await wait(()=>driver.evaluate('Array.from(document.querySelectorAll(".reference-list button")).some(x=>x.textContent.includes("example.txt"))'),'files')

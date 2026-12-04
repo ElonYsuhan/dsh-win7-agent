@@ -1123,12 +1123,41 @@ function locateProcessTimeline(entries, list) {
   for (const entry of pending) located.push(Object.assign({}, entry, { beforeMessage: list.length }))
   return located
 }
+function publishedHtmlByReply(list) {
+  const replies = new Map(), pending = new Set(), files = new Map()
+  for (const [index, message] of list.entries()) {
+    if (message?.role === 'tool') {
+      if (!pending.delete(message.tool_call_id) || message.error || message.isError ||
+          message.name && message.name !== 'publish_files' || typeof message.content !== 'string' || message.content.length > 16 * 1024) continue
+      let receipt
+      try { receipt = JSON.parse(message.content) } catch (_) { continue }
+      if (receipt?.type !== 'workspace-files' || receipt.version !== 1 || !Array.isArray(receipt.files) || receipt.files.length > 12) continue
+      receipt.files.forEach((file, fileIndex) => {
+        if (typeof file?.path !== 'string' || file.path.length > 512 || !/\.html?$/i.test(file.path)) return
+        files.set(file.path, { toolCallId: message.tool_call_id, fileIndex, name: file.path.split('/').pop() })
+      })
+      continue
+    }
+    pending.clear()
+    if (message?.role === 'assistant') {
+      if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+        for (const call of message.tool_calls) if (typeof call?.id === 'string' && call.function?.name === 'publish_files') pending.add(call.id)
+        continue
+      }
+      if (message.content && files.size) replies.set(index, [...files.values()])
+    }
+    files.clear()
+  }
+  return replies
+}
+
 function createRenderContext(session, list, runningHere, staticProcessHtml, start, end) {
   const timeline = Boolean(session && Array.isArray(session.processTimeline))
   const toolNames = new Map()
   for (const message of list || []) for (const call of message.tool_calls || []) toolNames.set(call.id, call.function.name)
   const ctx = {
     toolNames,
+    publishedHtml: session && !session.knowledgeBaseId ? publishedHtmlByReply(list || []) : new Map(),
     session: session || null,
     list: list || [],
     runningHere: Boolean(runningHere),
@@ -1248,9 +1277,22 @@ function renderMessageContent(ctx, index) {
 function hasUiBlocks(message) {
   return Boolean(message && Array.isArray(message.content) && message.content.some(part => part && part.type === 'ui'))
 }
+function appendPublishedHtml(ctx, index, body) {
+  if (!generativeUiChat || !ctx.session?.id) return
+  for (const { toolCallId, fileIndex, name } of ctx.publishedHtml.get(index) || []) {
+    const host = document.createElement('div')
+    host.className = 'gui-published-html'
+    body.appendChild(host)
+    generativeUiChat.addPublished(host, { sessionId: ctx.session.id, toolCallId, fileIndex }, name)
+  }
+}
+
 function renderAssistantMessage(ctx, index, text) {
   const message = ctx.list[index]
-  if (!hasUiBlocks(message)) { if (text) addBubble('assistant', text, { markdown: true }); return }
+  if (!hasUiBlocks(message)) {
+    if (text) appendPublishedHtml(ctx, index, addBubble('assistant', text, { markdown: true }))
+    return
+  }
   const body = addBubble('assistant', '', { markdown: true, noActions: true })
   const wrapper = body.parentNode
   wrapper.classList.add('gui-chat-bubble')
@@ -1278,6 +1320,7 @@ function renderAssistantMessage(ctx, index, text) {
     else { host.setAttribute('role', 'status'); host.textContent = '此界面暂不可用。' }
   }
   appendText()
+  appendPublishedHtml(ctx, index, body)
 }
 
 /* 一段消息画完后的收尾：把剩下没定位到的过程块补在最末（仍在离屏目标里画）。 */
@@ -1727,7 +1770,7 @@ function resolveApproval(approved, scope) {
   byId('approvalModal').classList.add('hidden')
   if (state.approvalFocus && typeof state.approvalFocus.focus === 'function') state.approvalFocus.focus()
   state.approvalFocus = null
-  resolver({ approved: approved === true, scope: scope || 'once' })
+  resolver(approved === undefined ? null : { approved, scope })
 }
 
 /* 授权请求的统一入口：排队拿弹窗。
@@ -1762,17 +1805,14 @@ async function pumpApprovalQueue() {
   pumpApprovalQueue()
 }
 
-/* 服务端说这个授权请求超时了：把正在为它开的弹窗收掉、或者把它从队里摘掉。
-   不处理的话这条会话要干等到服务端 5 分钟超时才被拒，而队列会被它一个人堵死。 */
+/* 服务端已结算的请求仅关闭卡片，不能当成用户点了拒绝。 */
 function expireApproval(approvalId) {
   const id = String(approvalId || '')
   if (id === '') return
-  if (state.approvalCurrentId !== '' && state.approvalCurrentId === id) {
-    resolveApproval(false, 'once')
-  }
+  if (state.approvalCurrentId === id) resolveApproval()
   const rest = []
   for (const item of state.approvalQueue) {
-    if (item.requestId !== '' && item.requestId === id) item.resolve({ approved: false, scope: 'once' })
+    if (item.requestId === id) item.resolve(null)
     else rest.push(item)
   }
   state.approvalQueue = rest
@@ -3548,8 +3588,7 @@ function dropProcessRecord(sessionId) {
   delete state.processBuffers[String(sessionId || '')]
 }
 
-/* 后台会话的过程事件 → 只记进它自己的思考过程，不碰 DOM、不碰状态栏（用户没在看它）。
-   授权事件是例外：它必须弹窗，不然那条会话会一直卡着等答复（见 handleBackgroundApproval）。 */
+/* 后台会话的过程事件只记进它自己的思考过程。 */
 function recordBackgroundProcess(sessionId, event) {
   const key = String(sessionId || '')
   if (not(key)) return
@@ -3565,49 +3604,54 @@ function recordBackgroundProcess(sessionId, event) {
     appendProcessToolResult(processRecord(key), event.name, event.result || '', event.outcome)
   } else if (event.type === 'notice' || event.type === 'capability:missing') {
     appendProcessText(processRecord(key), '\n' + (event.text || '') + '\n')
-  } else if (event.type === 'approval') {
-    /* 后台会话要授权：以前这里被整体丢掉，那条会话会静默卡到 5 分钟超时被拒。 */
-    handleBackgroundApproval(key, event)
   } else {
     return
   }
   commitProcessRecord(key, event.type === 'assistant:thinking')
 }
 
-/* 后台会话的授权：能自动放行的（本会话授权 / 放行清单）直接放行，
-   否则弹窗（排队 + 标题点明是哪条会话），并把结果记进它的思考过程。 */
-async function handleBackgroundApproval(sessionId, event) {
+function recordApprovalFeedback(sessionId, text, failed = false) {
+  if (sessionId === state.currentSessionId) {
+    if (failed) addBubble('error', text)
+    else updateThinking('\n' + text + '\n')
+  } else if (sessionId) {
+    appendProcessText(processRecord(sessionId), '\n' + text + '\n')
+    commitProcessRecord(sessionId)
+  }
+}
+
+async function handleChatApproval(sessionId, event) {
   const request = event.request || {}
   const title = request.title || 'Approve action'
-  const session = findSessionById(sessionId)
   if (event.expired === true) {
-    /* 超时了：把这条会话可能还开着的弹窗收掉（服务端已按拒绝处理）。 */
     expireApproval(event.id)
-    appendProcessText(processRecord(sessionId), '\n\u6388\u6743\u8bf7\u6c42\u5df2\u8d85\u65f6\uff0c\u6309\u62d2\u7edd\u5904\u7406\uff1a' + title + '\n')
-    commitProcessRecord(sessionId)
+    recordApprovalFeedback(sessionId, '授权请求已超时，按拒绝处理：' + title)
     return
   }
-  const label = session && session.title ? session.title : sessionId
+  const session = findSessionById(sessionId)
   const grant = approvalGrant(request, session)
-  let approved = false
-  let text = ''
-  if (grant !== '') {
-    approved = true
-    text = '\n\u5df2\u6309' + (grant === 'session' ? '\u672c\u4f1a\u8bdd\u6388\u6743' : '\u653e\u884c\u6e05\u5355') +
-      '\u81ea\u52a8\u6279\u51c6\uff1a' + title + '\n'
-  } else {
-    const decision = await requestApproval(request, label, event.id)
-    approved = decision.approved === true
-    if (approved) await rememberApproval(decision.scope, request, session)
-    text = '\n' + (approved ? '\u5df2\u6279\u51c6\uff1a' : '\u5df2\u62d2\u7edd\uff1a') + title + '\n'
-  }
+  const label = sessionId === state.currentSessionId ? '' : session?.title || sessionId
+  const decision = grant ? { approved: true, scope: 'once' } : await requestApproval(request, label, event.id)
+  if (!decision) return
   try {
-    await window.dsh.approve(event.id, approved)
+    const result = await window.dsh.approve(event.id, decision.approved)
+    if (result?.ok !== true) return
   } catch (error) {
-    text += '\u56de\u590d\u6388\u6743\u5931\u8d25\uff1a' + (error && error.message ? error.message : String(error)) + '\n'
+    if (error?.message === 'APPROVAL_NOT_FOUND') return
+    recordApprovalFeedback(sessionId, '未能确认授权结果：' + formatError(error?.message), true)
+    return
   }
-  appendProcessText(processRecord(sessionId), text)
-  commitProcessRecord(sessionId)
+  let text = (decision.approved ? '已批准：' : '已拒绝：') + title
+  if (grant) text = '已按' + (grant === 'session' ? '本会话授权' : '放行清单') + '自动批准：' + title
+  if (decision.approved && decision.scope !== 'once') {
+    try {
+      await rememberApproval(decision.scope, request, session)
+      text += decision.scope === 'session' ? '（本会话内不再询问）' : '（已加入放行清单）'
+    } catch (error) {
+      text += '（未能保存放行规则：' + formatError(error?.message) + '）'
+    }
+  }
+  recordApprovalFeedback(sessionId, text)
 }
 
 function updateThinking(text) {
@@ -3763,8 +3807,10 @@ function settleRun(sessionId, event) {
     clearWaitingTimer()
     // UI notifications are provisional; the finished snapshot is authoritative.
     // Rebuild only conversations that contain UI, preserving the old fast path.
-    const needsUiReconcile = generativeUiChat && (generativeUiChat.hasLive() || (Array.isArray(event.messages) && event.messages.some(hasUiBlocks)))
-    if (state.liveRun !== true || needsUiReconcile) renderMessages(findSessionById(targetId))
+    const messages = event.messages
+    const needsUiReconcile = generativeUiChat && (generativeUiChat.hasLive() || (Array.isArray(messages) &&
+      (messages.some(hasUiBlocks) || publishedHtmlByReply(messages).has(messages.length - 1))))
+    if (state.liveRun !== true || needsUiReconcile) renderMessages(completedSession)
     state.liveRun = false
     if (generativeUiChat && event.ui) generativeUiChat.interaction(event.ui)
   }
@@ -3785,6 +3831,7 @@ async function handleEvent(event) {
   const eventSessionId = event.sessionId ? String(event.sessionId) : ''
   const isCurrent = eventSessionId === '' || eventSessionId === state.currentSessionId
   const targetId = eventSessionId || state.currentSessionId
+  if (event.type === 'approval') return handleChatApproval(targetId, event)
   if (event.type === 'user:steer-deferred') {
     queueMessage(event.text, [], null, targetId)
     return
@@ -3844,36 +3891,6 @@ async function handleEvent(event) {
   }
   if (event.type === 'context:compressed') {
     setStatus('context compressed (' + (event.compressedCount || 0) + ' messages)')
-    return
-  }
-  if (event.type === 'approval') {
-    const request = event.request || {}
-    const title = request.title || 'Approve action'
-    if (event.expired === true) {
-      /* 先把可能还开着的弹窗收掉（服务端已经按拒绝处理了），否则它会一直占着队列。 */
-      expireApproval(event.id)
-      updateThinking('\n\u6388\u6743\u8bf7\u6c42\u5df2\u8d85\u65f6\uff0c\u6309\u62d2\u7edd\u5904\u7406\uff1a' + title + '\n')
-      return
-    }
-    const session = findSessionById(state.currentSessionId)
-    const grant = approvalGrant(request, session)
-    if (grant !== '') {
-      window.dsh.approve(event.id, true).catch((error) => {
-        addBubble('error', formatError(error && error.message ? error.message : String(error)))
-      })
-      const source = grant === 'session' ? '\u672c\u4f1a\u8bdd\u6388\u6743' : '\u653e\u884c\u6e05\u5355'
-      updateThinking('\n\u5df2\u6309' + source + '\u81ea\u52a8\u6279\u51c6\uff1a' + title + '\n')
-      return
-    }
-    const decision = await requestApproval(request, '', event.id)
-    if (decision.approved) await rememberApproval(decision.scope, request, session)
-    window.dsh.approve(event.id, decision.approved).catch((error) => {
-      addBubble('error', formatError(error && error.message ? error.message : String(error)))
-    })
-    let approvalText = (decision.approved ? '\u5df2\u6279\u51c6\uff1a' : '\u5df2\u62d2\u7edd\uff1a') + title
-    if (decision.approved && decision.scope === 'session') approvalText += '\uff08\u672c\u4f1a\u8bdd\u5185\u4e0d\u518d\u8be2\u95ee\uff09'
-    if (decision.approved && decision.scope === 'always') approvalText += '\uff08\u5df2\u52a0\u5165\u653e\u884c\u6e05\u5355\uff09'
-    updateThinking('\n' + approvalText + '\n')
     return
   }
   if (event.type === 'assistant:retry') {

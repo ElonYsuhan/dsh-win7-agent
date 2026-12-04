@@ -118,6 +118,21 @@
     }
     return parsed.documentElement
   }
+  function fitSvg(svg) {
+    const number = value => /^[+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px)?$/i.test(value || '') ? Number(value.replace(/px$/i, '')) : 0
+    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number)
+    const validBox = box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0 && Number.isFinite(box[2] / box[3]) && box[2] / box[3] > 0
+    const width = validBox ? box[2] : (number(svg.getAttribute('width')) || 300)
+    const height = validBox ? box[3] : (number(svg.getAttribute('height')) || 150)
+    const ratio = width / height
+    if (Number.isFinite(ratio) && ratio > 0) {
+      if (!validBox) svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height)
+      svg.style.setProperty('--artifact-ratio', String(ratio))
+    } else {
+      svg.setAttribute('viewBox', '0 0 300 150')
+    }
+    return svg
+  }
   function enlarge(svg) {
     const overlay = el('div','artifact-overlay'), card = el('section','artifact-viewer')
     overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true'); overlay.setAttribute('aria-label','图形预览')
@@ -143,7 +158,10 @@
           card.appendChild(pre)
         } else {
           const svg = safeSvg(language==='mermaid'?flowSvg(source):source)
-          const preview = el('div','artifact-preview'); preview.appendChild(doc.importNode(svg,true));card.appendChild(preview)
+          const preview = el('div', language === 'svg' ? 'artifact-preview artifact-preview-fit' : 'artifact-preview')
+          const inline = doc.importNode(svg, true)
+          preview.appendChild(language === 'svg' ? fitSvg(inline) : inline)
+          card.appendChild(preview)
           actions.appendChild(button('放大',()=>enlarge(svg)))
           actions.appendChild(button('导出 SVG',()=>download(new XMLSerializer().serializeToString(svg),'agent-diagram.svg','image/svg+xml')))
         }

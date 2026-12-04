@@ -21,14 +21,15 @@ function safeUrl(value: string): boolean {
   return target.startsWith('#') || /^data:image\//i.test(target)
 }
 export function buildVisualDocument(html: string): string {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
+  const template = document.createElement('template')
+  template.innerHTML = html
   const styles: string[] = []
-  for (const style of Array.from(doc.querySelectorAll('style'))) {
-    styles.push(cleanStyle(style.textContent || ''))
+  for (const style of Array.from(template.content.querySelectorAll('style'))) {
+    styles.push(cleanStyle(style.textContent || '').replace(/<(?=\/style)/gi, '\\3c '))
     style.remove()
   }
-  for (const element of Array.from(doc.body.querySelectorAll('*'))) {
-    if (BLOCKED.has(element.tagName.toLowerCase())) { element.remove(); continue }
+  for (const element of Array.from(template.content.querySelectorAll('*'))) {
+    if (BLOCKED.has(element.tagName.toLowerCase()) || element.tagName === 'TITLE') { element.remove(); continue }
     for (const attribute of Array.from(element.attributes)) {
       const name = attribute.name.toLowerCase()
       if (name.startsWith('on') || DROP_ATTRIBUTES.has(name)) { element.removeAttribute(attribute.name); continue }
@@ -39,5 +40,5 @@ export function buildVisualDocument(html: string): string {
   const css = styles.join('\n')
   return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + CSP + '"><style>'
     + 'html,body{margin:0;padding:0;background:#fff;color:#1f2328;font:14px/1.4 system-ui,sans-serif;}*,*::before,*::after{box-sizing:border-box}img,svg{display:block;max-width:100%;}'
-    + '</style><style>' + css + '</style></head><body>' + doc.body.innerHTML + '</body></html>'
+    + '</style><style>' + css + '</style></head><body>' + template.innerHTML + '</body></html>'
 }

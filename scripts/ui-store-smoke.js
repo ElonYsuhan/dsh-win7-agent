@@ -20,7 +20,9 @@
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const assert = require('node:assert/strict')
 const { UiStore, isEmptyStore, MAX_STORE_BYTES } = require('../server/ui-store')
+const { readPublishedHtml } = require('../server/file-api')
 
 let passed = 0
 let failed = 0
@@ -122,6 +124,39 @@ async function main() {
   check('超过上限拒写（STORE_TOO_LARGE）', rejected.indexOf('STORE_TOO_LARGE') === 0, rejected)
   check('拒写不破坏原文件', fs.readFileSync(storeFile, 'utf8') === before)
   check('拒写不污染内存快照', store.snapshot().currentSessionId === 'third', store.snapshot().currentSessionId)
+
+  const workspace = path.join(home, 'workspace'), other = path.join(home, 'other')
+  fs.mkdirSync(workspace); fs.mkdirSync(other)
+  const html = '<h1>已发布</h1>', published = path.join(workspace, 'report.html')
+  fs.writeFileSync(published, html)
+  const identity = name => { const stat = fs.statSync(name, { bigint: true }); return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` }
+  const receipt = { type: 'workspace-files', version: 1, rootIdentity: identity(workspace), files: [{ path: 'report.html', bytes: Buffer.byteLength(html), fileIdentity: identity(published) }] }
+  const call = { role: 'assistant', tool_calls: [{ id: 'publish', function: { name: 'publish_files' } }] }
+  const result = value => ({ role: 'tool', tool_call_id: 'publish', content: JSON.stringify(value) })
+  const reply = { role: 'assistant', content: '见 report.html' }
+  const record = messages => ({ id: 'published', scope: 'recent', workspacePath: other, messages })
+  const settings = { data: { recentWorkspacePath: workspace } }
+  const request = { sessionId: 'published', toolCallId: 'publish', fileIndex: 0 }
+  const save = messages => store.save({ sessions: { __recent__: [record(messages)] } })
+  const read = (payload = request, signal = new AbortController().signal, config = settings, active = () => null) => readPublishedHtml(config, new UiStore(home), active, payload, signal)
+  await save([call, result(receipt), reply])
+  assert.equal((await read()).toString(), html)
+  assert.equal((await read(request, undefined, settings, () => ({ messages: [call, result(receipt), reply] }))).toString(), html)
+  await assert.rejects(read({ ...request, sessionId: 'other' }), /PUBLISHED_HTML_UNAVAILABLE/)
+  await assert.rejects(read(request, undefined, { data: { recentWorkspacePath: other } }))
+  const controller = new AbortController(); controller.abort()
+  await assert.rejects(read(request, controller.signal), /ABORTED/)
+  for (const value of [{ ...receipt, files: [{ ...receipt.files[0], path: '../report.html' }] },
+    { ...receipt, files: [{ ...receipt.files[0], bytes: 65 * 1024 }] }]) {
+    await save([call, result(value), reply]); await assert.rejects(read())
+  }
+  for (const messages of [[result(receipt), reply], [call, result(receipt)], [call, result(receipt), { role: 'user', content: '下一轮' }, reply]]) {
+    await save(messages); await assert.rejects(read())
+  }
+  await save([call, result(receipt), reply])
+  fs.renameSync(published, published + '.old'); fs.writeFileSync(published, html)
+  await assert.rejects(read(), /PUBLISHED_HTML_UNAVAILABLE/)
+  check('旧发布回执仅在合法会话根内读取，拒绝错配、越界、超限、替换和取消', true)
 
   fs.rmSync(home, { recursive: true, force: true })
 

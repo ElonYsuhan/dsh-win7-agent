@@ -147,6 +147,19 @@
       } finally { documentPreviewReads.delete(token) }
     },
     fsCancelDocumentOriginal: token => documentPreviewReads.get(token)?.abort(),
+    async readPublishedHtml(request, token) {
+      if (documentPreviewReads.size >= 4 || documentPreviewReads.has(token)) throw new Error('DOCUMENT_PREVIEW_BUSY')
+      const controller = new AbortController()
+      documentPreviewReads.set(token, controller)
+      try {
+        const response = await fetch('/api/chat/published-html', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request), signal: controller.signal, cache: 'no-store'
+        })
+        if (!response.ok) throw new Error('PUBLISHED_HTML_UNAVAILABLE')
+        return await response.arrayBuffer()
+      } finally { documentPreviewReads.delete(token) }
+    },
+    cancelPublishedHtml: token => documentPreviewReads.get(token)?.abort(),
     /* 编辑保存：data 是 base64（字节由渲染层的 encodeText 按原编码产出），
        expectedMtime 不匹配 → 409 MTIME_CONFLICT。与 preload.js 签名一致。 */
     fsWrite: (target, data, expectedMtime) => request('POST', '/api/fs/write', { path: target, data, expectedMtime }),

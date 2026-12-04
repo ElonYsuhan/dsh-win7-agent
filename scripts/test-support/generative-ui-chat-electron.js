@@ -48,6 +48,43 @@ async function run() {
     // add console errors or CSP violations. This is not a workflow acceptance.
     const startupErrors = errors.slice()
     assert(startupErrors.every(item => item.includes('Refused to evaluate') && item.includes('/vendor/litegraph/litegraph.js:429')), JSON.stringify(startupErrors))
+    await until("currentSession()?.id === 'published_history' && !!document.querySelector('.history-more')", 'persisted publication conversation')
+    assert.strictEqual(await js("document.querySelectorAll('.gui-published-html').length"), 0, 'mentioning a filename does not start a preview')
+    await js('loadEarlierMessages(); true')
+    const oldFrame = await until(`(() => {
+      const frame = document.querySelector('.gui-published-html iframe[data-loaded=true]');
+      if (!frame) return null;
+      return { src: frame.src, sandbox: frame.getAttribute('sandbox'), documentHidden: frame.contentDocument === null,
+        height: frame.getBoundingClientRect().height, viewport: innerHeight };
+    })()`, 'published HTML restored from older history')
+    assert(oldFrame.src.startsWith('blob:') && oldFrame.sandbox === '' && oldFrame.documentHidden)
+    assert(Math.abs(oldFrame.height - oldFrame.viewport * .6) <= 1, 'default preview height is 60vh')
+    wc.debugger.attach('1.3')
+    try {
+      const send = (name, params) => wc.debugger.sendCommand(name, params)
+      const { frameTree } = await send('Page.getFrameTree')
+      const publishedFrame = frameTree.childFrames.find(({ frame }) => frame.url === oldFrame.src)
+      assert(publishedFrame, 'published HTML has a mounted sandbox frame')
+      const { executionContextId } = await send('Page.createIsolatedWorld', { frameId: publishedFrame.frame.id, worldName: 'published-html-test' })
+      const { result } = await send('Runtime.evaluate', { contextId: executionContextId, returnByValue: true,
+        expression: `[document.querySelector('h1').textContent, getComputedStyle(document.querySelector('h1')).color, document.querySelector('img').hasAttribute('src')]` })
+      assert.deepStrictEqual(result.value, ['已发布的历史文件', 'rgb(27, 77, 111)', false])
+    } finally { wc.debugger.detach() }
+    await js(`(() => { const revoke = URL.revokeObjectURL; window.__publishedRevoke = []; URL.revokeObjectURL = url => { window.__publishedRevoke.push(url); revoke.call(URL, url) }; return true })()`)
+    await js("(() => {const s=createSession('', '离开发布预览', 'recent');return selectSession(s.id)})()")
+    assert(await js('window.__publishedRevoke.includes(' + JSON.stringify(oldFrame.src) + ')'), 'the old preview URL is released on session change')
+    await js(`(async()=>{
+      const live=currentSession(), history=findSessionById('published_history');
+      const messages=JSON.parse(JSON.stringify(history.messages.slice(0,4)));
+      messages[1].tool_calls[0].id='finished-publish'; messages[2].tool_call_id='finished-publish';
+      const snapshot=structuredClone(buildUiStorePayload()); snapshot.sessions.__recent__.find(item=>item.id===live.id).messages=messages;
+      await window.dsh.uiStorePut(snapshot);
+      addRun(live.id); state.liveRun=true;
+      await handleEvent({type:'finished',sessionId:live.id,messages,execution:{status:'completed'}});
+      return true;
+    })()`)
+    await until("!!document.querySelector('.gui-published-html iframe[data-loaded=true]')", 'completed reply mounts a published preview without switching sessions')
+    console.log('PASS persisted HTML receipt, real sandbox content, 60vh, Blob disposal and finished reconciliation')
     await js(`(async () => {
       window.__csp = []; window.addEventListener('securitypolicyviolation', e => window.__csp.push(e.effectiveDirective));
       window.__surface = (revision, title) => ({version:1,id:'sales',revision,title,root:'layout',state:{factor:1},components:[
@@ -225,8 +262,21 @@ async function run() {
     await js("document.querySelector('.gui-form input[type=checkbox]').focus(); true")
     wc.sendInputEvent({ type: 'keyDown', keyCode: 'Space' }); wc.sendInputEvent({ type: 'keyUp', keyCode: 'Space' })
     await until("(async()=>{const s=await window.dsh.generativeUiRead({version:1,sessionId:state.currentSessionId});return s.surfaces.actual.state.factor===1.5 && s.surfaces.actual.state.note==='真实已保存' && s.surfaces.actual.state.archived===true})()", 'real inputs committed through HTTP and the session journal')
-    await until("!!document.querySelector('.gui-visual iframe[data-loaded=true]')", 'sandboxed static visual in production chat')
-    assert.strictEqual(await js("document.querySelector('.gui-visual iframe').getAttribute('sandbox')"), '')
+    const visualSource = await until(`(() => {
+      const frame = document.querySelector('.gui-visual iframe[data-loaded=true]');
+      return frame && frame.getAttribute('sandbox') === '' && Math.abs(frame.getBoundingClientRect().height - innerHeight * .6) <= 1 && frame.src;
+    })()`, 'sandboxed 60vh HTML from a real chat tool call')
+    wc.debugger.attach('1.3')
+    try {
+      const { frameTree } = await wc.debugger.sendCommand('Page.getFrameTree')
+      const target = frameTree.childFrames.find(({ frame }) => frame.url === visualSource)
+      assert(target, 'render_ui mounted the actual sandbox frame')
+      const { executionContextId } = await wc.debugger.sendCommand('Page.createIsolatedWorld', { frameId: target.frame.id, worldName: 'real-html-preview' })
+      const { result } = await wc.debugger.sendCommand('Runtime.evaluate', { contextId: executionContextId, returnByValue: true,
+        expression: `[document.querySelector('main > h1')?.textContent, getComputedStyle(document.querySelector('h1')).color, self.origin]` })
+      assert.deepStrictEqual(result.value, ['聊天 HTML 页面', 'rgb(27, 77, 111)', 'null'])
+    } finally { wc.debugger.detach() }
+    console.log('PASS real render_ui publishes 60vh static HTML with computed CSS and an opaque origin')
     await until("!!document.querySelector('.gui-map[data-map-backend=cesium] canvas')", 'real lazy offline map in production chat')
     assert.strictEqual(await js("document.querySelector('.gui-progress progress').value"), 25)
     await js("(()=>{const s=document.querySelector('.gui-filter select');s.value='华东';s.dispatchEvent(new Event('change',{bubbles:true}));return true})()")
@@ -294,8 +344,8 @@ async function run() {
     await until("!document.querySelector('#confirmModal').classList.contains('hidden')", 'confirm cancellable action')
     await js("document.querySelector('#confirmOk').click(); true")
     await until("(async()=>{const r=await window.fetch('/__test/model');return (await r.json()).count===5})()", 'second action reaches model')
-    await until('currentRunning() && !document.querySelector("#stop").classList.contains("hidden")', 'existing stop control handles UI action')
-    await js("document.querySelector('#stop').click(); true")
+    await until('currentRunning() && document.querySelector("#send").classList.contains("stop")', 'existing stop control handles UI action')
+    await js("document.querySelector('#send').click(); true")
     await until("(async()=>{const s=await window.dsh.generativeUiRead({version:1,sessionId:state.currentSessionId});return !s.running && s.receipts.some(x=>x.status==='cancelled')})()", 'cancelled receipt persisted')
     assert.deepStrictEqual(await js('window.__csp'), [], 'P2 interaction introduces no CSP violations')
     await js('flushUiStorePush()')

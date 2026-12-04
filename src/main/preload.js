@@ -228,6 +228,8 @@ contextBridge.exposeInMainWorld('dsh', {
   generativeUiChange: (request) => ipcRenderer.invoke('generative-ui:change', request),
   generativeUiAction: (request, capabilities) => ipcRenderer.invoke('generative-ui:action', request, capabilities),
   readConversation: (sessionId) => ipcRenderer.invoke('chat:conversation', sessionId),
+  readPublishedHtml: (request, token) => ipcRenderer.invoke('chat:published-html', request, token),
+  cancelPublishedHtml: token => ipcRenderer.invoke('fs:cancel-word-original', token),
   steer: (sessionId, text) => ipcRenderer.invoke('chat:steer', { sessionId, text }),
   stop: (sessionId) => ipcRenderer.invoke('chat:stop', sessionId),
   resetChat: (sessionId) => ipcRenderer.invoke('chat:reset', sessionId),

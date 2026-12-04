@@ -37,8 +37,8 @@ function businessSurface(revision) {
     ], actions: [{ id: 'analyze', type: 'ask_agent', message: '分析所选内容', stateKeys: ['region', 'row', 'point'] }] }
 }
 function visualSurface(revision) {
-  return { version: 2, id: 'drawing', revision, title: '静态绘图', root: 'visual', state: {},
-    components: [{ id: 'visual', type: 'visual', title: '沙箱绘图', height: 260, html: '<style>.ink{fill:#1f8a7a}</style><svg viewBox="0 0 40 40"><circle class="ink" cx="20" cy="20" r="12"/></svg>' }], actions: [] }
+  return { version: 2, id: 'drawing', revision, title: '静态页面', root: 'visual', state: {},
+    components: [{ id: 'visual', type: 'visual', title: '沙箱页面', html: '<style>h1{color:#1f8a7a}</style><main><h1>静态 HTML 报告</h1></main>' }], actions: [] }
 }
 function actionRequest(sessionId, requestId, version) {
   return { version: 1, sessionId, surfaceId: 'product', revision: 1, expectedStateVersion: version, requestId, componentId: 'send', actionId: 'analyze' }
@@ -115,13 +115,18 @@ async function main() {
     ])
     assert(seen[1].messages.some(message => message.role === 'tool' && /renderer capability mismatch/.test(message.content)))
     assert.deepStrictEqual(surfaceIds('visual-basic'), [])
-    await turn('visual', '生成绘图', FULL, [
+    assert(!prompts[0].includes('the actual self-contained static HTML/CSS page'))
+    await turn('visual', '在聊天中显示 HTML 页面', FULL, [
       { content: '', toolCalls: [call('visual-create', 'render_ui', { operation: 'create', expectedRevision: 0, surface: visualSurface(1) })] },
       { content: '已显示绘图', toolCalls: [] }
     ])
     assert.deepStrictEqual(surfaceIds('visual'), ['drawing'])
     assert(prompts[0].includes('visual {id,type,title,html,height?}'))
+    assert(prompts[0].includes('the actual self-contained static HTML/CSS page'))
     assert(prompts[0].includes('Do NOT use browser_launch'))
+    assert(!prompts[0].includes('No scripts, HTML'))
+    assert.match(seen[0].tools.find(tool => tool.function.name === 'render_ui').function.description, /static HTML\/CSS/)
+    assert.strictEqual(persisted('visual').messages.flatMap(message => message.content || []).find(part => part.type === 'ui').surface.components[0].html, visualSurface(1).components[0].html)
     assert.throws(() => UI.assertSurface({ ...visualSurface(1), components: [{ ...visualSurface(1).components[0], height: 900 }] }), /visual height/)
     assert.throws(() => UI.assertSurface({ ...visualSurface(1), components: [{ ...visualSurface(1).components[0], src: 'https://invalid.example/' }] }), /not allowed/)
     assert.throws(() => UI.assertSurface({ ...visualSurface(1), components: [{ ...visualSurface(1).components[0], html: '' }] }), /visual.html/)

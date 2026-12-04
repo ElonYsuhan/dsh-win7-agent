@@ -9,6 +9,8 @@
 
   function createGenerativeUIChat(options) {
     const slots = new Set()
+    const published = new Set()
+    let publishedReads = 0
     const live = []
     let owner = ''
     let loading = null
@@ -188,12 +190,57 @@
       schedule()
       return true
     }
+    function removePublished(slot) {
+      published.delete(slot)
+      if (slot.token && !slot.dispose) Promise.resolve(window.dsh.cancelPublishedHtml(slot.token)).catch(() => {})
+      if (slot.dispose) slot.dispose()
+    }
+    function nextPublished() {
+      for (const slot of published) {
+        if (publishedReads >= 3) return
+        if (slot.started) continue
+        slot.started = true
+        publishedReads += 1
+        loadPublished(slot).finally(() => { publishedReads -= 1; nextPublished() })
+      }
+    }
+    async function loadPublished(slot) {
+      const current = () => published.has(slot) && owner === slot.request.sessionId && owner === options.sessionId()
+      try {
+        const renderer = await ensureResources()
+        if (!current()) return
+        if (typeof renderer.mountStaticVisual !== 'function') throw new Error('PUBLISHED_HTML_UNAVAILABLE')
+        const token = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+        slot.token = token
+        const bytes = await window.dsh.readPublishedHtml(slot.request, token)
+        slot.token = ''
+        if (!current()) return
+        const html = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        slot.host.removeAttribute('role')
+        slot.dispose = renderer.mountStaticVisual(slot.host, slot.name, html)
+      } catch (_) {
+        if (current()) slot.host.textContent = '无法预览 ' + slot.name + '：文件不可用或已变更。'
+      } finally {
+        slot.token = ''
+        slot.host.classList.remove('gui-published-html-loading')
+      }
+    }
+    function addPublished(host, request, name) {
+      if (!owner || owner !== request.sessionId || owner !== options.sessionId()) return
+      host.setAttribute('role', 'status')
+      host.textContent = '正在加载 ' + name + '…'
+      host.classList.add('gui-published-html-loading')
+      published.add({ host, request, name, started: false, token: '', dispose: null })
+      nextPublished()
+    }
     function disposeWithin(root) {
       if (!root || typeof root.contains !== 'function') return
-      for (const slot of Array.from(slots)) if (root === slot.host || root.contains(slot.host)) removeSlot(slot)
+      for (const slot of slots) if (root.contains(slot.host)) removeSlot(slot)
+      for (const slot of published) if (root.contains(slot.host)) removePublished(slot)
     }
     function reset(sessionId) {
-      for (const slot of Array.from(slots)) removeSlot(slot)
+      for (const slot of slots) removeSlot(slot)
+      for (const slot of published) removePublished(slot)
       live.length = 0
       overflowSlot = null
       interactionSnapshot = null
@@ -201,7 +248,7 @@
       owner = sessionId || ''
     }
     function themeChanged() { if (engine()) applyProjection(engine()) }
-    return Object.freeze({ capabilities: () => ensureResources().then(renderer => renderer.capabilities()).catch(() => null), group, addSlot, notification, interaction, disposeWithin, reset, themeChanged, hasLive: () => live.length > 0 })
+    return Object.freeze({ capabilities: () => ensureResources().then(renderer => renderer.capabilities()).catch(() => null), group, addSlot, addPublished, notification, interaction, disposeWithin, reset, themeChanged, hasLive: () => live.length > 0 })
   }
   window.createGenerativeUIChat = createGenerativeUIChat
 })()

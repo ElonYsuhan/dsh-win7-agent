@@ -543,6 +543,17 @@ licensedHandle('fs:word-original', async (_event, target, root, revision, token)
   } catch (error) { throw new Error(api.documentOriginalError(error)) }
   finally { if (documentPreviewReads.get(token) === controller) documentPreviewReads.delete(token) }
 })
+licensedHandle('chat:published-html', async (_event, request, token) => {
+  if (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) || documentPreviewReads.size >= 4 || documentPreviewReads.has(token)) throw new Error('DOCUMENT_PREVIEW_BUSY')
+  const controller = new AbortController()
+  documentPreviewReads.set(token, controller)
+  try {
+    const body = await fileApi().readPublishedHtml(settings, uiStore, id => pool.conversation(id), request, controller.signal)
+    return body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+  } catch (_) { throw new Error('PUBLISHED_HTML_UNAVAILABLE') }
+  finally { documentPreviewReads.delete(token) }
+})
+
 licensedHandle('fs:cancel-word-original', (_event, token) => {
   documentPreviewReads.get(token)?.abort()
 })

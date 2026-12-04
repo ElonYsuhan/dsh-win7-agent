@@ -11,7 +11,7 @@ const { SettingsStore } = require('./settings-store')
 const { PluginHost } = require('../src/main/plugins/plugin-host')
 const { AssetStore } = require('../src/main/agent/asset-store')
 const { fetchModelList } = require('../src/main/agent/model-list')
-const { handleFileApi } = require('./file-api')
+const { handleFileApi, readPublishedHtml } = require('./file-api')
 const { handleTerminalApi, teardownAll } = require('./terminal-api')
 const { UiStore } = require('./ui-store')
 const { writeEvent } = require('./event-stream')
@@ -540,6 +540,24 @@ async function handleApi(request, response, url) {
       response.on('close', () => input.destroy())
       input.pipe(response)
     } catch (error) { json(response, error.status || 500, { error: error.status ? error.message : 'ATTACHMENT_DOWNLOAD_FAILED' }) }
+    return true
+  }
+  if (request.method === 'POST' && url.pathname === '/api/chat/published-html') {
+    if (!isLoopbackAddress(request.socket?.remoteAddress)) { json(response, 403, { error: 'FORBIDDEN' }); return true }
+    if (!String(request.headers['content-type'] || '').startsWith('application/json')) { json(response, 415, { error: 'JSON_REQUIRED' }); return true }
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    response.once('close', cancel)
+    try {
+      const body = await readBodyLimit(request, 2048)
+      const bytes = await readPublishedHtml(settingsStore, uiStore, id => pool.conversation(id), body, controller.signal)
+      if (!controller.signal.aborted) {
+        response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'cache-control': 'no-store' })
+        response.end(bytes)
+      }
+    } catch (_) {
+      if (!controller.signal.aborted) json(response, 404, { error: 'PUBLISHED_HTML_UNAVAILABLE' })
+    } finally { response.removeListener('close', cancel) }
     return true
   }
   if (request.method === 'POST' && ['/api/chat/conversation', '/api/chat/steer'].includes(url.pathname)) {

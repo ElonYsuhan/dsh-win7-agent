@@ -178,6 +178,6 @@ export interface PreparedMap {
   readonly id: string; readonly type: 'map'; readonly title: string; readonly points: readonly MapPoint[]; readonly selected: string
 }
 export interface PreparedVisual {
-  readonly id: string; readonly type: 'visual'; readonly title: string; readonly html: string; readonly height: number
+  readonly id: string; readonly type: 'visual'; readonly title: string; readonly html: string; readonly height?: number
 }
 export type PreparedNode = PreparedContainer | PreparedForm | PreparedInput | PreparedCheckbox | PreparedText | PreparedSlider | PreparedChart | PreparedButton | PreparedFilter | PreparedTable | PreparedProgress | PreparedFlow | PreparedMap | PreparedVisual

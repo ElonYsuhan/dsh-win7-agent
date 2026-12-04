@@ -5521,6 +5521,18 @@ button .dropdown-chevron svg, button .dropdown-check svg { width: 14px; height: 
 .artifact-actions button, .file-change button { min-height: 32px; padding: 4px 10px; }
 .artifact-preview { max-height: 420px; overflow: auto; background: #fff; border-radius: 8px; }
 .artifact-preview svg { width: 100%; min-width: 280px; max-height: 600px; }
+.artifact-preview-fit { max-height: none; overflow: visible; }
+.artifact-preview-fit > svg {
+  display: block;
+  width: min(100%, calc(50vh * var(--artifact-ratio, 2)));
+  min-width: 0;
+  max-height: 50vh;
+  height: auto;
+  aspect-ratio: var(--artifact-ratio, 2);
+  margin-inline: auto;
+}
+.gui-published-html { margin-top: 12px; overflow-wrap: anywhere; }
+.gui-published-html-loading { min-height: 60vh; }
 .artifact-diff { max-height: 320px; overflow: auto; white-space: pre; padding: 8px; font-size: var(--font-size-caption); background: var(--panel-2); }
 .diff-add { color: #86c5a2; background: rgba(50,150,95,.12); }
 .diff-remove { color: #eea4a4; background: rgba(190,70,70,.12); }

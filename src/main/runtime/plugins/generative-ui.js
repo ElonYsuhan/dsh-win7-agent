@@ -32,7 +32,7 @@ module.exports = {
     }
     ctx.effect(() => ctx.tools.register({
       name: 'render_ui', plugin: 'core/generative-ui', permission: 'read', parameters, available,
-      description: 'Publish an interactive chart, form, table, progress view, flow diagram or offline map in the connected chat renderer. Use only its negotiated capabilities.',
+      description: 'Publish a chat card using the negotiated renderer: an interactive chart, form, table, progress view, flow diagram, offline map, or static HTML/CSS page using a v2 visual component.',
       execute: publish
     }))
     ctx.effect(() => ctx.tools.register({
@@ -56,14 +56,15 @@ module.exports = {
     ctx.effect(() => ctx.prompts.add(context => {
       const capabilities = context.rendererCapabilities === undefined && testing ? UI.capabilities() : context.rendererCapabilities
       if (!capabilities?.components.length) return ''
+      const visual = capabilities.versions.includes(2) && capabilities.components.includes('visual')
       return [
         'Use render_ui for interactive data when useful; ordinary prose does not need a UI. The client can display committed surfaces; recorded:true is durable publication, not proof of display or a completed user action.',
-        'When the user asks to draw, design, preview or show a custom visual or page in the conversation, publish a v2 visual component containing the complete static HTML/SVG/CSS. Do NOT use browser_launch, browser_act, browser_eval, browser_close or a screenshot to present chat output; browser tools are only for verifying real web apps or files, never a substitute for chat rendering.',
+        ...(visual ? ['For a custom drawing or visual in chat, publish a v2 visual component with render_ui. When asked for an HTML page, its html must be the actual self-contained static HTML/CSS page, not a file name, link, code block, or SVG substitute. Omit height for the default 60vh. Saving a file does not publish it in chat. Do NOT use browser_launch, browser_act, browser_eval, browser_close or a screenshot to present chat output; chat renders the page in its own sandbox regardless of installed browsers. If publication fails, say so.'] : []),
         'Negotiated renderer: ' + JSON.stringify(capabilities) + '. Never use unlisted versions or components. New business components require version 2; version 1 histories remain readable.',
         'Surface: {version,id,revision,title,root,state,components,actions}. IDs begin with an ASCII letter and contain only letters, digits, underscore or hyphen. Every component must belong to one bounded tree.',
         'Available component shapes: ' + capabilities.components.filter(kind => capabilities.versions.includes(2) || UI.LEGACY_COMPONENTS.includes(kind)).map(kind => guides[kind]).filter(Boolean).join('; '),
         'Actions: {id,type:ask_agent,message,stateKeys:[stateKey]}. State contains bounded JSON primitives. Bind only existing keys; selection keys are empty string or a declared row/node/point ID; filter values must belong to its options. Button actions require application confirmation and saved parameters; subsequent tools retain existing permissions and approval.',
-        'Limits: surface 48000 JSON characters, 64 components, depth 8, 32 state keys, 16 actions; charts <=120 labels/8 series, tables <=120 rows/12 columns, filters <=64 options, flow <=32 nodes/64 edges, maps <=120 points with longitude [-180,180]/latitude [-90,90]. No scripts, HTML, URL assets, expressions, arbitrary tool names, formatters or ECharts options.',
+        'Limits: surface 48000 JSON characters, 64 components, depth 8, 32 state keys, 16 actions; charts <=120 labels/8 series, tables <=120 rows/12 columns, filters <=64 options, flow <=32 nodes/64 edges, maps <=120 points with longitude [-180,180]/latitude [-90,90]. HTML/CSS is permitted only inside a negotiated v2 visual component. No scripts, external URL assets, expressions, arbitrary tool names, formatters or ECharts options.',
         'Create with operation=create, expectedRevision=0, revision=1. Update with the complete replacement, current expectedRevision and next revision. Preserve saved selections explicitly if they should survive a new revision; never infer execution progress or repeat an uncertain external effect.'
       ].join('\n')
     }))

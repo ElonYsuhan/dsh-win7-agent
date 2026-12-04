@@ -6,6 +6,7 @@ import { RENDERER_REGISTRY } from './renderer-registry-key'
 import { createRendererRegistryBuilder, DEFAULT_RENDERER_REGISTRY } from './renderer-registry'
 import UIMessageRenderer from './components/UIMessageRenderer.vue'
 import SurfaceRenderer from './components/SurfaceRenderer.vue'
+import VisualNode from './components/VisualNode.vue'
 import { buildVisualDocument } from './visual-document'
 import { projectMessages } from './message-projection'
 import type { InteractionHost } from './interaction-controller'
@@ -25,6 +26,13 @@ function checkHost(host: Element): void {
 }
 function checkTheme(theme: ChartTheme): void {
   if (theme !== 'light' && theme !== 'dark') throw new Error('GENERATIVE_UI_MOUNT_INVALID: theme')
+}
+
+export function mountStaticVisual(host: Element, title: string, html: string): () => void {
+  checkHost(host)
+  const app = createApp(VisualNode, { node: { id: 'published-html', type: 'visual', title, html } })
+  app.mount(host)
+  return () => app.unmount()
 }
 
 // The host must be an empty, dedicated node owned by the surrounding chat.
