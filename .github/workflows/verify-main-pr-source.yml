@@ -1,0 +1,24 @@
+name: Verify main PR source
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify-main-source:
+    name: verify-main-source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Allow only the same-repository dev branch
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$HEAD_REF" != "dev" ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "main 只接受本仓库 dev 分支发起的 PR。"
+            exit 1
+          fi
