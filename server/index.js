@@ -251,6 +251,13 @@ function safeStaticPath(pathname) {
 }
 
 const codeIntegrity = fs.existsSync(path.join(__dirname, '..', 'source-loader.js')) ? require('../source-loader') : null
+const documentPreviewTrialRequested = !codeIntegrity && !process.versions.electron && HOST === '127.0.0.1' && PORT === 18787 && MAX_PORT_ATTEMPTS === 1 && process.env.DSH_DOCUMENT_PREVIEW_TRIAL === '1'
+let documentPreviewTrial
+if (documentPreviewTrialRequested) {
+  try { documentPreviewTrial = require('../.claude/document-preview-trial.cjs') } catch (error) {
+    console.warn('[document-preview-trial] unavailable:', error.code || error.name)
+  }
+}
 function serveStatic(request, response, pathname) {
   const target = safeStaticPath(pathname === '/' ? '/index.html' : pathname)
   if (not(target)) {
@@ -269,7 +276,7 @@ function serveStatic(request, response, pathname) {
       response.setHeader('Content-Security-Policy', "frame-ancestors 'self'; sandbox allow-scripts; base-uri 'none'; form-action 'none'")
     }
     response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' })
-    response.end(buffer)
+    response.end(documentPreviewTrial ? documentPreviewTrial.inject(request, pathname, buffer) : buffer)
   })
 }
 
@@ -693,6 +700,7 @@ let listenAttempts = 0
 function createServer() {
   return http.createServer(async (request, response) => {
     try {
+      if (documentPreviewTrial && documentPreviewTrial.fixture(request, response)) return
       // A browser on another site must not use this local native-capability API.
       if (isLoopbackAddress(HOST) || HOST === 'localhost') {
         let host
@@ -706,6 +714,7 @@ function createServer() {
       response.setHeader('Referrer-Policy', 'no-referrer')
       response.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
       const url = new URL(request.url, 'http://localhost')
+      if (documentPreviewTrial && documentPreviewTrial.product(request, response, url.pathname)) return
       if (await handleApi(request, response, url)) return
       if (url.pathname.startsWith('/api/')) {
         json(response, 404, { error: 'API_NOT_FOUND' })
@@ -741,7 +750,7 @@ function startListen(port) {
   })
   server.on('error', (error) => {
     // 端口被占：自动向后顺延，最多 MAX_PORT_ATTEMPTS 次
-    if (error && error.code === 'EADDRINUSE' && listenAttempts < MAX_PORT_ATTEMPTS) {
+    if (!documentPreviewTrialRequested && error && error.code === 'EADDRINUSE' && listenAttempts < MAX_PORT_ATTEMPTS) {
       listenAttempts += 1
       const next = currentPort + 1
       console.error('[agent-service] port ' + currentPort + ' in use, retrying ' + next)
